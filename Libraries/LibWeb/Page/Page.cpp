@@ -39,6 +39,8 @@
 #include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
+#include <LibWeb/StyleValueRustFFI.h>
+#include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigator.h>
@@ -379,6 +381,13 @@ void Page::process_screenshot_requests()
             navigable->render_screenshot(task.request_id, screenshot_size(rect), paint_config, ignore_screenshot_result, origin);
         }
     }
+}
+
+void Page::set_system_accent_color(Optional<Color> color)
+{
+    CSS::SystemColor::set_system_accent_color(color);
+    auto value = color.value_or(Color {});
+    CSS::StyleValueFFI::rust_css_set_system_accent_color(color.has_value(), value.red(), value.green(), value.blue());
 }
 
 Gfx::Palette Page::palette() const

@@ -563,6 +563,9 @@ Gfx::Palette PageClient::palette() const
 void PageClient::set_palette_impl(Gfx::PaletteImpl& impl)
 {
     m_palette_impl = impl;
+    // NB: A frontend that follows the system's accent color says so in the palette, and AccentColor follows it then.
+    auto palette = Gfx::Palette(impl);
+    Web::Page::set_system_accent_color(palette.flag(Gfx::FlagRole::HasSystemAccent) ? Optional<Color> { palette.color(Gfx::ColorRole::Accent) } : Optional<Color> {});
     page().invalidate_style_for_preference_change();
     // NB: Painting reads the palette's selection colors, which no style depends on.
     for (auto const& navigable : page().hosted_navigables()) {

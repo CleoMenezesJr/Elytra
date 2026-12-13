@@ -610,6 +610,9 @@ public:
     void invalidate_user_style();
     void invalidate_style_for_preference_change();
 
+    // Makes the CSS AccentColor of every page of the process the system's accent color, or the built-in one again.
+    static void set_system_accent_color(Optional<Color>);
+
     // Whether force-dark applies to the local roots of a page that embeds out-of-process iframes of a tab, which takes it
     // from the UI process rather than from a local traversable of its own.
     bool force_dark_for_local_roots() const { return m_force_dark_for_local_roots; }

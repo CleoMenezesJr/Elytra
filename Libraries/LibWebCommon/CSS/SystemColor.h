@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Optional.h>
 #include <LibGfx/Color.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/Export.h>
@@ -14,6 +15,8 @@
 namespace Web::CSS::SystemColor {
 
 WEBCOMMON_API Color accent_color(PreferredColorScheme);
+// The accent color of the system, which a frontend may give in place of the built-in one.
+WEBCOMMON_API void set_system_accent_color(Optional<Color>);
 WEBCOMMON_API Color canvas(PreferredColorScheme);
 WEBCOMMON_API Color canvas_text(PreferredColorScheme);
 WEBCOMMON_API Color transform_selection_background_color(Color, PreferredColorScheme);

@@ -8,9 +8,16 @@
 
 namespace Web::CSS::SystemColor {
 
+static Optional<Color> s_system_accent_color;
+
+void set_system_accent_color(Optional<Color> color)
+{
+    s_system_accent_color = color;
+}
+
 Color accent_color(PreferredColorScheme)
 {
-    return Color(61, 174, 233);
+    return s_system_accent_color.value_or(Color(61, 174, 233));
 }
 
 // NB: The dark canvas is the page color of Ladybird's own pages, --page in ladybird.css.

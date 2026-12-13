@@ -55,7 +55,8 @@ namespace Gfx {
     C(Yellow)
 
 #define ENUMERATE_FLAG_ROLES(C) \
-    C(IsDark)
+    C(IsDark)                   \
+    C(HasSystemAccent)
 
 enum class ColorRole {
     NoRole,

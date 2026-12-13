@@ -7,6 +7,7 @@
 
 #include <LibCore/Resource.h>
 #include <LibGfx/Cursor.h>
+#include <LibGfx/Palette.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/ContextMenuRequest.h>
@@ -166,6 +167,10 @@ WebContentView::WebContentView(Optional<u64> hub_view_id, WebView::IsPrivate is_
         self->update_theme();
     }),
         this);
+    m_accent_color_handler = g_signal_connect_swapped(adw_style_manager_get_default(), "notify::accent-color", G_CALLBACK(+[](WebContentView* self, GParamSpec*) {
+        self->update_theme();
+    }),
+        this);
 }
 
 WebContentView::~WebContentView()
@@ -183,6 +188,7 @@ WebContentView::~WebContentView()
         gtk_widget_unparent(popover);
     }
     g_signal_handler_disconnect(adw_style_manager_get_default(), m_style_manager_handler);
+    g_signal_handler_disconnect(adw_style_manager_get_default(), m_accent_color_handler);
     ladybird_web_view_set_impl(m_widget, nullptr);
     g_clear_object(&m_texture);
     g_object_unref(m_widget);
@@ -209,7 +215,27 @@ Core::AnonymousBuffer WebContentView::system_theme()
 {
     auto theme_file = websites_prefer_dark() ? "Dark"sv : "Default"sv;
     auto theme_ini = MUST(Core::Resource::load_from_uri(MUST(String::formatted("resource://themes/{}.ini", theme_file))));
-    return Gfx::load_system_theme(theme_ini->filesystem_path().to_byte_string()).release_value_but_fixme_should_propagate_errors();
+    auto theme = Gfx::load_system_theme(theme_ini->filesystem_path().to_byte_string()).release_value_but_fixme_should_propagate_errors();
+
+    // Selected text is drawn in the accent color the user chose for GNOME, as GNOME Web draws it.
+    auto* style_manager = adw_style_manager_get_default();
+    if (!adw_style_manager_get_system_supports_accent_colors(style_manager))
+        return theme;
+    auto* rgba = adw_style_manager_get_accent_color_rgba(style_manager);
+    auto accent = Gfx::Color(
+        static_cast<u8>(rgba->red * 255),
+        static_cast<u8>(rgba->green * 255),
+        static_cast<u8>(rgba->blue * 255));
+    gdk_rgba_free(rgba);
+
+    auto palette = Gfx::Palette(Gfx::PaletteImpl::create_with_anonymous_buffer(theme));
+    palette.set_color(Gfx::ColorRole::Accent, accent);
+    // NB: The pages, Ladybird's own among them, draw AccentColor in it too, as their controls do in GNOME Web.
+    palette.set_flag(Gfx::FlagRole::HasSystemAccent, true);
+    // NB: A page that has its own color scheme picks the light or the dark selection, which follow the accent too.
+    for (auto role : { Gfx::ColorRole::Selection, Gfx::ColorRole::LightSelection, Gfx::ColorRole::DarkSelection })
+        palette.set_color(role, accent);
+    return theme;
 }
 
 void WebContentView::update_theme()

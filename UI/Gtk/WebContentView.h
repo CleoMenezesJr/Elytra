@@ -102,6 +102,7 @@ private:
     bool m_texture_is_stale { true };
 
     gulong m_style_manager_handler { 0 };
+    gulong m_accent_color_handler { 0 };
 
     void update_input_method();
     void input_method_committed(char const* text);

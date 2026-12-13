@@ -523,12 +523,41 @@ const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
     Rgba { r, g, b, a: 255 }
 }
 
+// The accent color of the system, packed as 0xRRGGBB with bit 24 set, or 0 when the frontend gives none.
+static SYSTEM_ACCENT_COLOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Makes AccentColor the accent color of the system, as the frontend gives it, or the built-in one again.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_css_set_system_accent_color(has_color: bool, r: u8, g: u8, b: u8) {
+    let packed = if has_color {
+        (1 << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+    } else {
+        0
+    };
+    SYSTEM_ACCENT_COLOR.store(packed, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn system_accent_color() -> Option<Rgba> {
+    let packed = SYSTEM_ACCENT_COLOR.load(std::sync::atomic::Ordering::Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    Some(rgb((packed >> 16) as u8, (packed >> 8) as u8, packed as u8))
+}
+
 pub(crate) fn accent_color(_dark: bool) -> Rgba {
-    rgb(61, 174, 233)
+    system_accent_color().unwrap_or(rgb(61, 174, 233))
 }
 
 fn accent_color_text(_dark: bool) -> Rgba {
-    rgb(0, 0, 0)
+    // NB: Text on an accent of the system is white, as on GNOME's, unless the accent is too light for it.
+    match system_accent_color() {
+        Some(accent) => {
+            let luminance = 0.2126 * f32::from(accent.r) + 0.7152 * f32::from(accent.g) + 0.0722 * f32::from(accent.b);
+            if luminance > 160.0 { rgb(0, 0, 0) } else { rgb(255, 255, 255) }
+        }
+        None => rgb(0, 0, 0),
+    }
 }
 
 fn active_text(dark: bool) -> Rgba {

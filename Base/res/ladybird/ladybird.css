@@ -78,7 +78,7 @@
         --preview-field: #e6e6e9;
         --preview-sidebar-field: #ffffff;
         --choice: var(--primary);
-        --choice-fill: rgba(10, 102, 208, 0.08);
+        --choice-fill: color-mix(in srgb, var(--primary) 8%, transparent);
     }
 }
 
@@ -116,23 +116,23 @@
         --preview-tab-current: #5b5b61;
         --preview-field: #3a3a3e;
         --preview-sidebar-field: #55555b;
-        --choice: #3d8bff;
-        --choice-fill: rgba(61, 139, 255, 0.16);
+        --choice: color-mix(in srgb, AccentColor 80%, white);
+        --choice-fill: color-mix(in srgb, AccentColor 16%, transparent);
     }
 }
 
 :root {
-    /* The accent is used for focus rings, selection and switches that are on. The primary action is a darker blue
-       that white text stays clear on. */
-    --accent: #0a7aff;
-    --primary: #0a66d0;
-    --primary-hover: #0959b8;
-    --primary-pressed: #084ea2;
+    /* The accent is used for focus rings, selection and switches that are on. It is the system's accent color where
+       the browser follows it. The primary action is a darker shade of it that white text stays clear on. */
+    --accent: AccentColor;
+    --primary: color-mix(in srgb, AccentColor 85%, black);
+    --primary-hover: color-mix(in srgb, AccentColor 75%, black);
+    --primary-pressed: color-mix(in srgb, AccentColor 65%, black);
 
     /* A focus ring is a fine line of the focus edge color right outside the focused control, in a wider, fainter
        halo. On a dark page it is a lighter blue, as the accent itself is too deep there. */
     --focus-edge: var(--accent);
-    --focus-ring: rgba(10, 122, 255, 0.16);
+    --focus-ring: color-mix(in srgb, AccentColor 16%, transparent);
 
     /* Names that the pages' own styles use for the colors above. */
     --text-color: var(--text);
@@ -159,7 +159,7 @@
 
 @media (prefers-color-scheme: dark) {
     :root {
-        --focus-edge: rgba(64, 140, 255, 0.75);
+        --focus-edge: color-mix(in srgb, color-mix(in srgb, AccentColor 80%, white) 75%, transparent);
         --focus-ring: rgba(64, 140, 255, 0.16);
         --hover-overlay: linear-gradient(rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.1));
     }
