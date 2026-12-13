@@ -1,0 +1,23 @@
+.screenshot-toolbar button {
+  background-color: color-mix(in srgb, var(--window-bg-color) 85%, transparent);
+}
+
+.screenshot-toolbar button:hover {
+  background-color: color-mix(in srgb, var(--window-bg-color) 95%, transparent);
+}
+
+.screenshot-toolbar button:active {
+  background-color: var(--window-bg-color);
+}
+
+.screenshot-toolbar button.suggested-action {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 85%, transparent);
+}
+
+.screenshot-toolbar button.suggested-action:hover {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 95%, transparent);
+}
+
+.screenshot-toolbar button.suggested-action:active {
+  background-color: var(--accent-bg-color);
+}

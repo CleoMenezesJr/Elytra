@@ -1,0 +1,58 @@
+/* Tab sidebar: the drop target feedback is the tabs moving, like in the
+ * tab bar; the dragged tab leaves an empty slot. */
+tabsidebar tabsidebarscroller:drop(active),
+tabsidebar row:drop(active),
+tabsidebar flowboxchild:drop(active) {
+  box-shadow: none;
+}
+
+/* Tab sidebar spacing: tight padding around the lists, one height for every
+ * tab whatever the number of pinned tabs, and a close button that does not
+ * add its own padding to the row's. */
+tabsidebar .navigation-sidebar {
+  padding: 4px;
+}
+
+tabsidebar row,
+tabsidebar flowboxchild {
+  min-height: 34px;
+}
+
+/* Keep the pinned tiles square. The theme's navigation-sidebar padding on
+ * each flow box child otherwise adds extra height above the separator. */
+tabsidebar flowbox.navigation-sidebar {
+  padding: 4px 8px;
+}
+
+tabsidebar flowbox.navigation-sidebar > flowboxchild {
+  margin: 2px 0;
+  padding: 0;
+}
+
+/* A short pinned list should not grow to the theme's scrollbar minimum. */
+tabsidebar .pinned-tabs scrollbar.vertical slider {
+  min-height: 26px;
+}
+
+tabsidebar row {
+  padding-right: 4px;
+}
+
+tabsidebar button.tab-close-button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+
+tabsidebar .dragged {
+  opacity: 0;
+}
+
+dnd .tab-sidebar-drag-icon {
+  padding: 0 8px;
+  border-radius: 6px;
+  outline: 1px solid var(--border-color);
+  outline-offset: -1px;
+  background-color: var(--sidebar-bg-color);
+  color: var(--sidebar-fg-color);
+}

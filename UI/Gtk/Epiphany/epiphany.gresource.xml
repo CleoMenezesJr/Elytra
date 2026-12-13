@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/org/ladybird/Ladybird/Epiphany">
+    <file>tab-sidebar.css</file>
+    <file>screenshot.css</file>
+    <file alias="icons/scalable/actions/ephy-sidebar-hide-symbolic.svg">ephy-sidebar-hide-symbolic.svg</file>
+    <file alias="icons/scalable/actions/ephy-sidebar-hide-symbolic-rtl.svg">ephy-sidebar-hide-symbolic-rtl.svg</file>
+    <file alias="icons/scalable/actions/ephy-download-symbolic.svg">ephy-download-symbolic.svg</file>
+    <file alias="icons/scalable/actions/ephy-download-done-symbolic.svg">ephy-download-done-symbolic.svg</file>
+  </gresource>
+</gresources>
