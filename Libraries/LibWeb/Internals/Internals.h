@@ -124,9 +124,11 @@ public:
     WebIDL::UnsignedLong select_picker_item_id(Utf16String const& label);
     WebIDL::UnsignedLongLong select_picker_request_id();
     void complete_select_picker(WebIDL::UnsignedLongLong request_id, WebIDL::UnsignedLong item_id);
-    void send_key_at_position(HTML::HTMLElement&, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers);
+    void send_key_at_position(HTML::HTMLElement&, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers, Utf16String const& unmodified_character);
     WebIDL::ExceptionOr<void> send_text_editing_command(HTML::HTMLElement&, Utf16String const& command_name, bool extend_selection);
     void paste(HTML::HTMLElement& target, Utf16String const& text);
+    void copy_selection();
+    void cut_selection();
     void paste_from_clipboard();
     void commit_text();
 
@@ -332,7 +334,12 @@ public:
     GC::Ref<WebIDL::Promise> click_extension_action(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_action_state(Utf16String const& id);
     GC::Ref<WebIDL::Promise> extension_background_page_loaded(Utf16String const& id);
+    GC::Ref<WebIDL::Promise> report_window_for_testing(Utf16String const& report);
+    GC::Ref<WebIDL::Promise> window_request_for_testing();
+    GC::Ref<WebIDL::Promise> answer_window_request_for_testing(Utf16String const& answer);
     GC::Ref<WebIDL::Promise> before_unload_prompt_requested(Utf16String const& origin);
+    GC::Ref<WebIDL::Promise> extension_menu_items_for_testing(Utf16String const& context);
+    GC::Ref<WebIDL::Promise> extension_menu_item_click_for_testing(u64 id);
     String virtual_authenticator_command_for_testing(Utf16String const& command, Utf16String const& parameters);
     void click_notification_for_testing(NotificationsAPI::Notification&);
     void click_notification_by_id_for_testing(WebIDL::UnsignedLongLong browser_notification_id);

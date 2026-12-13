@@ -1052,8 +1052,13 @@ impl Server {
     fn websocket_connect(self: &Rc<Self>, client: &Rc<Client>, connect: request_server::messages::WebsocketConnect) {
         let websocket_id = connect.websocket_id;
 
+        // NB: A WebSocket that was closed while its hosts were looked up keeps its ID until the lookup ends.
         if client.pending_websockets.borrow().contains(&websocket_id)
             || client.websockets.borrow().contains_key(&websocket_id)
+            || client
+                .websocket_lookup_web_requests
+                .borrow()
+                .contains_key(&websocket_id)
         {
             client.did_misbehave("reused live WebSocket ID");
             return;
@@ -1419,6 +1424,7 @@ impl Server {
         drop(revalidation_requests);
         // NB: The extensions that saw the request of a WebSocket that did not connect yet learn that it stopped.
         client.pending_websockets.borrow_mut().clear();
+        client.stop_lookup_web_requests(self);
         let waiting_websockets: Vec<u64> = client
             .websocket_cookie_requests
             .borrow()

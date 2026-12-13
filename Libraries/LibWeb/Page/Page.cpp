@@ -721,7 +721,7 @@ EventResult Page::handle_pinch_event(DevicePixelPoint position, unsigned modifie
     return handle_pinch_event(local_traversable(), event, nullptr);
 }
 
-EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<u64> user_input_scroll_count_with_nothing_to_scroll, UIEvents::KeyCode physical_key)
+EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action, ReadonlySpan<TextEditingCommand> editing_commands, bool native_editing_binding_resolved, Optional<u64> user_input_scroll_count_with_nothing_to_scroll, UIEvents::KeyCode physical_key, UIEvents::KeyCode unmodified_key)
 {
     // The compositor forwards these updates ahead of keyboard events. Both DOM listeners and a main-thread
     // fallback default action must observe the offsets that have already been presented.
@@ -735,16 +735,16 @@ EventResult Page::handle_keydown(UIEvents::KeyCode key, unsigned modifiers, u32 
     if (user_input_scroll_count_with_nothing_to_scroll.has_value()
         && navigable->local_root()->compositor_user_input_scroll_count() > *user_input_scroll_count_with_nothing_to_scroll)
         async_scroll_performed_default_action = true;
-    return navigable->event_handler().handle_keydown(key, modifiers, code_point, repeat, should_insert_text, async_scroll_performed_default_action, editing_commands, native_editing_binding_resolved, physical_key);
+    return navigable->event_handler().handle_keydown(key, modifiers, code_point, repeat, should_insert_text, async_scroll_performed_default_action, editing_commands, native_editing_binding_resolved, physical_key, unmodified_key);
 }
 
-EventResult Page::handle_keyup(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key)
+EventResult Page::handle_keyup(UIEvents::KeyCode key, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key, UIEvents::KeyCode unmodified_key)
 {
     auto navigable = hosted_focused_navigable();
     if (!navigable)
         return EventResult::Dropped;
     navigable->local_root()->adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness::Pushed);
-    return navigable->event_handler().handle_keyup(key, modifiers, code_point, repeat, physical_key);
+    return navigable->event_handler().handle_keyup(key, modifiers, code_point, repeat, physical_key, unmodified_key);
 }
 
 void Page::handle_gamepad_connected(Gamepad::GamepadDescription const& description)
@@ -2537,8 +2537,17 @@ void Page::invalidate_style_for_preference_change()
 
     // Each page invalidates the documents it hosts.
     for (auto const& navigable : hosted_navigables()) {
-        if (auto document = navigable->active_document())
-            invalidate_document(*document);
+        auto document = navigable->active_document();
+        if (!document)
+            continue;
+        invalidate_document(*document);
+        // AD-HOC: A document of a page that is never rendered evaluates its media queries and reports their changes
+        //         without a rendering opportunity, as it would get none.
+        if (m_is_never_rendered) {
+            HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*document), GC::create_function(heap(), GC::captures(*document), [](auto& document) {
+                document.evaluate_media_queries_and_report_changes();
+            }));
+        }
     }
     m_client->request_frame();
 }
@@ -2789,7 +2798,7 @@ void Page::update_find_in_page_active_match(Vector<GC::Root<DOM::Range>> const& 
     Layout::ForcedReadScope read { document };
     DOM::scroll_a_target_into_view(
         read,
-        DOM::ScrollIntoViewTarget { current_range.ptr() },
+        DOM::ScrollIntoViewTarget { static_cast<DOM::AbstractRange*>(current_range.ptr()) },
         DOM::Element::ScrollBehavior::Instant,
         DOM::Element::ScrollLogicalPosition::Nearest,
         DOM::Element::ScrollLogicalPosition::Nearest);

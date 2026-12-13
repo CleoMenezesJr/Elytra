@@ -11,6 +11,7 @@ use std::fmt;
 use std::fmt::Write;
 
 use liburl_rust::url::{HostKind, UrlRef, parse_host};
+use liburl_rust::{BasicParseOptions, basic_parse};
 
 use super::glob::{Glob, QuestionMark};
 use super::matching_url::{MatchingUrl, domain_name, normalize_percent_encoding};
@@ -405,6 +406,29 @@ impl MatchPattern {
             .is_none_or(|port| url.port.or_else(|| default_port(scheme)) == Some(port))
     }
 
+    /// Whether the pattern, as a host permission, grants the cookies of the domain, as other browsers grant them: those
+    /// that the hosts it matches get, whatever their port, over https, or also over http for a cookie that is not
+    /// Secure, or for any cookie where `http_is_secure` says that the cookie jar counts http to the domain as secure. A
+    /// domain cookie goes to every subdomain of its domain, so a pattern of any of them grants it too.
+    pub fn grants_cookie_of(&self, domain: &str, host_only: bool, secure: bool, http_is_secure: bool) -> bool {
+        if !self.schemes.contains("https") && ((secure && !http_is_secure) || !self.schemes.contains("http")) {
+            return false;
+        }
+        let Some(url) = basic_parse(&format!("https://{domain}/"), BasicParseOptions::new()) else {
+            return false;
+        };
+        if self.host.matches(&MatchingUrl::new(&UrlRef::from(&url))) {
+            return true;
+        }
+        !host_only
+            && match &self.host {
+                HostPattern::Any => true,
+                HostPattern::Exact(host) | HostPattern::DomainAndSubdomains { domain: host, .. } => host
+                    .strip_suffix(domain)
+                    .is_some_and(|subdomains| subdomains.ends_with('.')),
+            }
+    }
+
     /// Whether the pattern matches every URL of the scheme.
     pub fn matches_all_urls_with_scheme(&self, scheme: &str) -> bool {
         self.matches_every_host_with_scheme(scheme) && self.path.is_none()
@@ -507,6 +531,23 @@ impl MatchPattern {
     /// Whether the pattern matches every path of the hosts that it matches.
     pub fn matches_every_path(&self) -> bool {
         self.path.is_none()
+    }
+
+    /// The text of the pattern with the path "/*": the pattern of the URLs that it grants as a host permission, which
+    /// does not look at the path. The text of a pattern that is not valid stays as it is. A port is written without
+    /// leading zeros, so that a pattern of the longest length with those still parses with the path.
+    pub fn with_every_path(pattern: &str) -> String {
+        let Some((scheme, rest)) = pattern.split_once("://") else {
+            return pattern.to_owned();
+        };
+        let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
+        match split_port(authority) {
+            Ok((host, Some(port))) if port != "*" => match parse_port(port) {
+                Ok(Some(port)) => format!("{scheme}://{host}:{port}/*"),
+                _ => format!("{scheme}://{authority}/*"),
+            },
+            _ => format!("{scheme}://{authority}/*"),
+        }
     }
 }
 
@@ -614,6 +655,14 @@ impl MatchPatternSet {
         self.patterns.iter().any(|pattern| pattern.matches_host_of_url(&url))
     }
 
+    /// Whether any of the patterns, as a host permission, grants the cookies of the domain, see
+    /// `MatchPattern::grants_cookie_of()`.
+    pub fn grants_cookie_of(&self, domain: &str, host_only: bool, secure: bool, http_is_secure: bool) -> bool {
+        self.patterns
+            .iter()
+            .any(|pattern| pattern.grants_cookie_of(domain, host_only, secure, http_is_secure))
+    }
+
     /// Whether the patterns together match every http and https URL.
     pub fn matches_all_web_urls(&self) -> bool {
         let all_with = |scheme| {
@@ -627,6 +676,59 @@ impl MatchPatternSet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_host_permission_grants_the_cookies_that_its_hosts_get() {
+        let set = MatchPatternSet::parse(["http://a.example.com:8080/*", "https://*.b.example.org/*"]).unwrap();
+        assert!(set.grants_cookie_of("a.example.com", true, false, false));
+        assert!(!set.grants_cookie_of("a.example.com", true, true, false));
+        assert!(set.grants_cookie_of("a.example.com", true, true, true));
+        assert!(set.grants_cookie_of("example.com", false, false, false));
+        assert!(!set.grants_cookie_of("example.com", true, false, false));
+        assert!(!set.grants_cookie_of("c.example.com", false, false, false));
+        assert!(set.grants_cookie_of("c.b.example.org", true, true, false));
+        assert!(set.grants_cookie_of("example.org", false, true, false));
+        assert!(!set.grants_cookie_of("xb.example.org", false, true, false));
+        let file = MatchPatternSet::parse(["file:///*"]).unwrap();
+        assert!(!file.grants_cookie_of("example.com", false, false, false));
+        assert!(
+            MatchPatternSet::parse(["<all_urls>"])
+                .unwrap()
+                .grants_cookie_of("example.com", true, true, false)
+        );
+    }
+
+    #[test]
+    fn a_host_permission_grants_every_path_of_its_hosts() {
+        let set = MatchPatternSet::parse(["https://a.example/only/*", "*://*.b.example:8080/x"]).unwrap();
+        assert!(!set.matches(&url("https://a.example/other")));
+        assert!(set.grants_host_of(&url("https://a.example/other")));
+        assert!(set.grants_host_of(&url("http://c.b.example:8080/")));
+        assert!(!set.grants_host_of(&url("http://c.b.example/")));
+        assert!(!set.grants_host_of(&url("http://a.example/only/")));
+        assert_eq!(
+            MatchPattern::with_every_path("https://a.example/only/*"),
+            "https://a.example/*"
+        );
+        assert_eq!(
+            MatchPattern::with_every_path("*://*.b.example:8080/x"),
+            "*://*.b.example:8080/*"
+        );
+        assert_eq!(MatchPattern::with_every_path("file:///home/*"), "file:///*");
+        assert_eq!(MatchPattern::with_every_path("<all_urls>"), "<all_urls>");
+    }
+
+    #[test]
+    fn a_port_with_leading_zeros_is_written_without_them() {
+        let prefix = "https://a.example:";
+        let zeros = "0".repeat(MAX_MATCH_PATTERN_LENGTH - prefix.len() - "443/".len());
+        let pattern = format!("{prefix}{zeros}443/");
+        assert_eq!(pattern.len(), MAX_MATCH_PATTERN_LENGTH);
+        assert!(MatchPattern::parse(&pattern).is_ok());
+        let expanded = MatchPattern::with_every_path(&pattern);
+        assert_eq!(expanded, "https://a.example:443/*");
+        assert!(MatchPattern::parse(&expanded).is_ok());
+    }
+
     #[test]
     fn a_pattern_grants_the_hosts_of_the_patterns_that_it_covers() {
         let grants = |pattern: &str, other: &str| {

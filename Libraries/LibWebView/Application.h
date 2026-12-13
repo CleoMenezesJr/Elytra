@@ -390,6 +390,8 @@ public:
     Function<void()> on_compositor_process_death;
 
     virtual Optional<ViewImplementation&> active_web_view() const { return {}; }
+    // Whether a UI puts the tabs in its windows and reports them to the Hub. Without one, each tab is a window of its own.
+    virtual bool ui_places_tabs_in_windows() const { return false; }
 
     // Opens a tab like the related view, or like the active one if there is none. The tab is private only if that view
     // is and `may_be_private` lets it be.
@@ -763,6 +765,8 @@ private:
     bool m_content_blocker_list_update_had_success { false };
 
     OwnPtr<ExtensionRegistry> m_extension_registry;
+    // Whether the extensions that load now do so as the browser starts.
+    bool m_loads_extensions_at_start { false };
     // The popup that each tab has open, by the ID of the tab's view.
     HashMap<u64, NonnullOwnPtr<ExtensionPopup>> m_extension_popups;
     struct ExtensionPopupStateWaiter {

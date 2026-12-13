@@ -77,14 +77,6 @@ pub enum Background {
     },
 }
 
-impl Background {
-    pub fn is_persistent(&self) -> bool {
-        match self {
-            Self::Page { persistent, .. } | Self::Scripts { persistent, .. } => *persistent,
-        }
-    }
-}
-
 /// The toolbar button of an extension: browser_action in Manifest V2, and action in Manifest V3. A page_action of
 /// Manifest V2 without a browser_action is the toolbar button too, which shows for the tabs that the extension shows it
 /// for.
@@ -165,6 +157,13 @@ pub struct OptionsUi {
 pub struct Permissions {
     pub api: Vec<String>,
     pub hosts: Vec<String>,
+}
+
+impl Permissions {
+    /// Whether the manifest asks for the API permission, such as "storage".
+    pub fn has(&self, permission: &str) -> bool {
+        self.api.iter().any(|name| name == permission)
+    }
 }
 
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/browser_specific_settings

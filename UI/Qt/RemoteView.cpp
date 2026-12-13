@@ -389,14 +389,6 @@ NonnullRefPtr<Core::Promise<ByteString>> RemoteView::selected_text()
     return promise;
 }
 
-void RemoteView::copy_selection()
-{
-    selected_text()->when_resolved([](ByteString const& text) {
-        if (!text.is_empty())
-            RemoteViewHost::the().copy_text_to_clipboard_for_view(MUST(String::from_byte_string(text)));
-    });
-}
-
 void RemoteView::did_get_selected_text(u64 request_id, Optional<ByteString> text)
 {
     auto promise = m_pending_selected_text.take(request_id);

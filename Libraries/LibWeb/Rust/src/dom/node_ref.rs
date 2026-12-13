@@ -69,6 +69,7 @@ use super::prefix::prefix_of;
 use super::slots::ShadowRootCore;
 use super::slots::SlotCore;
 use super::slots::is_slot;
+use crate::animations::element_animations::ElementAnimations;
 use crate::stage::MainThread;
 
 /// A node held by code that changes the DOM, valid across tree changes, allocation and script for as long as it is
@@ -346,6 +347,20 @@ impl NodeRef {
         Some(&unsafe { prefix_of::<ElementPrefix, _>(self.pinned_cell()) }.core)
     }
 
+    /// The element's lists of its animations, read for as long as the reference is borrowed, during which nothing may
+    /// call into C++, or none for a node that is no element or holds no animation yet.
+    #[inline(always)]
+    pub(crate) fn element_animations(&self) -> Option<&ElementAnimations> {
+        if !self.is_element() {
+            return None;
+        }
+        // SAFETY: Every element starts with an ElementPrefix, which Element.cpp asserts, and C++ changes the slot only as
+        //         it creates or destroys the lists.
+        let [address] = unsafe { prefix_of::<ElementPrefix, _>(self.pinned_cell()).animations.read() };
+        // SAFETY: The slot holds null or lists animations_element_animations_create() handed out.
+        unsafe { core::ptr::with_exposed_provenance::<ElementAnimations>(address as usize).as_ref() }
+    }
+
     /// The Attr node's core, read for as long as the reference is borrowed, during which nothing may call into C++, or
     /// none for a node that is no Attr node.
     #[inline(always)]
@@ -482,6 +497,29 @@ impl NodeRef {
         unsafe { self.rare_data().text_core() }?.max_length()
     }
 
+    /// Marks this node, a Text node, as one that holds the value of a password input, or not.
+    pub(crate) fn set_is_password_input_text(self, value: bool) {
+        self.core().set_is_password_input_text(value);
+    }
+
+    /// Sets the maximum length of the text of the form control whose value this node, a Text node, holds.
+    pub(crate) fn set_text_max_length(self, main_thread: &mut MainThread<'_>, max_length: Option<u32>) {
+        debug_assert!(matches!(
+            self.node_type(),
+            NodeType::TEXT_NODE | NodeType::CDATA_SECTION_NODE
+        ));
+        // NB: A Text node without rare data has no maximum length.
+        // SAFETY: The node is a Text node.
+        if max_length.is_none() && unsafe { self.rare_data().text_core() }.is_none() {
+            return;
+        }
+        super::hooks::ensure_rare_data(main_thread, self);
+        // SAFETY: The node is a Text node, which now has its rare data.
+        unsafe { self.rare_data().text_core() }
+            .expect("a Text node with rare data has a core")
+            .set_max_length(max_length);
+    }
+
     /// The node after this one in tree order that is a descendant of `root`, an inclusive ancestor of it, or none.
     #[inline(always)]
     pub(crate) fn next_in_subtree(self, root: NodeRef) -> Option<NodeRef> {
@@ -557,7 +595,7 @@ impl NodeRef {
     /// The core of a shadow root, read for as long as the reference is borrowed, during which nothing may call into
     /// C++, or none for a node that is no shadow root.
     #[inline(always)]
-    pub(super) fn shadow_root_core(&self) -> Option<&ShadowRootCore> {
+    pub(crate) fn shadow_root_core(&self) -> Option<&ShadowRootCore> {
         if !self.is_shadow_root() {
             return None;
         }

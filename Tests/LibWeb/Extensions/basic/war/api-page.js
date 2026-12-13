@@ -34,6 +34,10 @@
     report(
         `i18n.getAcceptLanguages(): ${acceptLanguages.length > 0 && acceptLanguages.join() === navigator.languages.join()}, a copy: ${acceptLanguages !== navigator.languages}`
     );
+    const systemLanguages = await browser.i18n.getPreferredSystemLanguages();
+    report(
+        `i18n.getPreferredSystemLanguages(): ${JSON.stringify(systemLanguages)}, runtime.getVersion(): ${browser.runtime.getVersion()}`
+    );
     const chromeLanguages = await new Promise(resolve => chrome.i18n.getAcceptLanguages(resolve));
     report(`chrome.i18n.getAcceptLanguages(callback): ${chromeLanguages.join() === navigator.languages.join()}`);
 
@@ -87,6 +91,10 @@
     // NB: The Hub answers in order, so it refused the listener before it answers this.
     await browser.runtime.sendMessage({ kind: "ping" });
     report(`webRequest hasListener() after the Hub refuses: ${onBeforeRequest.hasListener(listener)}`);
+
+    report(
+        `background page sees a color scheme change: ${await browser.runtime.sendMessage({ kind: "colorSchemeChange" })}`
+    );
 
     // NB: The API does not use the built-ins of the page, which the page can change.
     delete Array.prototype[Symbol.iterator];

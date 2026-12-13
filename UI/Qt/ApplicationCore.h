@@ -35,6 +35,7 @@
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
 #    include <LibWebView/UpdateCheck.h>
 #endif
+#include <LibWebView/ExtensionTabs.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteViewHost.h>
@@ -154,6 +155,12 @@ protected:
     virtual void on_recently_closed_entries_changed() const { }
     // A run stopped by SIGINT or SIGTERM ends like a quit.
     virtual void quit_for_signal() { }
+    // Does a request of extensions for the tabs and windows, and answers it once it did. A frontend that has no windows
+    // for extensions to ask about answers that it can't.
+    virtual void do_window_request(WebView::WindowRequest const&, Function<void(Optional<String> error, Optional<u64> window_key)> on_done)
+    {
+        on_done("Windows are not supported"_string, {});
+    }
 
     // What the Hub asks of the UI, which each frontend does with its own windows, tabs and dialogs.
     virtual void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab) = 0;

@@ -84,6 +84,7 @@ use super::node_interface::node_value as node_interface_node_value;
 use super::node_interface::set_node_value as node_interface_set_node_value;
 use super::node_interface::set_text_content as node_interface_set_text_content;
 use super::node_interface::string_or_empty;
+use super::node_interface::string_replace_all as node_interface_string_replace_all;
 use super::node_interface::text_content as node_interface_text_content;
 pub use super::node_mixins::NodeOrString;
 pub use super::node_mixins::NodeOrStringKind;
@@ -216,6 +217,8 @@ use crate::html::inner_text;
 pub use crate::html::inner_text::OuterTextException;
 use crate::html::input;
 pub use crate::html::input::InputException;
+use crate::html::input_activation;
+use crate::html::input_shadow_tree;
 use crate::html::input_state;
 pub use crate::html::key_input::InputType;
 pub use crate::html::key_input::TargetRange;
@@ -1361,6 +1364,19 @@ pub fn input_step_up_or_down(
     input::step_up_or_down(&mut main_thread, input, is_down, n, false).map(|_| ())
 }
 
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-list
+///
+/// # Safety
+///
+/// The returned node is only guaranteed to stay alive until the caller next calls into C++, which any entry point that
+/// takes a call context may do, so the caller must root it, as wrapping it does, before then.
+pub unsafe fn input_list(cx: impl OnMainThread, this: &NodeCell) -> Option<&NodeCell> {
+    let (main_thread, input) = main_thread_and_node(cx, this);
+    // The list IDL attribute must return the current suggestions source element, if any, or null otherwise.
+    let data_list = input_shadow_tree::suggestions_source_element(&main_thread, input)?;
+    Some(cell_of(this, data_list))
+}
+
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
 pub fn input_checked(cx: impl OnMainThread, this: &NodeCell) -> bool {
     let (_, input) = main_thread_and_node(cx, this);
@@ -2024,10 +2040,11 @@ pub unsafe fn set_radio_node_list_value(cx: impl OnMainThread, list: NonNull<c_v
 ///
 /// # Safety
 ///
-/// The node must be a live HTML script element.
+/// The node must be an HTML script element.
 #[inline(always)]
-pub unsafe fn script_element_force_async(this: &NodeCell) -> bool {
-    script::force_async(this)
+pub unsafe fn script_element_force_async(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    script::force_async(&mut main_thread, element)
 }
 
 /// Sets the force async of the HTML script element.
@@ -2035,10 +2052,56 @@ pub unsafe fn script_element_force_async(this: &NodeCell) -> bool {
 ///
 /// # Safety
 ///
-/// The node must be a live HTML script element.
+/// The node must be an HTML script element.
 #[inline(always)]
-pub unsafe fn set_script_element_force_async(this: &NodeCell, value: bool) {
-    script::set_force_async(this, value);
+pub unsafe fn set_script_element_force_async(cx: impl OnMainThread, this: &NodeCell, value: bool) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    script::set_force_async(&mut main_thread, element, value);
+}
+
+/// Sets the script text of `this`, an HTML script element.
+/// https://www.w3.org/TR/trusted-types/#htmlscriptelement-script-text
+///
+/// # Safety
+///
+/// The node must be an HTML script element.
+#[inline(always)]
+pub unsafe fn set_script_element_script_text(cx: impl OnMainThread, this: &NodeCell, value: &ak::Utf16String) {
+    let (mut main_thread, element) = main_thread_and_node(cx, this);
+    script::set_script_text(&mut main_thread, element, value);
+}
+
+/// String replaces all with `value` within `this`.
+/// https://dom.spec.whatwg.org/#string-replace-all
+#[inline(always)]
+pub fn string_replace_all(cx: impl OnMainThread, this: &NodeCell, value: &ak::Utf16String) {
+    let (mut main_thread, parent) = main_thread_and_node(cx, this);
+    // SAFETY: `cx` proves the call runs on the main thread.
+    unsafe {
+        with_rooted_node_list(|list| {
+            node_interface_string_replace_all(&mut main_thread, parent, BorrowedString::of(value), list);
+        });
+    }
+}
+
+/// Whether the pending parsing-blocking script of `this`, a document, is non-null.
+/// https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
+#[inline(always)]
+pub fn document_has_pending_parsing_blocking_script(cx: impl OnMainThread, this: &NodeCell) -> bool {
+    script::pending_parsing_blocking_script(node(cx, this)).is_some()
+}
+
+/// Discards the scripts that the parser of `this`, a document, left to execute, as document.open() replaces the parser.
+#[inline(always)]
+pub fn document_discard_pending_scripts_for_open(cx: impl OnMainThread, this: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, this);
+    script::discard_pending_scripts_for_open(&mut main_thread, document);
+}
+
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-destructive-writes-counter
+#[inline(always)]
+pub fn document_ignore_destructive_writes_counter(cx: impl OnMainThread, this: &NodeCell) -> u32 {
+    script::ignore_destructive_writes_counter(node(cx, this))
 }
 
 /// https://dom.spec.whatwg.org/#concept-child-text-content
@@ -2075,6 +2138,13 @@ pub fn select_length(cx: impl OnMainThread, this: &NodeCell) -> u32 {
 pub fn set_select_length(cx: impl OnMainThread, this: &NodeCell, value: u32) -> Result<(), OptionsException> {
     let (mut main_thread, select) = main_thread_and_node(cx, this);
     options_collection::set_length(&mut main_thread, select, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-showpicker
+#[inline(always)]
+pub fn input_show_picker(cx: impl OnMainThread, this: &NodeCell) -> Result<(), ShowPickerException> {
+    let (mut main_thread, input) = main_thread_and_node(cx, this);
+    input_activation::show_picker(&mut main_thread, input)
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-select-showpicker
@@ -4205,6 +4275,11 @@ pub fn custom_element_registry_of_element(cx: impl OnMainThread, element: &NodeC
     custom_element_registry::look_up_a_custom_element_registry(node(cx, element)).into()
 }
 
+/// The custom element definition of `element`, or null.
+pub fn custom_element_definition_of_element(cx: impl OnMainThread, element: &NodeCell) -> RawCustomElementDefinition {
+    custom_element_registry::custom_element_definition(node(cx, element)).into()
+}
+
 /// Step 9.2 of https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element
 pub fn precustomize_an_element(cx: impl OnMainThread, element: &NodeCell) {
     let (mut main_thread, element) = main_thread_and_node(cx, element);
@@ -4214,7 +4289,8 @@ pub fn precustomize_an_element(cx: impl OnMainThread, element: &NodeCell) {
 /// The steps of upgrading an element where the steps that construct it threw an exception, but for rethrowing it.
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element
 pub fn fail_to_upgrade_an_element(cx: impl OnMainThread, element: &NodeCell) {
-    custom_element_algorithms::fail_to_upgrade_an_element(node(cx, element));
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    custom_element_algorithms::fail_to_upgrade_an_element(&mut main_thread, element);
 }
 
 /// Steps 10 and 11 of https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element

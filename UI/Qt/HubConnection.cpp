@@ -392,6 +392,13 @@ void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_v
     ApplicationCore::the_core().open_view_in_new_tab(view_id, source_view_id, is_private, activate_tab);
 }
 
+void HubConnection::window_request(WebView::WindowRequest request)
+{
+    ApplicationCore::the_core().do_window_request(request, [this, request_id = request.id](Optional<String> error, Optional<u64> window_key) {
+        async_window_request_done(request_id, move(error), window_key);
+    });
+}
+
 void HubConnection::app_display_error_dialog(String message)
 {
     ApplicationCore::the_core().display_error_dialog(message);
@@ -1012,6 +1019,12 @@ void HubConnection::view_activate_tab(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_activate_tab)
         view->on_activate_tab();
+}
+
+void HubConnection::view_activate_tab_and_window(u64 view_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_activate_tab_and_window)
+        view->on_activate_tab_and_window();
 }
 
 void HubConnection::view_discard(u64 view_id)
