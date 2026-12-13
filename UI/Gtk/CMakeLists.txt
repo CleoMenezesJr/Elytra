@@ -8,6 +8,7 @@ set(LADYBIRD_SHARED_UI_SOURCES
     ../Qt/ApplicationCore.cpp
     ../Qt/BookmarkStore.cpp
     ../Qt/DefaultBrowserLinux.cpp
+    ../Qt/DownloadPresentation.cpp
     ../Qt/DownloadsPage.cpp
     ../Qt/ExternalURLActivationToken.cpp
     ../Qt/ExternalURLHandler.cpp
@@ -30,17 +31,39 @@ add_library(ladybird_impl STATIC
     BrowserWindow.cpp
     ContextMenu.cpp
     EventLoopImplementationGtk.cpp
+    DownloadsButton.cpp
+    Extensions.cpp
     Events.cpp
     LocationEntry.cpp
     MenuBuilder.cpp
     PasskeyPrompt.cpp
     SuggestionProvider.cpp
     Pickers.cpp
+    Screenshot.cpp
     Tab.cpp
     WebContentView.cpp
     Widgets/LadybirdWebView.cpp
 )
-target_link_libraries(ladybird_impl PUBLIC PkgConfig::GTK4 PkgConfig::LIBADWAITA)
+
+# NB: GNOME Web's own widgets, under its license: see Epiphany/README.md.
+find_program(GLIB_COMPILE_RESOURCES glib-compile-resources REQUIRED)
+set(EPIPHANY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Epiphany")
+set(EPIPHANY_RESOURCES_C "${CMAKE_CURRENT_BINARY_DIR}/epiphany-resources.c")
+add_custom_command(
+    OUTPUT "${EPIPHANY_RESOURCES_C}"
+    COMMAND "${GLIB_COMPILE_RESOURCES}" --generate-source --manual-register --c-name ladybird_epiphany --sourcedir "${EPIPHANY_DIR}"
+        --target "${EPIPHANY_RESOURCES_C}" "${EPIPHANY_DIR}/epiphany.gresource.xml"
+    DEPENDS "${EPIPHANY_DIR}/epiphany.gresource.xml" "${EPIPHANY_DIR}/tab-sidebar.css" "${EPIPHANY_DIR}/screenshot.css"
+        "${EPIPHANY_DIR}/ephy-sidebar-hide-symbolic.svg" "${EPIPHANY_DIR}/ephy-sidebar-hide-symbolic-rtl.svg"
+        "${EPIPHANY_DIR}/ephy-download-symbolic.svg" "${EPIPHANY_DIR}/ephy-download-done-symbolic.svg"
+    VERBATIM
+)
+add_library(ladybird_epiphany STATIC Epiphany/ephy-tab-sidebar.c Epiphany/ephy-downloads-paintable.c "${EPIPHANY_RESOURCES_C}")
+target_include_directories(ladybird_epiphany PUBLIC "${EPIPHANY_DIR}")
+target_link_libraries(ladybird_epiphany PUBLIC PkgConfig::GTK4 PkgConfig::LIBADWAITA)
+# NB: The files stay as GNOME Web has them, so they are built with the warnings that GNOME Web builds them with.
+target_compile_options(ladybird_epiphany PRIVATE -w)
+target_link_libraries(ladybird_impl PUBLIC PkgConfig::GTK4 PkgConfig::LIBADWAITA ladybird_epiphany)
 target_link_libraries(ladybird_impl PRIVATE LibDatabase LibFileSystem LibUnicode PkgConfig::GIO)
 
 # GTK cannot lock the pointer, which the page's Pointer Lock asks for, so the browser asks the Wayland compositor itself.
@@ -77,3 +100,6 @@ endif()
 add_executable(ladybird main.cpp)
 target_link_libraries(ladybird PRIVATE ladybird_impl)
 create_ladybird_bundle(ladybird)
+
+# The flatpak points FONTCONFIG_FILE here, so that pages get the fonts of GNOME for the generic families.
+install(FILES fonts.conf DESTINATION "${CMAKE_INSTALL_DATADIR}/ladybird" COMPONENT ladybird_Runtime)

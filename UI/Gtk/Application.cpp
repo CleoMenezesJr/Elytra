@@ -14,6 +14,7 @@
 #include <UI/Gtk/BookmarksPage.h>
 #include <UI/Gtk/BrowserWindow.h>
 #include <UI/Gtk/EventLoopImplementationGtk.h>
+#include <UI/Gtk/Extensions.h>
 #include <UI/Gtk/Tab.h>
 #include <UI/Qt/DefaultBrowserLinux.h>
 #include <UI/Qt/DownloadsPage.h>
@@ -24,6 +25,8 @@
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/WebUIPage.h>
+
+extern "C" void ladybird_epiphany_register_resource(void);
 
 namespace Ladybird {
 
@@ -141,6 +144,25 @@ void Application::did_spawn_hub(Core::Process process)
     m_hub_process = move(process);
 }
 
+// NB: GNOME Web's widgets that the browser uses bring their own style and icons.
+static void load_epiphany_resources()
+{
+    static bool loaded = false;
+    if (exchange(loaded, true))
+        return;
+
+    ladybird_epiphany_register_resource();
+    auto* display = gdk_display_get_default();
+    gtk_icon_theme_add_resource_path(gtk_icon_theme_get_for_display(display), "/org/ladybird/Ladybird/Epiphany/icons");
+    for (auto const* style_sheet : { "tab-sidebar.css", "screenshot.css" }) {
+        auto* provider = gtk_css_provider_new();
+        auto path = ByteString::formatted("/org/ladybird/Ladybird/Epiphany/{}", style_sheet);
+        gtk_css_provider_load_from_resource(provider, path.characters());
+        gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        g_object_unref(provider);
+    }
+}
+
 void Application::did_connect_to_hub()
 {
     // The browser's own pages that this process answers, which the Hub learns of as they are registered.
@@ -163,6 +185,17 @@ void Application::did_connect_to_hub()
     auto send_ui_info = +[](GObject*, GParamSpec*, gpointer) {
         Application::the().send_ui_info();
     };
+    load_epiphany_resources();
+
+    // NB: The settings that this process changes, such as the vertical tabs, go to the Hub, which keeps them, as in the
+    //     Qt frontend.
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->set_settings_from_hub(settings().serialize_json());
+    settings().on_persist = [](JsonValue const& settings) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->send_settings_changes(settings);
+    };
+
     auto* style_manager = adw_style_manager_get_default();
     g_signal_connect(style_manager, "notify::dark", G_CALLBACK(send_ui_info), nullptr);
     g_signal_connect(style_manager, "notify::high-contrast", G_CALLBACK(send_ui_info), nullptr);
@@ -772,6 +805,174 @@ WebUIPages& Application::web_ui_pages_for_hub()
     if (!m_web_ui_pages)
         m_web_ui_pages = make<WebUIPages>();
     return *m_web_ui_pages;
+}
+
+void Application::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
+{
+    Extensions::set_actions(move(actions), has_loaded_extensions);
+    for (auto& window : m_windows)
+        window->update_extensions_button();
+}
+
+bool Application::show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize size)
+{
+    // NB: The popup opens for the tab on display, in its window, and for no other.
+    auto* window = window_of_view(owner_view_id);
+    auto* tab = window ? window->current_tab() : nullptr;
+    if (!tab || tab->view().view_id() != owner_view_id)
+        return false;
+    window->show_extension_popup(view_id, extension_id, size);
+    return true;
+}
+
+void Application::resize_extension_popup(u64 view_id, Gfx::IntSize size)
+{
+    for (auto& window : m_windows) {
+        if (window->resize_extension_popup(view_id, size))
+            return;
+    }
+}
+
+void Application::close_extension_popup(u64 view_id)
+{
+    for (auto& window : m_windows) {
+        if (window->close_extension_popup(view_id))
+            return;
+    }
+}
+
+void Application::show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt)
+{
+    auto* parent = parent_for_dialogs();
+    if (!parent) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_answer_extension_install(prompt.request_id, false);
+        return;
+    }
+    Extensions::show_install_prompt(prompt, GTK_WIDGET(parent));
+}
+
+void Application::choose_extension_to_install()
+{
+    Extensions::choose_file_to_install(parent_for_dialogs());
+}
+
+// NB: What extensions ask of the tabs and windows, as far as this frontend can do it: a window cannot be told where to
+//     go on the desktop, and a tab cannot move from one window to another.
+void Application::do_window_request(WebView::WindowRequest const& request, Function<void(Optional<String> error, Optional<u64> window_key)> on_done)
+{
+    using Kind = WebView::WindowRequest::Kind;
+
+    auto find_tab = [&](u64 view_id, BrowserWindow*& window) -> Tab* {
+        window = window_of_view(view_id);
+        auto* view = RemoteView::find(view_id);
+        return window && view ? window->tab_for_view(*view) : nullptr;
+    };
+    auto find_window = [&](u64 window_key) -> BrowserWindow* {
+        for (auto& window : m_windows) {
+            if (window->hub_window_key() == window_key)
+                return window.ptr();
+        }
+        return nullptr;
+    };
+
+    BrowserWindow* window = nullptr;
+    Tab* tab = request.view_id.has_value() ? find_tab(*request.view_id, window) : nullptr;
+    if (request.view_id.has_value() && !tab) {
+        on_done("The tab is gone"_string, {});
+        return;
+    }
+
+    switch (request.kind) {
+    case Kind::MoveTabs:
+        for (auto const& move : request.moves) {
+            BrowserWindow* source = nullptr;
+            auto* moved_tab = find_tab(move.view_id, source);
+            if (!moved_tab) {
+                on_done("The tab is gone"_string, {});
+                return;
+            }
+            if (source->hub_window_key() != move.window_key) {
+                on_done("Tabs cannot move to another window"_string, {});
+                return;
+            }
+            source->move_tab_to(*moved_tab, static_cast<int>(move.index));
+        }
+        on_done({}, {});
+        return;
+    case Kind::ActivateTab:
+        window->activate_tab(*tab);
+        on_done({}, {});
+        return;
+    case Kind::SetTabPinned:
+        window->set_tab_pinned(*tab, request.pinned);
+        on_done({}, {});
+        return;
+    case Kind::OpenWindow: {
+        if (tab) {
+            on_done("Tabs cannot move to another window"_string, {});
+            return;
+        }
+        auto& new_window = this->new_window(request.urls);
+        if (request.state == WebView::WindowState::Maximized)
+            gtk_window_maximize(new_window.gtk_window());
+        else if (request.state == WebView::WindowState::Fullscreen)
+            gtk_window_fullscreen(new_window.gtk_window());
+        else if (request.state == WebView::WindowState::Minimized)
+            gtk_window_minimize(new_window.gtk_window());
+        new_window.report_window_to_hub();
+        on_done({}, new_window.hub_window_key());
+        return;
+    }
+    case Kind::ChangeWindow: {
+        auto* target = find_window(request.window_key);
+        if (!target) {
+            on_done("The window is gone"_string, {});
+            return;
+        }
+        auto* gtk_window = target->gtk_window();
+        if (request.state.has_value()) {
+            switch (*request.state) {
+            case WebView::WindowState::Normal:
+                gtk_window_unfullscreen(gtk_window);
+                gtk_window_unmaximize(gtk_window);
+                break;
+            case WebView::WindowState::Maximized:
+                gtk_window_maximize(gtk_window);
+                break;
+            case WebView::WindowState::Fullscreen:
+                gtk_window_fullscreen(gtk_window);
+                break;
+            case WebView::WindowState::Minimized:
+                gtk_window_minimize(gtk_window);
+                break;
+            }
+        }
+        if (request.width.has_value() || request.height.has_value()) {
+            int width = 0;
+            int height = 0;
+            gtk_window_get_default_size(gtk_window, &width, &height);
+            gtk_window_set_default_size(gtk_window, max(request.width.value_or(width), 1), max(request.height.value_or(height), 1));
+        }
+        if (request.focused == true || request.draw_attention)
+            target->present();
+        target->report_window_to_hub();
+        on_done({}, {});
+        return;
+    }
+    case Kind::RemoveWindow: {
+        auto* target = find_window(request.window_key);
+        if (!target) {
+            on_done("The window is gone"_string, {});
+            return;
+        }
+        // NB: The window closes as when the user closes it, once its pages may close.
+        gtk_window_close(target->gtk_window());
+        on_done({}, {});
+        return;
+    }
+    }
+    VERIFY_NOT_REACHED();
 }
 
 void Application::show_extension_notice(String const& title, String const& text)

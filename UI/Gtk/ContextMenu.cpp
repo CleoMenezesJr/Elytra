@@ -6,8 +6,11 @@
 
 #include <LibURL/Parser.h>
 #include <LibWebView/URL.h>
+#include <UI/Gtk/Application.h>
+#include <UI/Gtk/BrowserWindow.h>
 #include <UI/Gtk/ContextMenu.h>
 #include <UI/Gtk/MenuBuilder.h>
+#include <UI/Gtk/Tab.h>
 #include <UI/Gtk/WebContentView.h>
 #include <UI/Qt/ApplicationCore.h>
 #include <UI/Qt/HubConnection.h>
@@ -203,6 +206,17 @@ static void build_page_menu(MenuBuilder& menu, WebContentView& view, ContextMenu
     menu.add_section();
     if (is_about_page)
         menu.add_item("_Save Page As…"sv, on_view(view_id, [](RemoteView& view) { view.download_url(view.url(), RemoteView::PromptForPath::Yes); }), view.url().scheme().is_one_of("http"sv, "https"sv, "file"sv));
+    if (is_about_page) {
+        menu.add_item("_Take Screenshot…"sv, [view_id] {
+            auto* view = RemoteView::find(view_id);
+            if (!view)
+                return;
+            Application::the().for_each_window([&](BrowserWindow& window) {
+                if (auto* tab = window.tab_for_view(*view))
+                    window.toggle_screenshot(*tab);
+            });
+        });
+    }
     if (is_about_page)
         menu.add_item("_View Page Source"sv, on_view(view_id, [](RemoteView& view) { view.view_source(); }), view.can_view_source());
     if (view.can_report_website_issue())
@@ -306,7 +320,7 @@ static void build_media_menu(MenuBuilder& menu, WebContentView& view, ContextMen
     add_inspect_element_item(menu, view_id, request);
 }
 
-void build_context_menu(MenuBuilder& menu, WebContentView& view, ContextMenuRequest const& request)
+static void build_menu_for_request(MenuBuilder& menu, WebContentView& view, ContextMenuRequest const& request)
 {
     switch (request.kind) {
     case ContextMenuKind::Page:
@@ -337,6 +351,40 @@ void build_context_menu(MenuBuilder& menu, WebContentView& view, ContextMenuRequ
         break;
     }
     build_page_menu(menu, view, request);
+}
+
+// NB: The items of extensions come last, each extension's in a section of its own, named for it once it has more than
+//     one. A GtkPopoverMenu that runs actions has no submenus, so the items of a submenu come in order in the section.
+static void add_extension_items(MenuBuilder& menu, u64 view_id, ContextMenuRequest const& request)
+{
+    for (auto const& extension_menu : request.extension_menus) {
+        auto const& items = extension_menu.items;
+        size_t top_level_count = 0;
+        for (auto const& item : items)
+            top_level_count += item.parent_id.has_value() ? 0 : 1;
+        menu.add_section(top_level_count > 1 ? extension_menu.extension_name.bytes_as_string_view() : StringView {});
+        for (auto const& item : items) {
+            if (item.type == "separator"sv)
+                continue;
+            auto has_children = any_of(items, [&](auto const& other) { return other.parent_id == item.id; });
+            if (has_children)
+                continue;
+            auto click = [view_id, item_id = item.id] {
+                if (auto* hub = HubConnection::the_if_connected())
+                    hub->async_view_click_extension_menu_item(view_id, item_id);
+            };
+            if (item.type.is_one_of("checkbox"sv, "radio"sv))
+                menu.add_check_item(item.title, item.checked, move(click), item.enabled);
+            else
+                menu.add_item(item.title, move(click), item.enabled);
+        }
+    }
+}
+
+void build_context_menu(MenuBuilder& menu, WebContentView& view, ContextMenuRequest const& request)
+{
+    build_menu_for_request(menu, view, request);
+    add_extension_items(menu, view.view_id(), request);
 }
 
 }

@@ -81,9 +81,12 @@ private:
     virtual bool supports_picture_in_picture() const override { return false; }
     virtual bool supports_clipboard_type(ClipboardType) const override { return true; }
     virtual bool supports_system_menu_bar() const override { return false; }
-    virtual bool supports_vertical_tabs() const override { return false; }
+    virtual bool supports_vertical_tabs() const override { return true; }
+    // NB: GNOME's accent color colors the interface and the pages, so the browser's own themes have no place.
+    virtual bool supports_color_themes() const override { return false; }
     virtual bool supports_private_browsing_windows() const override { return true; }
-    virtual bool supports_client_side_window_decorations() const override { return true; }
+    // NB: libadwaita always draws the window's own decorations, so there is nothing for the user to choose.
+    virtual bool supports_client_side_window_decorations() const override { return false; }
     virtual bool platform_reports_scroll_momentum() const override { return false; }
     virtual bool platform_scrolls_elastically() const override { return false; }
     virtual bool platform_scrollbar_track_press_jumps() const override;
@@ -147,14 +150,15 @@ private:
 
     virtual WebUIPages& web_ui_pages_for_hub() override;
 
-    // FIXME: Extensions.
-    virtual void extension_actions_changed(Vector<Hub::ExtensionAction>, bool) override { }
-    virtual bool show_extension_popup(u64, u64, String const&, Gfx::IntSize) override { return false; }
-    virtual void resize_extension_popup(u64, Gfx::IntSize) override { }
-    virtual void close_extension_popup(u64) override { }
-    virtual void show_extension_install_prompt(Hub::ExtensionInstallPrompt const&) override { }
+    // The extensions' actions, popups and prompts, which the windows show as GNOME Web does.
+    virtual void extension_actions_changed(Vector<Hub::ExtensionAction>, bool has_loaded_extensions) override;
+    virtual bool show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize) override;
+    virtual void resize_extension_popup(u64 view_id, Gfx::IntSize) override;
+    virtual void close_extension_popup(u64 view_id) override;
+    virtual void show_extension_install_prompt(Hub::ExtensionInstallPrompt const&) override;
+    virtual void do_window_request(WebView::WindowRequest const&, Function<void(Optional<String> error, Optional<u64> window_key)> on_done) override;
     virtual void show_extension_notice(String const& title, String const& text) override;
-    virtual void choose_extension_to_install() override { }
+    virtual void choose_extension_to_install() override;
 
     GtkWindow* parent_for_dialogs() const;
 

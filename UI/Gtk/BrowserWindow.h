@@ -16,7 +16,10 @@
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/Settings.h>
 #include <UI/Gtk/LocationEntry.h>
+#include <UI/Gtk/DownloadsButton.h>
+#include <UI/Gtk/Screenshot.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/SessionStore.h>
 
@@ -26,10 +29,13 @@ namespace Ladybird {
 
 class RemoteView;
 class Tab;
+class WebContentView;
 
 // A browser window, made as GNOME Web makes its own: an AdwApplicationWindow with a header bar, whose tabs an
 // AdwTabView holds and an AdwTabBar shows, and an AdwToastOverlay for what the window tells the user in passing.
-class BrowserWindow final : public BookmarkStoreObserver {
+class BrowserWindow final
+    : public BookmarkStoreObserver
+    , public WebView::SettingsObserver {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
@@ -74,6 +80,22 @@ public:
     void view_state_did_change(Tab&);
 
     void show_toast(AdwToast*);
+
+    // The extensions menu of the header bar, as in GNOME Web: the actions of the extensions, and the popup of one.
+    void update_extensions_button();
+    void show_extension_popup(u64 view_id, String const& extension_id, Gfx::IntSize);
+    bool resize_extension_popup(u64 view_id, Gfx::IntSize);
+    bool close_extension_popup(u64 view_id);
+
+    // Extensions see the windows and their tabs as the window reports them to the Hub, at each change.
+    u64 hub_window_key() const { return m_hub_window_key; }
+    void report_window_to_hub(Optional<u64> moved_view_id = {});
+    int index_of_tab(Tab const&) const;
+    void move_tab_to(Tab&, int index);
+    void set_tab_pinned(Tab&, bool pinned);
+
+    // Starts taking a screenshot of the tab's page, or stops the one being taken, as GNOME Web's shortcut does.
+    void toggle_screenshot(Tab&);
 
     // The tab's search found these matches, which the find bar shows while the tab is the current one.
     void find_in_page_result_changed(Tab&);
@@ -125,6 +147,21 @@ private:
 
     void window_fullscreen_state_changed();
 
+    // The tabs go in a sidebar instead of the tab bar while the user wants vertical tabs, as in GNOME Web.
+    virtual void tab_settings_changed() override { sync_tab_sidebar(); }
+    virtual void appearance_changed() override { sync_appearance(); }
+    void sync_appearance();
+    void build_tab_sidebar(GtkWidget* content);
+    void sync_tab_sidebar();
+    void sync_tab_sidebar_width();
+    void toggle_tab_sidebar();
+
+    // With everything in the sidebar, the header bar goes to the top of the sidebar, and the address under it.
+    void set_toolbar_in_sidebar(bool);
+
+    void build_extensions_button(GtkWidget* header_bar);
+    void dismiss_extension_popup();
+
     void build_find_bar(GtkWidget* toolbar_view);
     void show_find_bar();
     void hide_find_bar();
@@ -144,6 +181,41 @@ private:
     GSimpleActionGroup* m_actions { nullptr };
 
     AdwToolbarView* m_toolbar_view { nullptr };
+
+    GtkWidget* m_header_bar { nullptr };
+    GtkWidget* m_sidebar_start_controls { nullptr };
+    GtkWidget* m_sidebar_end_controls { nullptr };
+    GtkWidget* m_location_clamp { nullptr };
+    AdwToolbarView* m_sidebar_toolbar_view { nullptr };
+    GtkWidget* m_sidebar_location_bar { nullptr };
+    bool m_toolbar_is_in_sidebar { false };
+
+    AdwOverlaySplitView* m_tab_split_view { nullptr };
+    GtkWidget* m_tab_sidebar { nullptr };
+    GtkWidget* m_collapse_sidebar_button { nullptr };
+    GtkWidget* m_new_tab_button { nullptr };
+    GtkWidget* m_home_button { nullptr };
+
+    GtkWidget* m_extensions_button { nullptr };
+    GtkWidget* m_extensions_stack { nullptr };
+    GtkWidget* m_extensions_list_page { nullptr };
+    GtkWidget* m_extensions_list { nullptr };
+    GtkWidget* m_extension_popup_page { nullptr };
+    GtkWidget* m_extension_popup_label { nullptr };
+    OwnPtr<WebContentView> m_extension_popup_view;
+
+    u64 m_hub_window_key { 0 };
+    bool m_reported_closing_to_hub { false };
+    GtkWidget* m_tab_overview_button { nullptr };
+    GSimpleAction* m_vertical_tabs_action { nullptr };
+    GSimpleAction* m_collapse_tab_sidebar_action { nullptr };
+    bool m_tab_sidebar_shown { false };
+    bool m_tab_sidebar_overlaid { false };
+    bool m_tab_sidebar_revealed_at_edge { false };
+    // The column of icons shows the whole sidebar while the pointer is on it, if the user wants it to.
+    bool m_tab_sidebar_hover_expanded { false };
+    guint m_tab_sidebar_hover_timeout_id { 0 };
+    guint m_tab_sidebar_sync_tick_id { 0 };
 
     // The tab whose page fills the screen, and whether the user had made the window fill it before the page did.
     Tab* m_fullscreen_tab { nullptr };
@@ -166,6 +238,9 @@ private:
     bool m_close_preflight_is_running { false };
 
     Vector<NonnullOwnPtr<Tab>> m_tabs;
+    OwnPtr<ScreenshotSession> m_screenshot_session;
+    OwnPtr<DownloadsButton> m_downloads_button;
+    void end_screenshot_session();
     // The tabs whose page already let them go, which the window closes without asking it again.
     HashTable<Tab*> m_tabs_closing_without_prompt;
 };

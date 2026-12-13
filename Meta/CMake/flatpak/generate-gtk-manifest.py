@@ -47,6 +47,9 @@ def main():
     opts.append("-DLADYBIRD_GUI_FRAMEWORK=Gtk")
     ladybird["config-opts"] = opts
 
+    # NB: The helper processes keep FONTCONFIG_FILE, which Ladybird lets through to them.
+    manifest["finish-args"].append("--env=FONTCONFIG_FILE=/app/share/ladybird/fonts.conf")
+
     out = HERE / "org.ladybird.Ladybird.Gtk.json"
     out.write_text(json.dumps(manifest, indent=4) + "\n")
     print(out)
