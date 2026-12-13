@@ -10,6 +10,8 @@ the GTK frontend is distributed under the GPL-3.0-or-later as a whole.
 | `ephy-sidebar-hide-symbolic.svg`, `ephy-sidebar-hide-symbolic-rtl.svg` | `src/resources/` in the same commit |
 | `ephy-downloads-paintable.c`, `ephy-downloads-paintable.h`, `ephy-download-symbolic.svg`, `ephy-download-done-symbolic.svg` | `src/` and `src/resources/` of the `interactive-screenshot` branch, commit `63c1e8204` |
 | `tab-sidebar.css` | The tab sidebar rules at the end of `src/resources/style.css` in the same commit |
+| `ephy-site-menu-button-symbolic.gpa`, `ephy-shield-safe-symbolic.svg`, `ephy-permission-generic-symbolic.svg`, `channel-insecure-symbolic.svg` | `src/resources/` of the `interactive-screenshot` branch, commit `63c1e8204` |
+| `incognito.css` | The incognito mode rules at the start of `src/resources/style.css` in the same commit |
 | `screenshot.css` | The `.screenshot-toolbar` rules that the `interactive-screenshot` branch (Cleo Menezes Jr.) adds to `src/resources/style.css`, commit `63c1e8204` |
 
 `config.h` is ours: it stands in for the one that Epiphany's build generates.

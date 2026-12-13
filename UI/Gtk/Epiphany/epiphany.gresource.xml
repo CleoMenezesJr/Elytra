@@ -3,9 +3,14 @@
   <gresource prefix="/org/ladybird/Ladybird/Epiphany">
     <file>tab-sidebar.css</file>
     <file>screenshot.css</file>
+    <file>incognito.css</file>
+    <file>ephy-site-menu-button-symbolic.gpa</file>
     <file alias="icons/scalable/actions/ephy-sidebar-hide-symbolic.svg">ephy-sidebar-hide-symbolic.svg</file>
     <file alias="icons/scalable/actions/ephy-sidebar-hide-symbolic-rtl.svg">ephy-sidebar-hide-symbolic-rtl.svg</file>
     <file alias="icons/scalable/actions/ephy-download-symbolic.svg">ephy-download-symbolic.svg</file>
     <file alias="icons/scalable/actions/ephy-download-done-symbolic.svg">ephy-download-done-symbolic.svg</file>
+    <file alias="icons/scalable/actions/ephy-shield-safe-symbolic.svg">ephy-shield-safe-symbolic.svg</file>
+    <file alias="icons/scalable/actions/ephy-permission-generic-symbolic.svg">ephy-permission-generic-symbolic.svg</file>
+    <file alias="icons/scalable/actions/channel-insecure-symbolic.svg">channel-insecure-symbolic.svg</file>
   </gresource>
 </gresources>

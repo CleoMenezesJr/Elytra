@@ -1,0 +1,40 @@
+/* incognito mode */
+.incognito-mode .top-bar.raised,
+.incognito-mode .bottom-bar.raised {
+  background-color: #eaf2fc;
+}
+
+.incognito-mode .top-bar.raised:backdrop,
+.incognito-mode .bottom-bar.raised:backdrop {
+  background-color: #eaf0f7;
+}
+
+@media (prefers-color-scheme: dark) {
+  /* dark style */
+  .incognito-mode .top-bar.raised,
+  .incognito-mode .bottom-bar.raised {
+    background-color: #252f49;
+  }
+
+  .incognito-mode .top-bar.raised:backdrop,
+  .incognito-mode .bottom-bar.raised:backdrop {
+    background-color: #1c2438;
+  }
+}
+
+.incognito-mode .top-bar.raised {
+  background-image: cross-fade(10% -gtk-icontheme('user-not-tracked-symbolic'), image(transparent));
+  background-position: 168px calc((46px - 64px) / 2);
+  background-size: 64px 64px;
+  background-repeat: no-repeat;
+}
+
+.incognito-mode .top-bar.raised:backdrop {
+  background-image: cross-fade(5% -gtk-icontheme('user-not-tracked-symbolic'), image(transparent));
+  transition: background 200ms ease-out;
+}
+
+.incognito-mode.narrow .top-bar.raised {
+  background-position: 16px calc((46px - 64px) / 2);
+}
+
