@@ -44,6 +44,20 @@ Tab::Tab(BrowserWindow& window, Optional<u64> hub_view_id, WebView::IsPrivate is
     gtk_widget_set_visible(m_link_label, FALSE);
     gtk_overlay_add_overlay(GTK_OVERLAY(m_overlay), m_link_label);
 
+    // NB: Each side has its arrow, so that a swipe that turns around fades one out and the other in.
+    for (auto back : { true, false }) {
+        auto* indicator = gtk_button_new_from_icon_name(back ? "go-previous-symbolic" : "go-next-symbolic");
+        gtk_widget_add_css_class(indicator, "osd");
+        gtk_widget_add_css_class(indicator, "circular");
+        gtk_widget_set_halign(indicator, back ? GTK_ALIGN_START : GTK_ALIGN_END);
+        gtk_widget_set_valign(indicator, GTK_ALIGN_CENTER);
+        gtk_widget_set_can_target(indicator, FALSE);
+        gtk_widget_set_can_focus(indicator, FALSE);
+        gtk_widget_set_visible(indicator, FALSE);
+        gtk_overlay_add_overlay(GTK_OVERLAY(m_overlay), indicator);
+        (back ? m_swipe_back_indicator : m_swipe_forward_indicator) = indicator;
+    }
+
     set_up_view_callbacks();
     update_crash_overlay();
 }
@@ -284,6 +298,10 @@ void Tab::set_up_view_callbacks()
     view.on_restore_window = [this] {
         if (m_window.is_current_tab(*this))
             gtk_window_unmaximize(m_window.gtk_window());
+    };
+
+    view.on_swipe_progress = [this](double progress) {
+        update_swipe_indicator(progress);
     };
 
     view.on_crash_overlay_state_change = [this](bool) {
@@ -735,6 +753,26 @@ PasskeyPrompt& Tab::passkey_prompt()
 }
 
 // As GNOME Web's, a crashed page gives way to a page that says so, and offers to load it again.
+void Tab::update_swipe_indicator(double progress)
+{
+    // NB: The arrow comes in from the side it goes to, and is whole once the fingers went far enough.
+    static constexpr int margin = 12;
+    static constexpr int travel = 48;
+    auto update = [&](GtkWidget* indicator, double amount) {
+        if (amount <= 0) {
+            gtk_widget_set_visible(indicator, FALSE);
+            return;
+        }
+        auto offset = max(margin - static_cast<int>((1 - amount) * travel), 0);
+        gtk_widget_set_margin_start(indicator, offset);
+        gtk_widget_set_margin_end(indicator, offset);
+        gtk_widget_set_opacity(indicator, amount < 1 ? amount * 0.7 : 1);
+        gtk_widget_set_visible(indicator, TRUE);
+    };
+    update(m_swipe_back_indicator, -progress);
+    update(m_swipe_forward_indicator, progress);
+}
+
 void Tab::update_crash_overlay()
 {
     if (!m_view->crash_overlay_active()) {

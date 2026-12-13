@@ -14,6 +14,8 @@ struct LadybirdWebView {
     Ladybird::WebContentView* impl;
     double pointer_x;
     double pointer_y;
+    // The scale of the pinch at its last step, as GTK gives it from the start of the pinch.
+    double pinch_scale;
 };
 
 struct LadybirdWebViewClass {
@@ -204,6 +206,27 @@ static gboolean on_scroll(GtkEventControllerScroll* controller, gdouble dx, gdou
     return GDK_EVENT_STOP;
 }
 
+static void on_pinch_begin(GtkGesture*, GdkEventSequence*, gpointer user_data)
+{
+    LADYBIRD_WEB_VIEW(user_data)->pinch_scale = 1;
+}
+
+static void on_pinch_scale_changed(GtkGestureZoom* gesture, double scale, gpointer user_data)
+{
+    auto* self = LADYBIRD_WEB_VIEW(user_data);
+    auto* impl = self->impl;
+    if (!impl || scale <= 0 || self->pinch_scale <= 0)
+        return;
+
+    double x = self->pointer_x;
+    double y = self->pointer_y;
+    gtk_gesture_get_bounding_box_center(GTK_GESTURE(gesture), &x, &y);
+    auto state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
+    auto continues_gesture = self->pinch_scale != 1;
+    impl->enqueue_pinch_event(x, y, scale / self->pinch_scale - 1, continues_gesture, state);
+    self->pinch_scale = scale;
+}
+
 static void ladybird_web_view_init(LadybirdWebView* self)
 {
     auto* widget = GTK_WIDGET(self);
@@ -248,7 +271,23 @@ static void ladybird_web_view_init(LadybirdWebView* self)
 
     auto* scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
     g_signal_connect(scroll, "scroll", G_CALLBACK(on_scroll), self);
+    // NB: Only a touchpad begins and ends its scrolls, and only its scrolls can go back or forward.
+    g_signal_connect_swapped(scroll, "scroll-begin", G_CALLBACK(+[](LadybirdWebView* self) {
+        if (self->impl)
+            self->impl->begin_scroll_gesture();
+    }),
+        self);
+    g_signal_connect_swapped(scroll, "scroll-end", G_CALLBACK(+[](LadybirdWebView* self) {
+        if (self->impl)
+            self->impl->end_scroll_gesture();
+    }),
+        self);
     gtk_widget_add_controller(widget, scroll);
+
+    auto* zoom = gtk_gesture_zoom_new();
+    g_signal_connect(zoom, "begin", G_CALLBACK(on_pinch_begin), self);
+    g_signal_connect(zoom, "scale-changed", G_CALLBACK(on_pinch_scale_changed), self);
+    gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(zoom));
 }
 
 LadybirdWebView* ladybird_web_view_new()

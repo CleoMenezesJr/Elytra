@@ -47,6 +47,15 @@ public:
     // A key goes through the input method first, which may take it to compose text, as with a dead key.
     void handle_key_event(GtkEventControllerKey*, Web::KeyEvent::Type, guint keyval, guint keycode, GdkModifierType);
     void enqueue_scroll_event(double x, double y, double dx, double dy, GdkScrollUnit, GdkModifierType);
+    // A pinch of the touchpad zooms the page, by a scale relative to the last step of the pinch.
+    void enqueue_pinch_event(double x, double y, double scale_delta, bool continues_gesture, GdkModifierType);
+
+    // Two fingers that scroll sideways past what the page can scroll go back or forward in its history, as in GNOME Web.
+    void begin_scroll_gesture();
+    void end_scroll_gesture();
+    // How far the fingers went towards going back (below 0) or forward (above 0), where 1 is far enough, and 0 once the
+    // gesture is over.
+    Function<void(double progress)> on_swipe_progress;
 
     // The site that holds the pointer, which the window tells the user of, or none.
     Optional<String> const& pointer_lock_host() const { return m_pointer_lock_host; }
@@ -94,6 +103,14 @@ private:
     Web::DevicePixelSize m_viewport_size;
     double m_last_pointer_x { 0 };
     double m_last_pointer_y { 0 };
+
+    void did_finish_handling_scroll(Web::MouseEvent const&, Web::EventResult);
+    bool m_in_scroll_gesture { false };
+    bool m_swipe_is_ours { false };
+    void swipe_by(double dx);
+    double m_last_scroll_x { 0 };
+    double m_last_scroll_y { 0 };
+    double m_swipe_distance { 0 };
 
     // NB: The Compositor paints into a backing store again once another is presented, so the texture holds a copy.
     GdkTexture* m_texture { nullptr };

@@ -84,6 +84,10 @@ WebContentView::WebContentView(Optional<u64> hub_view_id, WebView::IsPrivate is_
     set_presents_from_cpu_memory(true);
     set_page_background_color_to_system_canvas(adw_style_manager_get_dark(adw_style_manager_get_default()));
 
+    on_finish_handling_mouse_event = [this](Web::MouseEvent const& event, Web::EventResult result) {
+        did_finish_handling_scroll(event, result);
+    };
+
     on_ready_to_paint = [this] {
         m_texture_is_stale = true;
         gtk_widget_queue_draw(widget());
@@ -510,10 +514,91 @@ void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, double x, 
     enqueue_input_event(move(event));
 }
 
+void WebContentView::enqueue_pinch_event(double x, double y, double scale_delta, bool continues_gesture, GdkModifierType state)
+{
+    auto device_pixel_ratio = this->device_pixel_ratio();
+    Web::PinchEvent event {
+        .position = { static_cast<int>(x * device_pixel_ratio), static_cast<int>(y * device_pixel_ratio) },
+        .modifiers = gdk_modifier_to_web(state),
+        .scale_delta = scale_delta,
+        .continues_gesture = continues_gesture,
+    };
+    enqueue_input_event(move(event));
+}
+
+// NB: The distance that the fingers go past the edge to go back or forward, in pixels, about as far as in GNOME Web.
+static constexpr double swipe_distance = 150;
+
+void WebContentView::begin_scroll_gesture()
+{
+    m_in_scroll_gesture = true;
+    m_swipe_is_ours = false;
+    m_swipe_distance = 0;
+}
+
+// NB: The page hears that the fingers left the touchpad, as from the platforms that tell the phases of a scroll.
+void WebContentView::end_scroll_gesture()
+{
+    if (!exchange(m_in_scroll_gesture, false))
+        return;
+    auto device_pixel_ratio = this->device_pixel_ratio();
+    auto position = Web::DevicePixelPoint { static_cast<int>(m_last_scroll_x * device_pixel_ratio), static_cast<int>(m_last_scroll_y * device_pixel_ratio) };
+    Web::MouseEvent event {
+        .type = Web::MouseEvent::Type::MouseWheel,
+        .position = position,
+        .screen_position = position,
+        .wheel_delta_precision = Web::WheelDeltaPrecision::Precise,
+        .scroll_gesture_phase = Web::ScrollGesturePhase::Ended,
+    };
+    enqueue_input_event(move(event));
+
+    if (!exchange(m_swipe_is_ours, false))
+        return;
+    auto distance = exchange(m_swipe_distance, 0);
+    if (on_swipe_progress)
+        on_swipe_progress(0);
+    if (distance <= -swipe_distance && can_navigate_back())
+        traverse_the_history_by_delta(-1);
+    else if (distance >= swipe_distance && can_navigate_forward())
+        traverse_the_history_by_delta(1);
+}
+
+void WebContentView::swipe_by(double dx)
+{
+    auto distance = m_swipe_distance + dx;
+    if ((distance < 0 && !can_navigate_back()) || (distance > 0 && !can_navigate_forward()))
+        distance = 0;
+    m_swipe_distance = distance;
+    if (on_swipe_progress)
+        on_swipe_progress(clamp(m_swipe_distance / swipe_distance, -1.0, 1.0));
+}
+
+// The page tells of the first step of a touchpad scroll whether no scroller can take it, and the gesture is then the
+// browser's: the steps after it go to the swipe and no more to the page, as in the Qt frontend on macOS.
+void WebContentView::did_finish_handling_scroll(Web::MouseEvent const& event, Web::EventResult result)
+{
+    if (result != Web::EventResult::NothingToScroll || !m_in_scroll_gesture || m_swipe_is_ours)
+        return;
+    if (event.type != Web::MouseEvent::Type::MouseWheel || event.scroll_gesture_phase != Web::ScrollGesturePhase::Ongoing)
+        return;
+    // NB: With no page that way, the gesture stays the page's, which may still scroll the other way.
+    auto dx = event.wheel_delta_x / device_pixel_ratio();
+    if ((dx < 0 && !can_navigate_back()) || (dx > 0 && !can_navigate_forward()))
+        return;
+    m_swipe_is_ours = true;
+    swipe_by(dx);
+}
+
 void WebContentView::enqueue_scroll_event(double x, double y, double dx, double dy, GdkScrollUnit unit, GdkModifierType state)
 {
     // NB: The field that the message points at moves away as the page scrolls.
     hide_validation_message();
+    m_last_scroll_x = x;
+    m_last_scroll_y = y;
+    if (m_swipe_is_ours && unit == GDK_SCROLL_UNIT_SURFACE) {
+        swipe_by(dx);
+        return;
+    }
     auto device_pixel_ratio = this->device_pixel_ratio();
     auto position = Web::DevicePixelPoint { static_cast<int>(x * device_pixel_ratio), static_cast<int>(y * device_pixel_ratio) };
 
@@ -529,6 +614,8 @@ void WebContentView::enqueue_scroll_event(double x, double y, double dx, double 
         event.wheel_delta_x = dx * device_pixel_ratio;
         event.wheel_delta_y = dy * device_pixel_ratio;
         event.wheel_delta_precision = Web::WheelDeltaPrecision::Precise;
+        if (m_in_scroll_gesture)
+            event.scroll_gesture_phase = Web::ScrollGesturePhase::Ongoing;
     } else {
         // A wheel scrolls by notches, of three lines each, as other browsers on GNOME do.
         static constexpr double pixels_per_notch = 3 * 40.0;

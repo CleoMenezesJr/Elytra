@@ -90,6 +90,10 @@ private:
 
     GtkWidget* m_overlay { nullptr };
     GtkWidget* m_link_label { nullptr };
+    // An arrow at the side of the page that two fingers swiping sideways go back or forward to.
+    GtkWidget* m_swipe_back_indicator { nullptr };
+    GtkWidget* m_swipe_forward_indicator { nullptr };
+    void update_swipe_indicator(double progress);
     AdwTabPage* m_page { nullptr };
 
     // The page's dialog on display, which the page may also close itself.
