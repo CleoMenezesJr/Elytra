@@ -1,0 +1,144 @@
+/*
+ * Copyright (c) 2026, Johan Dahlin <jdahlin@gmail.com>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <LibGfx/Bitmap.h>
+#include <LibWebCommon/HTML/SelectItem.h>
+#include <LibWebCommon/Page/InputEvent.h>
+#include <UI/Gtk/WaylandPointerLock.h>
+#include <UI/Gtk/Widgets/LadybirdWebView.h>
+#include <UI/Qt/RemoteView.h>
+
+#include <gtk/gtk.h>
+
+namespace Ladybird {
+
+class MenuBuilder;
+
+// A view of a page that the Hub hosts, shown in a GTK widget. The view copies each frame that the Compositor presents
+// into a texture for GTK to draw.
+class WebContentView final : public RemoteView {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    WebContentView(Optional<u64> hub_view_id, WebView::IsPrivate);
+    virtual ~WebContentView() override;
+
+    GtkWidget* widget() const { return GTK_WIDGET(m_widget); }
+
+    void snapshot(GtkSnapshot*);
+    void did_allocate(int width, int height);
+    void did_change_scale_factor();
+    void did_change_focus(bool has_focus);
+    void did_move_pointer_to(double x, double y)
+    {
+        m_last_pointer_x = x;
+        m_last_pointer_y = y;
+    }
+    void did_change_mapped(bool mapped);
+
+    void enqueue_native_event(Web::MouseEvent::Type, double x, double y, unsigned button, GdkModifierType, int click_count);
+    void enqueue_native_event(Web::KeyEvent::Type, guint keyval, guint keycode, GdkModifierType, Optional<u32> typed_code_point = {});
+    // A key goes through the input method first, which may take it to compose text, as with a dead key.
+    void handle_key_event(GtkEventControllerKey*, Web::KeyEvent::Type, guint keyval, guint keycode, GdkModifierType);
+    void enqueue_scroll_event(double x, double y, double dx, double dy, GdkScrollUnit, GdkModifierType);
+
+    // The site that holds the pointer, which the window tells the user of, or none.
+    Optional<String> const& pointer_lock_host() const { return m_pointer_lock_host; }
+    bool pointer_is_locked() const { return m_pointer_lock_host.has_value(); }
+    Function<void()> on_pointer_lock_changed;
+
+    // A menu of the page's, at a point of it in device pixels. Its items are the actions of the "context" prefix.
+    void show_context_menu(MenuBuilder&, Gfx::IntPoint device_position);
+
+    // A key the page did not take, which the window's shortcuts may then.
+    Function<void(guint keyval, GdkModifierType)> on_unhandled_key;
+    // Links and files the user dropped on the page, which the page did not take for itself.
+    Function<void(Vector<URL::URL> const&)> on_urls_dropped;
+
+private:
+    // ^RemoteView
+    virtual void did_request_context_menu(WebView::ContextMenuRequest const&) override;
+    virtual Optional<ScreenRects> screen_rects() const override;
+    virtual void update_zoom() override { gtk_widget_queue_draw(widget()); }
+
+    static Hub::View::InitialState initial_state_for(GtkWidget*, WebView::IsPrivate);
+    static Core::AnonymousBuffer system_theme();
+    void update_theme();
+    void update_cursor(Gfx::Cursor const&);
+    double scale_factor() const;
+    void update_texture(Gfx::Bitmap const&, Gfx::IntSize);
+
+    // Shows a menu at a point of the page, given in device pixels, as a popover of the view's widget.
+    GtkWidget* show_popover_menu(GMenuModel*, GActionGroup*, char const* prefix, Gfx::IntPoint, int minimum_width = 0);
+    void close_popover_menu(GtkWidget*&);
+
+    void show_validation_message(Gfx::IntPoint device_position, Utf16String const& message);
+    void hide_validation_message();
+
+    void lock_pointer(String host);
+    void unlock_pointer();
+    // The view lets go of the pointer at once, as when it loses the focus, and the page hears of it later.
+    void give_up_pointer_lock();
+    void enqueue_locked_pointer_event(Web::MouseEvent, double dx, double dy);
+
+    void show_select_dropdown(u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> const&);
+    void select_dropdown_did_close();
+
+    LadybirdWebView* m_widget { nullptr };
+    Web::DevicePixelSize m_viewport_size;
+    double m_last_pointer_x { 0 };
+    double m_last_pointer_y { 0 };
+
+    // NB: The Compositor paints into a backing store again once another is presented, so the texture holds a copy.
+    GdkTexture* m_texture { nullptr };
+    Gfx::Bitmap const* m_texture_bitmap { nullptr };
+    Gfx::IntSize m_texture_size;
+    bool m_texture_is_stale { true };
+
+    gulong m_style_manager_handler { 0 };
+
+    void update_input_method();
+    void input_method_committed(char const* text);
+    void input_method_preedit_changed();
+    bool input_method_retrieve_surrounding();
+    bool input_method_delete_surrounding(int offset, int n_chars);
+
+    void setup_drop_target();
+    void enqueue_drag_event(Web::DragEvent::Type, Vector<Web::HTML::SelectedFile> = {}, OwnPtr<Web::BrowserInputData> = {});
+
+    // NB: GTK hands over what is dragged only some time after the drag comes in, and the page hears of the drag from then.
+    bool m_drag_has_started { false };
+    double m_drag_x { 0 };
+    double m_drag_y { 0 };
+
+    GtkIMContext* m_im_context { nullptr };
+    // What the input method committed while it looked at the key being handled, which goes with that key.
+    bool m_is_filtering_key { false };
+    Optional<ByteString> m_text_committed_while_filtering;
+    bool m_has_preedit { false };
+
+    OwnPtr<WaylandPointerLock> m_pointer_lock;
+    Optional<String> m_pointer_lock_host;
+    u64 m_pointer_lock_number { 0 };
+    // Where the pointer was when the page locked it, in the widget's coordinates, which every event of the locked
+    // pointer happens at.
+    double m_pointer_lock_x { 0 };
+    double m_pointer_lock_y { 0 };
+
+    GtkWidget* m_validation_message { nullptr };
+    guint m_validation_message_timeout { 0 };
+
+    GtkWidget* m_context_menu { nullptr };
+    GtkWidget* m_select_dropdown { nullptr };
+    // The request that the dropdown on display answers, once the user picks an option or closes it.
+    Optional<u64> m_select_dropdown_request_id;
+    Optional<u32> m_select_dropdown_choice;
+};
+
+}

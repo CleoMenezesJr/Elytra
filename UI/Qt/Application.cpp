@@ -74,11 +74,14 @@
 #include <UI/Qt/ProcessManagerWindow.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/SessionStore.h>
+#include <UI/Qt/ExtensionInstall.h>
+#include <UI/Qt/ExtensionPopover.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/VersionPage.h>
 #include <UI/Qt/WebContentView.h>
+#include <UI/Qt/WindowToolbar.h>
 #include <UI/Qt/WebUIPage.h>
 
 #if defined(AK_OS_MACOS)
@@ -550,61 +553,7 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
 }
 
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-#    if defined(AK_OS_MACOS)
-// What the Hub gets its end of the connection from. The thread that answers the Hub can outlive connecting.
-struct HubBootstrap : public AtomicRefCounted<HubBootstrap> {
-    IPC::TransportBootstrapMachServer server;
-};
-#    endif
-
-ErrorOr<ByteString> Application::hub_executable_path()
-{
-    for (auto const& path : TRY(WebView::get_paths_for_helper_process("ladybird-hub"sv))) {
-        if (!Core::System::access(path, X_OK).is_error())
-            return path;
-    }
-    return Error::from_string_literal("Unable to find the Hub");
-}
-
-Hub::UIInfo Application::current_ui_info() const
-{
-    Hub::UIInfo info;
-    info.ui_font_family = ui_font_family();
-    info.system_font_family = system_font_family();
-    info.interface_color_scheme = interface_color_scheme();
-    info.supports_picture_in_picture = supports_picture_in_picture();
-    info.has_location_source = Core::GeolocationProvider::is_available();
-    // NB: The Hub reads this before it first asks for a position, which is long before the UI's provider could tell it.
-    if (info.has_location_source) {
-        if (auto provider = Core::GeolocationProvider::create(); !provider.is_error())
-            info.location_authorization = provider.value()->authorization();
-    }
-    info.has_translator = has_translator();
-    info.has_spell_checker = m_spell_checker != nullptr;
-    info.spell_checker_learns_for_every_tag = m_spell_checker && m_spell_checker->learns_for_every_tag();
-    info.spell_checker_can_suggest = m_spell_checker && m_spell_checker->can_suggest();
-    if (m_capture_authorizer) {
-        info.microphone_authorization = m_capture_authorizer->authorization(WebView::CaptureDevice::Microphone);
-        info.camera_authorization = m_capture_authorizer->authorization(WebView::CaptureDevice::Camera);
-    }
-    info.supports_selection_clipboard = supports_clipboard_type(ClipboardType::Selection);
-    info.supports_system_menu_bar = supports_system_menu_bar();
-    info.supports_vertical_tabs = supports_vertical_tabs();
-    info.supports_private_browsing_windows = supports_private_browsing_windows();
-    info.supports_client_side_window_decorations = supports_client_side_window_decorations();
-    info.reports_scroll_momentum = platform_reports_scroll_momentum();
-    info.scrolls_elastically = platform_scrolls_elastically();
-    info.scrollbar_track_press_jumps = platform_scrollbar_track_press_jumps();
-    info.scrollbars_always_shown = platform_scrollbars_always_shown();
-    info.prefers_reduced_motion = platform_prefers_reduced_motion();
-    info.prefers_more_contrast = platform_prefers_more_contrast();
-    info.preferred_languages = platform_preferred_languages();
-    info.presentation_gpu_device = platform_presentation_gpu_device();
-    info.presentation_drm_format_modifiers = platform_presentation_drm_format_modifiers();
-    return info;
-}
-
-[[maybe_unused]] static bool user_wants_to_replace_unresponsive_browser()
+bool Application::user_wants_to_replace_unresponsive_browser()
 {
     QMessageBox dialog;
     dialog.setIcon(QMessageBox::Warning);
@@ -623,10 +572,8 @@ Hub::UIInfo Application::current_ui_info() const
     return dialog.clickedButton() == close_button;
 }
 
-ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
+void Application::create_platform_services()
 {
-    auto hub_path = TRY(hub_executable_path());
-
 #    if defined(LADYBIRD_HAS_TRANSLATOR)
     m_translator = create_platform_translator();
     // The Hub decides what to offer for each page, so it hears whenever a language's download starts or finishes.
@@ -646,140 +593,35 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     m_default_browser = make<DefaultBrowserLinux>(move(desktop_id));
 #    endif
 
-    IPC::MessageBuffer ui_info_buffer;
-    IPC::Encoder encoder { ui_info_buffer };
-    TRY(encoder.encode(current_ui_info()));
+}
 
-    Vector<ByteString> hub_arguments;
-    for (auto argument : arguments.strings.slice(1))
-        hub_arguments.append(argument);
+Vector<ByteString> Application::platform_urls_to_open()
+{
 #    if defined(AK_OS_MACOS)
     // NB: When macOS launches the browser to open a URL or a file, such as a link clicked in another app, the URL is in a
     //     launch Apple event to this process, never in argv. The Hub opens it like a URL from the command line, and
     //     hands it to the browser already running for the profile, if there is one.
-    hub_arguments.extend(take_urls_from_launch_apple_events());
-#    endif
-    // FIXME: Pass the Hub's options before any "--" in the browser arguments so the Hub doesn't treat them as URLs.
-    hub_arguments.append(ByteString::formatted("--ui-info={}", encode_hex(ui_info_buffer.data().span())));
-    hub_arguments.append(ByteString::formatted("--ui-pid={}", Core::System::getpid()));
-
-#    if defined(AK_OS_MACOS)
-    // NB: This must answer while the main thread waits for the Hub to initialize, so it answers on its own thread.
-    //     Every round uses the same server, as its name cannot be registered again right after it was let go of.
-    auto hub_bootstrap = adopt_ref(*new HubBootstrap);
-    IPC::MachBootstrapListener bootstrap_listener { WebView::mach_server_name_for_process("Ladybird-UI"sv, Core::System::getpid()) };
-    if (!bootstrap_listener.is_initialized())
-        return Error::from_string_literal("Unable to start the Mach server for the Hub");
-    bootstrap_listener.on_bootstrap_request = [hub_bootstrap](IPC::MachBootstrapListener::BootstrapRequest request) {
-        if (auto result = hub_bootstrap->server.handle_bootstrap_request(request.pid, move(request.reply_port)); result.is_error())
-            dbgln("Unable to bootstrap the Hub: {}", result.error());
-    };
-    hub_arguments.append(ByteString::formatted("--ui-mach-server={}", bootstrap_listener.server_port_name()));
-#    endif
-
-    // NB: A browser that is already running for the profile takes what we were asked to open. One that does not answer
-    //     can be ended to start in its place, which is for the user to decide.
-    Optional<Hub::InitialState> initial_state;
-    // NB: The user agrees to end the browser that they were asked about. One that started after that, as when another
-    //     launch replaced the first one meanwhile, is not ended without asking again.
-    Optional<UnixDateTime> replace_browser_from_before;
-    while (!initial_state.has_value()) {
-        auto round_arguments = hub_arguments;
-        if (replace_browser_from_before.has_value())
-            round_arguments.append(ByteString::formatted("--replace-unresponsive-browser-from-before={}", replace_browser_from_before->milliseconds_since_epoch()));
-        round_arguments.extend(s_urls_opened_before_browser_started);
-        // NB: A browser that this round finds unresponsive was there before the round began.
-        [[maybe_unused]] auto time_before_round = UnixDateTime::now();
-
-        Core::ProcessSpawnOptions spawn_options {
-            .name = "ladybird-hub"sv,
-            .executable = hub_path,
-            .arguments = round_arguments,
-        };
-
-#    if defined(AK_OS_MACOS)
-        auto port_a_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
-        auto port_a_send = TRY(port_a_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
-        auto port_b_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
-        auto port_b_send = TRY(port_b_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
-
-        // The Hub may receive startup messages before it has constructed its transport.
-        IPC::Transport::raise_receive_queue_limit(port_b_recv);
-
-        auto transport = TRY(IPC::Transport::create(move(port_a_recv), move(port_b_send)));
-
-        Optional<Core::Process> spawned_process;
-        {
-            MutexLocker child_registration_locker(hub_bootstrap->server.child_registration_lock());
-            spawned_process = TRY(Core::Process::spawn(spawn_options));
-            hub_bootstrap->server.register_child_transport(spawned_process->pid(), IPC::TransportBootstrapMachPorts { move(port_b_recv), move(port_a_send) });
-        }
-        auto process = spawned_process.release_value();
+    return take_urls_from_launch_apple_events();
 #    else
-        auto sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
-
-        spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
-        auto process = TRY(Core::Process::spawn(spawn_options));
-        sockets[1].close();
-
-        auto transport = TRY(IPC::Transport::adopt_socket(move(sockets[0])));
+    return {};
 #    endif
-        m_hub_connection = adopt_ref(*new HubConnection(move(transport)));
+}
 
-        // The Hub can find that there is nothing for us to do, as when another process has this profile and takes our
-        // URLs, or when asked for its usage. It ends right away then, and how it ended is how we end.
-        auto state_or_error = m_hub_connection->try_initialize();
-        if (!state_or_error.is_error()) {
-            initial_state = state_or_error.release_value();
-            m_restart_command.hub = move(process);
-            break;
-        }
+Vector<ByteString> Application::urls_opened_before_browser_started() const
+{
+    return s_urls_opened_before_browser_started;
+}
 
-        m_hub_connection = nullptr;
-        auto exit_status = TRY(process.wait_for_termination());
-#    if !defined(AK_OS_WINDOWS)
-        // FIXME: Ask on Windows as well, once the Hub can end an unresponsive browser there.
-        if (exit_status == WebView::BrowserProcess::unresponsive_browser_exit_status) {
-            if (user_wants_to_replace_unresponsive_browser()) {
-                replace_browser_from_before = time_before_round;
-                continue;
-            }
-        }
-#    endif
-        m_exit_status_if_done = exit_status;
-        return {};
-    }
-    auto state = initial_state.release_value();
-    m_hub_connection->did_initialize();
+void Application::did_spawn_hub(Core::Process process)
+{
+    m_restart_command.hub = move(process);
+}
 
-    m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(TRY(JsonValue::from_string(state.settings_json))));
-    create_session_store(state.data_directory, state.persists_sessions);
-    create_history_store(state.data_directory, state.uses_sql_database);
-    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
-
-    m_browser_options.disable_sandbox = state.sandbox_is_disabled ? WebView::DisableSandbox::Yes : WebView::DisableSandbox::No;
-    WebView::CrashReport::set_sandbox_is_disabled(m_browser_options.disable_sandbox);
-
-    // NB: Reports stay in files, which both of us read. This process keeps its own for when it crashes, and the next
-    //     launch recovers that the same as one of the Hub's.
-    auto& crash_report_store = WebView::CrashReportStore::the();
-    crash_report_store.set_directory(move(state.crash_report_directory));
-    if (auto result = crash_report_store.initialize_browser_crash_handler(); result.is_error())
-        warnln("Could not prepare UI crash reporting: {}", result.error());
-
-    m_browser_options.urls = move(state.urls);
-    m_browser_options.raw_urls = move(state.raw_urls);
-    m_browser_options.new_window = state.new_window;
-    m_browser_options.devtools_port = state.devtools_port;
-    if (state.devtools_enabled)
-        m_devtools_port = state.devtools_port;
-    m_gpu_painting_enabled = state.gpu_painting_enabled;
-    m_profile_is_temporary = state.profile_is_temporary;
+void Application::did_receive_initial_state(Hub::InitialState& state)
+{
 #    if defined(AK_OS_MACOS)
     set_profile_application_icon(state.profile_identifier, state.profile_identity, state.profile_is_temporary);
 #    endif
-
-    RemoteDownloads::the().set_downloads(state.downloads);
 
     initialize_platform_actions({
         .user_agent = move(state.user_agent),
@@ -788,62 +630,20 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
         .blocks_pop_ups = state.blocks_pop_ups,
         .devtools_enabled = state.devtools_enabled,
     });
+}
 
-    WebView::ReportSubmission::set_post_function([](auto const& url, auto headers, auto body, auto on_response) -> Function<void()> {
-        auto request_id = HubConnection::the().post_report(url, move(headers), move(body), [on_response = move(on_response)](auto response) {
-            on_response({ .had_network_error = response.had_network_error, .response_code = response.response_code, .headers = move(response.headers), .body = move(response.body) });
-        });
-        return [request_id] {
-            if (auto* hub = HubConnection::the_if_connected())
-                hub->stop_request(request_id);
-        };
+void Application::did_connect_to_hub()
+{
+    // NB: The user can give the browser the microphone or the camera, or choose another default browser, in the system
+    //     settings at any time, and comes back to the browser after doing it.
+    QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, [this](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive)
+            application_did_become_active();
     });
-
-#    if defined(AK_OS_MACOS)
-    // NB: The system tells of this through the run loop, and only this process has one.
-    if (!Core::Environment::has("TZ"sv)) {
-        m_time_zone_watcher = TRY(Core::TimeZoneWatcher::create());
-        m_time_zone_watcher->on_time_zone_changed = [] {
-            if (auto* hub = HubConnection::the_if_connected())
-                hub->async_system_time_zone_changed();
-        };
-    }
-#    endif
-
-    // NB: The user can give the browser the microphone or the camera in the system settings at any time, and comes back
-    //     to the browser after doing it.
-    if (m_capture_authorizer) {
-        QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, [this](Qt::ApplicationState state) {
-            if (state != Qt::ApplicationActive)
-                return;
-            auto* hub = HubConnection::the_if_connected();
-            if (!hub)
-                return;
-            for (auto device : { WebView::CaptureDevice::Microphone, WebView::CaptureDevice::Camera })
-                hub->async_capture_authorization_changed(device, m_capture_authorizer->authorization(device));
-        });
-    }
-
-    // The user can choose another default browser in the system settings at any time, and comes back to the browser
-    // after doing it.
-    if (m_default_browser) {
-        m_default_browser->on_status_change = [this] {
-            if (auto* hub = HubConnection::the_if_connected())
-                hub->async_default_browser_status_changed(m_default_browser->status());
-        };
-        QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, [this](Qt::ApplicationState state) {
-            if (state == Qt::ApplicationActive)
-                m_default_browser->refresh();
-        });
-        m_default_browser->refresh();
-    }
 
     // NB: The UI info holds the interface color scheme, which changes with the interface theme as well as with the
     //     system's appearance. The views take it from the Hub only after this, as they update their palettes later.
-    auto send_ui_info = [this] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_ui_info_changed(current_ui_info());
-    };
+    auto send_ui_info = [this] { this->send_ui_info(); };
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::changed, send_ui_info);
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::interface_appearance_changed, send_ui_info);
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::reduced_motion_changed, send_ui_info);
@@ -851,10 +651,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     // Pages take the font of system-ui from the application font, which can arrive from the desktop's settings portal
     // after startup.
     QObject::connect(&SystemAppearance::the(), &SystemAppearance::interface_font_changed, send_ui_info);
-    // The Hub may have started with what we told it before a change that came in the meantime.
-    send_ui_info();
     s_browser_has_started = true;
-    return {};
 }
 
 Vector<WebView::ProcessSnapshot> Application::process_snapshots()
@@ -885,7 +682,6 @@ Vector<WebView::ProcessSnapshot> Application::process_snapshots()
     return snapshots;
 }
 
-bool Application::has_translator() const { return m_translator != nullptr; }
 Optional<int> Application::exit_status_if_done() const { return m_exit_status_if_done; }
 
 ErrorOr<int> Application::execute()
@@ -1428,159 +1224,6 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
         if (m_openssl_mismatch_awaiting_window.has_value())
             show_openssl_mismatch_card(window);
     }
-}
-
-SessionLaunchPolicy Application::launch_restore_policy() const
-{
-    // Without the setting, only pinned tabs come back; with it, every window and tab does.
-    if (Application::settings().restore_previous_session())
-        return SessionLaunchPolicy::Everything;
-    return SessionLaunchPolicy::PinnedOnly;
-}
-
-void Application::create_session_store(ByteString const& data_directory, bool persists_sessions)
-{
-    auto session_store = [&]() -> ErrorOr<NonnullOwnPtr<SessionStore>> {
-        if (!persists_sessions)
-            return SessionStore::create();
-
-        // Fall back without modifying the existing Sessions database.
-        auto session_database = TRY(Database::Database::create(data_directory, "Sessions"sv, { .foreign_keys = Database::Database::ForeignKeys::Yes }));
-        if (TRY(SessionStore::migrate_schema(session_database)) != Database::MigrationOutcome::Success)
-            return Error::from_string_literal("Sessions database was created by a newer Ladybird version");
-        return SessionStore::create(session_database, launch_restore_policy());
-    }();
-    if (session_store.is_error()) {
-        dbgln("Sessions will not be persisted this session: {}", session_store.error());
-        m_session_store = SessionStore::create();
-    } else {
-        m_session_store = session_store.release_value();
-    }
-
-    m_session_store->on_closed_units_changed = [this] {
-        on_recently_closed_entries_changed();
-    };
-
-#if !defined(AK_OS_WINDOWS) && defined(LADYBIRD_HUB_IN_OWN_PROCESS)
-    // A run stopped by SIGINT or SIGTERM ends like a quit, rather than like a crash: It saves the session, leaves its
-    // windows for the next launch to recover, and records a clean exit. The Hub hears of a signal sent to it alone, and
-    // passes it on.
-    if (m_session_store->is_persistent()) {
-        for (auto signal_number : { SIGINT, SIGTERM }) {
-            m_session_signal_handlers.append(Core::EventLoop::register_signal(signal_number, [this](int) {
-                quit_for_signal();
-            }));
-        }
-    }
-#endif
-}
-
-void Application::create_history_store(ByteString const& data_directory, bool uses_sql_database)
-{
-    auto create_autocomplete_service = [&](Optional<ByteString> history_database_directory) {
-        m_autocomplete_service = make<WebView::AutocompleteService>(Core::EventLoop::current(), move(history_database_directory));
-    };
-
-    if (!uses_sql_database) {
-        m_favicon_store = WebView::FaviconStore::create();
-        m_history_store = WebView::HistoryStore::create_disabled();
-        create_autocomplete_service({});
-        return;
-    }
-
-    auto created = [&]() -> ErrorOr<bool> {
-        // The History database is shared by the favicon and history stores. Preflight both before applying either
-        // migration so a database that is too new remains untouched.
-        auto database = TRY(Database::Database::create(data_directory, "History"sv));
-        auto favicons_outcome = TRY(WebView::FaviconStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
-        auto history_outcome = TRY(WebView::HistoryStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
-        if (favicons_outcome != Database::MigrationOutcome::Success || history_outcome != Database::MigrationOutcome::Success)
-            return false;
-        if (TRY(WebView::FaviconStore::migrate_schema(database)) != Database::MigrationOutcome::Success)
-            return false;
-        if (TRY(WebView::HistoryStore::migrate_schema(database)) != Database::MigrationOutcome::Success)
-            return false;
-        m_favicon_store = TRY(WebView::FaviconStore::create(database));
-        m_history_store = TRY(WebView::HistoryStore::create(database));
-        return true;
-    }();
-    if (!created.is_error() && created.value()) {
-        m_should_remove_unreferenced_favicons = true;
-        // NB: The omnibox reads the history on a thread of its own, with a connection of its own.
-        create_autocomplete_service(data_directory);
-        return;
-    }
-
-    if (created.is_error())
-        dbgln("Unable to open the History database: {}", created.error());
-    else
-        dbgln("History database was created by a newer Ladybird version; favicons and history will not be persisted this session");
-    m_favicon_store = WebView::FaviconStore::create();
-    m_history_store = WebView::HistoryStore::create(*m_favicon_store);
-    create_autocomplete_service({});
-}
-
-Function<void()> Application::fetch_remote_suggestions(WebView::SearchEngine const& engine, String const& query, WebView::IsPrivate is_private, Function<void(RemoteResponse)> on_response)
-{
-    auto request_id = HubConnection::the().fetch_search_suggestions(engine.name, query, is_private,
-        [on_response = move(on_response)](HubConnection::RequestResponse response) {
-            auto content_type = HTTP::HeaderList::create(move(response.headers))->get("Content-Type"sv);
-            on_response({
-                .had_network_error = response.had_network_error,
-                .response_code = response.response_code,
-                .content_type = move(content_type),
-                .body = MUST(ByteBuffer::copy(response.body.bytes())),
-            });
-        });
-    return [request_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->stop_request(request_id);
-    };
-}
-
-WebView::FaviconStore& Application::favicon_store(WebView::IsPrivate is_private)
-{
-    if (is_private == WebView::IsPrivate::No)
-        return *s_the->m_favicon_store;
-    if (!s_the->m_private_favicon_store)
-        s_the->m_private_favicon_store = WebView::FaviconStore::create();
-    return *s_the->m_private_favicon_store;
-}
-
-// NB: The favicons of history and of bookmarks share a store, so it is only once the bookmarks are read that the
-//     ones nothing uses any more are known.
-void Application::remove_unreferenced_favicons(HashTable<String> referenced_hashes)
-{
-    if (!m_should_remove_unreferenced_favicons)
-        return;
-    m_should_remove_unreferenced_favicons = false;
-
-    for (auto& hash : m_history_store->referenced_favicon_hashes())
-        referenced_hashes.set(move(hash));
-    m_favicon_store->remove_unreferenced_favicons(referenced_hashes);
-}
-
-SessionStore& Application::session_store(WebView::IsPrivate is_private)
-{
-    if (is_private == WebView::IsPrivate::No)
-        return *s_the->m_session_store;
-
-    // NB: Private windows keep nothing for the next run, and the next private session starts with nothing.
-    if (!s_the->m_private_session_store)
-        s_the->m_private_session_store = SessionStore::create();
-    return *s_the->m_private_session_store;
-}
-
-void Application::did_clear_history_since(UnixDateTime since)
-{
-    m_history_store->remove_entries_accessed_since(since);
-    for (auto* store : { m_session_store.ptr(), m_private_session_store.ptr() }) {
-        if (!store)
-            continue;
-        if (auto result = store->remove_entries_accessed_since(since); result.is_error())
-            dbgln("Unable to remove closed session entries: {}", result.error());
-    }
-    on_recently_closed_entries_changed();
 }
 
 void Application::quit_for_signal()
@@ -3029,69 +2672,6 @@ NonnullRefPtr<Application::BookmarkPromise> Application::display_edit_bookmark_f
     return display_add_or_edit_bookmark_folder_dialog(active_tab(), BookmarkDialog::Type::EditFolder, current_folder.folder().title, parent_folder_id, current_folder.id);
 }
 
-WebView::NotificationBackend& Application::notification_backend()
-{
-    if (m_notification_backend)
-        return *m_notification_backend;
-
-    m_notification_backend = create_notification_backend();
-    if (!m_notification_backend)
-        m_notification_backend = make<WebView::NoOpNotificationBackend>();
-    m_notification_backend->on_shown = [](u64 id) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_notification_shown(id);
-    };
-    m_notification_backend->on_failed = [](u64 id) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_notification_failed(id);
-    };
-    m_notification_backend->on_clicked = [](u64 id) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_notification_clicked(id);
-    };
-    m_notification_backend->on_closed = [](u64 id, WebView::NotificationBackend::ByUser by_user) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_notification_closed(id, by_user == WebView::NotificationBackend::ByUser::Yes);
-    };
-    return *m_notification_backend;
-}
-
-void Application::resolve_external_url_handler_for_hub(u64 request_id, URL::URL const& url)
-{
-    resolve_external_url_handler(url, [this, request_id](RefPtr<WebView::ExternalURLHandler> handler) {
-        auto* hub = HubConnection::the_if_connected();
-        if (!hub)
-            return;
-        if (!handler) {
-            hub->async_external_url_handler_resolved(request_id, Optional<u64> {}, String {}, false);
-            return;
-        }
-        auto handler_id = m_next_external_url_handler_id++;
-        auto application_name = handler->application_name();
-        auto is_ladybird = handler->is_ladybird();
-        m_external_url_handlers.set(handler_id, handler.release_nonnull());
-        hub->async_external_url_handler_resolved(request_id, handler_id, move(application_name), is_ladybird);
-    });
-}
-
-void Application::launch_external_url(u64 handler_id, u64 request_id, URL::URL const& url)
-{
-    auto handler = m_external_url_handlers.get(handler_id);
-    if (!handler.has_value()) {
-        HubConnection::the().async_external_url_launched(request_id, false);
-        return;
-    }
-    (*handler)->launch(url, [request_id](bool launched) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_external_url_launched(request_id, launched);
-    });
-}
-
-void Application::release_external_url_handler(u64 handler_id)
-{
-    m_external_url_handlers.remove(handler_id);
-}
-
 void Application::report_active_view() const
 {
     if (m_bookmarks)
@@ -3158,6 +2738,69 @@ void Application::update_cpu_painting_bars() const
 void Application::on_recently_closed_entries_changed() const
 {
     update_reopen_recently_closed_actions();
+}
+
+void Application::view_state_did_change(RemoteView& view) const
+{
+    // NB: The application actions follow the active view only, and background tabs change state often.
+    if (auto* tab = active_tab(); tab && tab->is_loaded() && &tab->view() == &view)
+        update_actions_for_active_view();
+}
+
+void Application::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
+{
+    set_extension_actions(move(actions), has_loaded_extensions);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->toolbar().update_extensions_button();
+    }
+}
+
+// The popup shows in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
+// moved on before it opened, so it closes.
+bool Application::show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize size)
+{
+    auto* owner_view = RemoteView::find(owner_view_id);
+    auto* window = window_of_view(owner_view_id);
+    auto* tab = window ? window->current_tab() : nullptr;
+    if (!owner_view || !tab || !tab->is_loaded() || &tab->view() != owner_view)
+        return false;
+
+    // NB: The header names the extension as the Hub knows it, never as its page calls itself.
+    auto extension_name = qstring_from_ak_string(extension_id);
+    for (auto const& action : extension_actions()) {
+        if (action.extension_id == extension_id)
+            extension_name = qstring_from_ak_string(action.display_name);
+    }
+    window->toolbar().show_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
+    return true;
+}
+
+void Application::resize_extension_popup(u64 view_id, Gfx::IntSize size)
+{
+    if (auto* popover = ExtensionPopover::find(view_id))
+        popover->set_page_size(size);
+}
+
+void Application::close_extension_popup(u64 view_id)
+{
+    if (auto* popover = ExtensionPopover::find(view_id))
+        popover->close();
+}
+
+void Application::show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt)
+{
+    Ladybird::show_extension_install_prompt(prompt);
+}
+
+void Application::show_extension_notice(String const& title, String const& text)
+{
+    Ladybird::show_extension_notice(title, text);
+}
+
+void Application::choose_extension_to_install()
+{
+    Ladybird::choose_extension_to_install();
 }
 
 }

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <UI/Qt/Application.h>
+#include <UI/Qt/ApplicationCore.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloads.h>
 
@@ -121,9 +121,9 @@ void RemoteDownloads::resume_download(u64 id)
 void RemoteDownloads::open_path(ByteString const& path, StringView error_message)
 {
     if (auto path_string = String::from_byte_string(path); !path_string.is_error())
-        Application::the().open_file(path_string.value());
+        ApplicationCore::the_core().open_file(path_string.value());
     else
-        Application::the().display_error_dialog(error_message);
+        ApplicationCore::the_core().display_error_dialog(error_message);
 }
 
 // NB: The UI opens a download itself, as only it sees the user ask for that. The Hub cannot have the UI open any file.

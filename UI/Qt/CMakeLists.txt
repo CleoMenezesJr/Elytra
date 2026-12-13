@@ -16,6 +16,7 @@ add_library(ladybird_impl STATIC
     AllTabsPopover.cpp
     Application.cpp
     ApplicationActions.cpp
+    ApplicationCore.cpp
     Autocomplete.cpp
     BackgroundTabLoader.cpp
     BookmarkDialog.cpp
@@ -59,8 +60,10 @@ add_library(ladybird_impl STATIC
     PlainText.cpp
     Popover.cpp
     ProcessManagerWindow.cpp
+    QtRemoteView.cpp
     RemoteDownloads.cpp
     RemoteView.cpp
+    RemoteViewHost.cpp
     ReportReview.cpp
     ScreenshotSelectionOverlay.cpp
     ScreenshotViewer.cpp

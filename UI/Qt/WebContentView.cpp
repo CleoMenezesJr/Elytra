@@ -139,7 +139,7 @@ struct AppKitScrollGestureData : Web::BrowserInputData {
 
 WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebContentViewInitialState initial_state)
     : WebContentViewBase(window)
-    , RemoteView(*this, hub_view_id,
+    , QtRemoteView(*this, hub_view_id,
           {
               .is_private = initial_state.is_private,
               .device_pixel_ratio = devicePixelRatio(),

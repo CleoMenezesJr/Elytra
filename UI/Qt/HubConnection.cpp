@@ -9,17 +9,11 @@
 #include <LibGamepad/SDLGamepadSource.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportOutbox.h>
-#include <UI/Qt/Application.h>
-#include <UI/Qt/Bookmarks.h>
-#include <UI/Qt/ExtensionInstall.h>
-#include <UI/Qt/ExtensionPopover.h>
+#include <UI/Qt/ApplicationCore.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/RemoteView.h>
-#include <UI/Qt/StringUtils.h>
-#include <UI/Qt/Tab.h>
 #include <UI/Qt/WebUIPage.h>
-#include <UI/Qt/WindowToolbar.h>
 
 namespace Ladybird {
 
@@ -330,109 +324,115 @@ void HubConnection::view_request_dictionary_lookup(u64 view_id, WebView::Diction
 
 void HubConnection::app_open_url_in_new_tab(URL::URL url, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private)
 {
-    Application::the().open_url_in_new_tab(url, activate_tab, source_view_id, is_private);
+    ApplicationCore::the_core().open_url_in_new_tab(url, activate_tab, source_view_id, is_private);
 }
 
 void HubConnection::app_open_url_in_new_window(URL::URL url, WebView::IsPrivate is_private)
 {
-    Application::the().open_url_in_new_window(move(url), move(is_private));
+    ApplicationCore::the_core().open_url_in_new_window(move(url), move(is_private));
 }
 
 void HubConnection::app_open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private)
 {
-    Application::the().open_navigation_in_new_tab(move(navigation), activate_tab, source_view_id, is_private);
+    ApplicationCore::the_core().open_navigation_in_new_tab(move(navigation), activate_tab, source_view_id, is_private);
 }
 
 void HubConnection::app_open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private)
 {
-    Application::the().open_navigation_in_new_window(move(navigation), move(is_private));
+    ApplicationCore::the_core().open_navigation_in_new_window(move(navigation), move(is_private));
 }
 
 void HubConnection::app_set_clipboard_text(String text, WebView::Application::ClipboardType type)
 {
-    Application::the().set_clipboard_text(move(text), move(type));
+    ApplicationCore::the_core().set_clipboard_text(move(text), move(type));
 }
 
 void HubConnection::app_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
 {
-    Application::the().insert_clipboard_item(move(item));
+    ApplicationCore::the_core().insert_clipboard_item(move(item));
 }
 
 void HubConnection::app_update_tabs_display()
 {
-    Application::the().update_tabs_display();
+    ApplicationCore::the_core().update_tabs_display();
 }
 
 void HubConnection::app_did_clear_history_since(UnixDateTime since)
 {
-    Application::the().did_clear_history_since(since);
+    ApplicationCore::the_core().did_clear_history_since(since);
 }
 
 void HubConnection::app_quit_for_signal()
 {
-    Application::the().quit_for_signal();
+    ApplicationCore::the_core().quit_for_signal();
 }
 
 void HubConnection::app_did_enable_devtools(u16 port)
 {
-    Application::the().did_enable_devtools(port);
+    ApplicationCore::the_core().did_enable_devtools(port);
 }
 
 void HubConnection::app_did_disable_devtools()
 {
-    Application::the().did_disable_devtools();
+    ApplicationCore::the_core().did_disable_devtools();
 }
 
 void HubConnection::app_gpu_painting_changed(bool gpu_painting_enabled)
 {
-    Application::the().did_change_gpu_painting(gpu_painting_enabled);
+    ApplicationCore::the_core().did_change_gpu_painting(gpu_painting_enabled);
 }
 
 void HubConnection::app_open_urls_in_new_tabs(Vector<URL::URL> urls)
 {
-    Application::the().open_urls_in_new_tabs(urls);
+    ApplicationCore::the_core().open_urls_in_new_tabs(urls);
 }
 
 void HubConnection::app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab)
 {
-    Application::the().open_view_in_new_tab(view_id, source_view_id, is_private, activate_tab);
+    ApplicationCore::the_core().open_view_in_new_tab(view_id, source_view_id, is_private, activate_tab);
 }
 
 void HubConnection::app_display_error_dialog(String message)
 {
-    Application::the().display_error_dialog(message);
+    ApplicationCore::the_core().display_error_dialog(message);
 }
 
 void HubConnection::app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version)
 {
-    Application::the().display_openssl_mismatch(curl_openssl_version, linked_openssl_version);
+    ApplicationCore::the_core().display_openssl_mismatch(curl_openssl_version, linked_openssl_version);
 }
 
 void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] Optional<URL::URL> release_notes, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
 {
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    Application::the().display_update_check_result(kind, version, release_notes, install_method, trigger);
+    ApplicationCore::the_core().display_update_check_result(kind, version, release_notes, install_method, trigger);
 #endif
 }
 
 void HubConnection::app_display_download_confirmation_dialog(String download_name, ByteString path)
 {
-    Application::the().display_download_confirmation_dialog(download_name, path);
+    ApplicationCore::the_core().display_download_confirmation_dialog(download_name, path);
 }
 
 void HubConnection::app_read_clipboard_text(u64 request_id, WebView::Application::ClipboardType type)
 {
-    async_answer_clipboard_text(request_id, Application::the().clipboard_text(type));
+    ApplicationCore::the_core().read_clipboard_text(type, [request_id](Utf16String text) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_answer_clipboard_text(request_id, move(text));
+    });
 }
 
 void HubConnection::app_read_clipboard_item(u64 request_id)
 {
-    async_answer_clipboard_item(request_id, Application::the().clipboard_item());
+    ApplicationCore::the_core().read_clipboard_item([request_id](Web::Clipboard::SystemClipboardItem item) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_answer_clipboard_item(request_id, move(item));
+    });
 }
 
 void HubConnection::app_ask_user_for_download_path(u64 request_id, ByteString file)
 {
-    Application::the().ask_user_for_download_path(request_id, file);
+    ApplicationCore::the_core().ask_user_for_download_path(request_id, file);
 }
 
 void HubConnection::download_added(Hub::DownloadState download)
@@ -452,84 +452,63 @@ void HubConnection::download_removed(u64 id, WebView::IsPrivate is_private)
 
 void HubConnection::pip_open(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size)
 {
-    Application::the().open_picture_in_picture_window(view_id, owner_view_id, video_size);
+    ApplicationCore::the_core().open_picture_in_picture_window(view_id, owner_view_id, video_size);
 }
 
 void HubConnection::pip_hide(u64 view_id)
 {
-    Application::the().hide_picture_in_picture_window(view_id);
+    ApplicationCore::the_core().hide_picture_in_picture_window(view_id);
 }
 
 void HubConnection::pip_set_video_size(u64 view_id, Gfx::IntSize video_size)
 {
-    Application::the().set_picture_in_picture_video_size(view_id, video_size);
+    ApplicationCore::the_core().set_picture_in_picture_video_size(view_id, video_size);
 }
 
 void HubConnection::pip_close(u64 view_id)
 {
-    Application::the().close_picture_in_picture_window(view_id);
+    ApplicationCore::the_core().close_picture_in_picture_window(view_id);
 }
 
 void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
 {
-    set_extension_actions(move(actions), has_loaded_extensions);
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
-            window->toolbar().update_extensions_button();
-    }
+    ApplicationCore::the_core().extension_actions_changed(move(actions), has_loaded_extensions);
 }
 
-// The popup shows in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
-// moved on before it opened, so it closes.
 void HubConnection::extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size)
 {
-    auto* owner_view = RemoteView::find(owner_view_id);
-    auto* window = Application::the().window_of_view(owner_view_id);
-    auto* tab = window ? window->current_tab() : nullptr;
-    if (!owner_view || !tab || !tab->is_loaded() || &tab->view() != owner_view) {
+    if (!ApplicationCore::the_core().show_extension_popup(view_id, owner_view_id, extension_id, size))
         async_extension_popup_dismissed(view_id);
-        return;
-    }
-
-    // NB: The header names the extension as the Hub knows it, never as its page calls itself.
-    auto extension_name = qstring_from_ak_string(extension_id);
-    for (auto const& action : extension_actions()) {
-        if (action.extension_id == extension_id)
-            extension_name = qstring_from_ak_string(action.display_name);
-    }
-    window->toolbar().show_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
 }
 
 void HubConnection::extension_popup_resize(u64 view_id, Gfx::IntSize size)
 {
-    if (auto* popover = ExtensionPopover::find(view_id))
-        popover->set_page_size(size);
+    ApplicationCore::the_core().resize_extension_popup(view_id, size);
 }
 
 void HubConnection::extension_popup_close(u64 view_id)
 {
-    if (auto* popover = ExtensionPopover::find(view_id))
-        popover->close();
+    ApplicationCore::the_core().close_extension_popup(view_id);
 }
 
 void HubConnection::extension_install_prompt(Hub::ExtensionInstallPrompt prompt)
 {
-    show_extension_install_prompt(prompt);
+    ApplicationCore::the_core().show_extension_install_prompt(prompt);
 }
 
 void HubConnection::extension_notice(String title, String text)
 {
-    show_extension_notice(title, text);
+    ApplicationCore::the_core().show_extension_notice(title, text);
 }
 
 void HubConnection::choose_extension_to_install()
 {
-    Ladybird::choose_extension_to_install();
+    ApplicationCore::the_core().choose_extension_to_install();
 }
 
 void HubConnection::media_session_update(Optional<Web::MediaSession::MediaSessionState> state)
 {
-    if (auto* backend = Application::the().media_session_platform_backend())
+    if (auto* backend = ApplicationCore::the_core().media_session_platform_backend())
         backend->update(state);
 }
 
@@ -538,7 +517,7 @@ void HubConnection::notification_show(u64 id, u64 page_id, Optional<u64> replace
     RefPtr<Gfx::Bitmap const> icon_bitmap;
     if (icon.has_value() && icon->is_valid())
         icon_bitmap = icon->bitmap();
-    Application::the().notification_backend().show({
+    ApplicationCore::the_core().notification_backend().show({
         .id = id,
         .page_id = Web::PageId { page_id },
         .replaces = replaces,
@@ -550,7 +529,7 @@ void HubConnection::notification_show(u64 id, u64 page_id, Optional<u64> replace
 
 void HubConnection::notification_close(u64 id)
 {
-    Application::the().notification_backend().close(id);
+    ApplicationCore::the_core().notification_backend().close(id);
 }
 
 Core::GeolocationProvider* HubConnection::ensure_geolocation_provider()
@@ -637,7 +616,7 @@ void HubConnection::geolocation_stop_watching(u64 id)
 
 void HubConnection::translator_detect_language(u64 request_id, Web::TranslationLanguageSample sample)
 {
-    auto* translator = Application::the().translator();
+    auto* translator = ApplicationCore::the_core().translator();
     if (!translator) {
         async_translator_language_detected(request_id, {});
         return;
@@ -649,7 +628,7 @@ void HubConnection::translator_detect_language(u64 request_id, Web::TranslationL
 
 void HubConnection::translator_target_languages(u64 request_id, String source_language, Vector<String> candidates)
 {
-    auto* translator = Application::the().translator();
+    auto* translator = ApplicationCore::the_core().translator();
     if (!translator) {
         async_translator_target_languages_ready(request_id, {});
         return;
@@ -661,20 +640,20 @@ void HubConnection::translator_target_languages(u64 request_id, String source_la
 
 void HubConnection::translator_create_session(u64 session_id, String source_language, String target_language, bool prefer_higher_quality)
 {
-    if (auto* translator = Application::the().translator())
+    if (auto* translator = ApplicationCore::the_core().translator())
         m_translator_sessions.set(session_id, translator->create_session(source_language, target_language, prefer_higher_quality));
 }
 
 void HubConnection::translator_choose_session_model_again(u64 session_id, bool prefer_higher_quality)
 {
     if (auto session = m_translator_sessions.get(session_id); session.has_value())
-        Application::the().translator()->choose_session_model_again(*session, prefer_higher_quality);
+        ApplicationCore::the_core().translator()->choose_session_model_again(*session, prefer_higher_quality);
 }
 
 void HubConnection::translator_close_session(u64 session_id)
 {
     if (auto session = m_translator_sessions.take(session_id); session.has_value())
-        Application::the().translator()->close_session(*session);
+        ApplicationCore::the_core().translator()->close_session(*session);
 }
 
 void HubConnection::translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit)
@@ -684,20 +663,20 @@ void HubConnection::translator_translate(u64 request_id, u64 session_id, Web::Tr
         async_translator_translation_finished(request_id, {});
         return;
     }
-    Application::the().translator()->translate(*session, move(unit), [this, request_id](Optional<Vector<Web::TranslationRun>> runs) {
+    ApplicationCore::the_core().translator()->translate(*session, move(unit), [this, request_id](Optional<Vector<Web::TranslationRun>> runs) {
         async_translator_translation_finished(request_id, runs);
     });
 }
 
 void HubConnection::translator_open_language_download_settings()
 {
-    if (auto* translator = Application::the().translator())
+    if (auto* translator = ApplicationCore::the_core().translator())
         translator->open_language_download_settings();
 }
 
 void HubConnection::capture_request_authorization(WebView::CaptureDevice device)
 {
-    auto* authorizer = Application::the().capture_authorizer();
+    auto* authorizer = ApplicationCore::the_core().capture_authorizer();
     if (!authorizer) {
         async_capture_authorization_changed(device, WebView::CaptureAuthorization::Authorized);
         return;
@@ -709,7 +688,7 @@ void HubConnection::capture_request_authorization(WebView::CaptureDevice device)
 
 void HubConnection::default_browser_make_default()
 {
-    auto* default_browser = Application::the().default_browser();
+    auto* default_browser = ApplicationCore::the_core().default_browser();
     if (!default_browser) {
         async_default_browser_make_default_finished(true, {});
         return;
@@ -765,13 +744,13 @@ WebView::SpellChecker::DocumentTag HubConnection::spell_document_tag(WebView::Sp
 void HubConnection::spell_checker_close_document(i64 document_tag)
 {
     auto native_tag = m_spell_document_tags.take(document_tag);
-    if (auto* spell_checker = Application::the().spell_checker(); spell_checker && native_tag.has_value())
+    if (auto* spell_checker = ApplicationCore::the_core().spell_checker(); spell_checker && native_tag.has_value())
         spell_checker->close_document_tag(*native_tag);
 }
 
 void HubConnection::spell_checker_check(u64 request_id, i64 document_tag, Utf16String text)
 {
-    auto* spell_checker = Application::the().spell_checker();
+    auto* spell_checker = ApplicationCore::the_core().spell_checker();
     if (!spell_checker) {
         async_spell_checker_checked(request_id, {});
         return;
@@ -783,7 +762,7 @@ void HubConnection::spell_checker_check(u64 request_id, i64 document_tag, Utf16S
 
 void HubConnection::spell_checker_guesses(u64 request_id, i64 document_tag, Utf16String word)
 {
-    auto* spell_checker = Application::the().spell_checker();
+    auto* spell_checker = ApplicationCore::the_core().spell_checker();
     if (!spell_checker) {
         async_spell_checker_guessed(request_id, {});
         return;
@@ -795,19 +774,19 @@ void HubConnection::spell_checker_guesses(u64 request_id, i64 document_tag, Utf1
 
 void HubConnection::spell_checker_ignore(i64 document_tag, Utf16String word)
 {
-    if (auto* spell_checker = Application::the().spell_checker())
+    if (auto* spell_checker = ApplicationCore::the_core().spell_checker())
         spell_checker->ignore(spell_document_tag(*spell_checker, document_tag), word);
 }
 
 void HubConnection::spell_checker_learn(i64 document_tag, Utf16String word)
 {
-    if (auto* spell_checker = Application::the().spell_checker())
+    if (auto* spell_checker = ApplicationCore::the_core().spell_checker())
         spell_checker->learn(spell_document_tag(*spell_checker, document_tag), word);
 }
 
 void HubConnection::spell_checker_suggest(u64 request_id, i64 document_tag, Utf16String text, u32 caret_offset)
 {
-    auto* spell_checker = Application::the().spell_checker();
+    auto* spell_checker = ApplicationCore::the_core().spell_checker();
     if (!spell_checker) {
         async_spell_checker_suggested(request_id, {});
         return;
@@ -819,7 +798,7 @@ void HubConnection::spell_checker_suggest(u64 request_id, i64 document_tag, Utf1
 
 void HubConnection::spell_checker_find_text_replacement(u64 request_id, i64 document_tag, Utf16String text)
 {
-    auto* spell_checker = Application::the().spell_checker();
+    auto* spell_checker = ApplicationCore::the_core().spell_checker();
     if (!spell_checker) {
         async_spell_checker_found_text_replacement(request_id, {});
         return;
@@ -831,27 +810,27 @@ void HubConnection::spell_checker_find_text_replacement(u64 request_id, i64 docu
 
 void HubConnection::app_focus_view_from_notification(u64 view_id)
 {
-    Application::the().focus_view_from_notification(view_id);
+    ApplicationCore::the_core().focus_view_from_notification(view_id);
 }
 
 void HubConnection::app_open_url_in_new_tab_from_notification(URL::URL url, Optional<u64> view_id, WebView::IsPrivate is_private)
 {
-    Application::the().open_url_in_new_tab_from_notification(url, view_id, is_private);
+    ApplicationCore::the_core().open_url_in_new_tab_from_notification(url, view_id, is_private);
 }
 
 void HubConnection::external_url_resolve_handler(u64 request_id, URL::URL url)
 {
-    Application::the().resolve_external_url_handler_for_hub(request_id, url);
+    ApplicationCore::the_core().resolve_external_url_handler_for_hub(request_id, url);
 }
 
 void HubConnection::external_url_launch(u64 handler_id, u64 request_id, URL::URL url)
 {
-    Application::the().launch_external_url(handler_id, request_id, url);
+    ApplicationCore::the_core().launch_external_url(handler_id, request_id, url);
 }
 
 void HubConnection::external_url_release_handler(u64 handler_id)
 {
-    Application::the().release_external_url_handler(handler_id);
+    ApplicationCore::the_core().release_external_url_handler(handler_id);
 }
 
 void HubConnection::view_selected_text(u64 view_id, u64 request_id, Optional<ByteString> text)
@@ -887,29 +866,29 @@ void HubConnection::platform_features_description(u64 request_id, ByteString des
 
 void HubConnection::app_open_new_tab(Vector<URL::URL> urls)
 {
-    if (auto& application = Application::the(); application.on_new_tab)
+    if (auto& application = ApplicationCore::the_core(); application.on_new_tab)
         application.on_new_tab(urls);
 }
 
 void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private)
 {
-    if (auto& application = Application::the(); application.on_new_window)
+    if (auto& application = ApplicationCore::the_core(); application.on_new_window)
         application.on_new_window(urls, is_private);
 }
 
 void HubConnection::web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private)
 {
-    Application::web_ui_pages().page_opened(web_ui_id, host, is_private);
+    ApplicationCore::the_core().web_ui_pages_for_hub().page_opened(web_ui_id, host, is_private);
 }
 
 void HubConnection::web_ui_message(u64 web_ui_id, String name, JsonValue data)
 {
-    Application::web_ui_pages().page_received_message(web_ui_id, name, data);
+    ApplicationCore::the_core().web_ui_pages_for_hub().page_received_message(web_ui_id, name, data);
 }
 
 void HubConnection::web_ui_closed(u64 web_ui_id)
 {
-    Application::web_ui_pages().page_closed(web_ui_id);
+    ApplicationCore::the_core().web_ui_pages_for_hub().page_closed(web_ui_id);
 }
 
 void HubConnection::set_settings_from_hub(JsonValue const& settings)
@@ -942,15 +921,15 @@ void HubConnection::settings_changed(ByteString settings_json, u64 last_applied_
         WebView::Settings::apply_changes(new_settings, change.changes);
     m_last_known_settings = new_settings;
 
-    auto current_settings = Application::settings().serialize_json();
+    auto current_settings = ApplicationCore::settings().serialize_json();
     if (WebView::Settings::changes_between(current_settings.as_object(), new_settings).is_empty())
         return;
-    Application::settings().replace_with_json(settings.value(), WebView::Settings::PersistChange::No);
+    ApplicationCore::settings().replace_with_json(settings.value(), WebView::Settings::PersistChange::No);
 }
 
 void HubConnection::private_host_settings_forgotten()
 {
-    Application::settings().forget_private_host_settings();
+    ApplicationCore::settings().forget_private_host_settings();
 }
 
 void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request)
@@ -1009,9 +988,7 @@ void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
         view->set_state(move(state));
         if (url_changed)
             view->update_bookmark_action();
-        // NB: The application actions follow the active view only, and background tabs change state often.
-        if (auto* tab = Application::the().active_tab(); tab && tab->is_loaded() && &tab->view() == view)
-            Application::the().update_actions_for_active_view();
+        ApplicationCore::the_core().view_state_did_change(*view);
     }
 }
 

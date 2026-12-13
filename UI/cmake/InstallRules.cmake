@@ -378,6 +378,18 @@ if (ENABLE_INSTALL_FREEDESKTOP_FILES OR LINUX)
         set(METAINFO_RELEASE_DESCRIPTION "${LADYBIRD_RELEASE_STAGE} release.")
     endif()
     configure_file("${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.metainfo.xml.in" "${CMAKE_CURRENT_BINARY_DIR}/org.ladybird.Ladybird.metainfo.xml" @ONLY)
+
+    # The GTK frontend finds itself under GNOME's words for a browser, and tells the desktop when its window is up, as
+    # GNOME Web does.
+    set(LADYBIRD_DESKTOP_FILE "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.desktop")
+    if (LADYBIRD_GUI_FRAMEWORK STREQUAL "Gtk")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${LADYBIRD_DESKTOP_FILE}")
+        file(READ "${LADYBIRD_DESKTOP_FILE}" contents)
+        string(REPLACE "Keywords=Qt;KDE;" "Keywords=web;browser;internet;" contents "${contents}")
+        string(REPLACE "StartupNotify=false" "StartupNotify=true" contents "${contents}")
+        set(LADYBIRD_DESKTOP_FILE "${CMAKE_CURRENT_BINARY_DIR}/gtk/org.ladybird.Ladybird.desktop")
+        file(WRITE "${LADYBIRD_DESKTOP_FILE}" "${contents}")
+    endif()
 endif()
 
 # The archives and Linux packages leave these out: an archive can be unpacked anywhere, and the Linux packages carry
@@ -389,7 +401,7 @@ if (ENABLE_INSTALL_FREEDESKTOP_FILES)
         COMPONENT ladybird_Freedesktop
     )
     install(FILES
-        "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.desktop"
+        "${LADYBIRD_DESKTOP_FILE}"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/applications"
         COMPONENT ladybird_Freedesktop
     )
@@ -410,9 +422,10 @@ endif()
 if (LINUX)
     set(system_integration_dir "${CMAKE_CURRENT_BINARY_DIR}/system_integration")
     set(packaged_ladybird "${LADYBIRD_PACKAGE_INSTALL_PREFIX}/bin/ladybird")
-    foreach (file IN ITEMS org.ladybird.Ladybird.desktop org.ladybird.Ladybird.service)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FREEDESKTOP_RESOURCE_DIR}/${file}")
-        file(READ "${FREEDESKTOP_RESOURCE_DIR}/${file}" contents)
+    foreach (path IN ITEMS "${LADYBIRD_DESKTOP_FILE}" "${FREEDESKTOP_RESOURCE_DIR}/org.ladybird.Ladybird.service")
+        cmake_path(GET path FILENAME file)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        file(READ "${path}" contents)
         string(REGEX REPLACE "Exec=ladybird( |\n|$)" "Exec=${packaged_ladybird}\\1" contents "${contents}")
         file(WRITE "${system_integration_dir}/${file}" "${contents}")
     endforeach()

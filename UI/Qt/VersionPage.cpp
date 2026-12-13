@@ -11,7 +11,7 @@
 #include <LibCore/System.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/BuildInformation.h>
-#include <UI/Qt/Application.h>
+#include <UI/Qt/ApplicationCore.h>
 #include <UI/Qt/VersionPage.h>
 
 namespace Ladybird {
@@ -31,7 +31,7 @@ void VersionPage::load_version_info()
     static NeverDestroyed<String> browser_commit = String::from_utf8_without_validation(WebView::LADYBIRD_COMMIT.bytes());
     static NeverDestroyed<String> arch = String::from_utf8_without_validation({ CPU_STRING, __builtin_strlen(CPU_STRING) });
     static NeverDestroyed<String> platform_name = String::from_utf8_without_validation({ OS_STRING, __builtin_strlen(OS_STRING) });
-    static NeverDestroyed<String> command_line = Application::the().command_line();
+    static NeverDestroyed<String> command_line = ApplicationCore::the_core().command_line();
     static NeverDestroyed<String> executable_path = MUST(String::from_byte_string(MUST(Core::System::current_executable_path())));
 
     JsonObject version_info;

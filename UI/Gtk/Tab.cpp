@@ -1,0 +1,776 @@
+/*
+ * Copyright (c) 2026, Johan Dahlin <jdahlin@gmail.com>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <LibGfx/Bitmap.h>
+#include <LibWebView/CaptureAuthorizer.h>
+#include <UI/Gtk/Application.h>
+#include <UI/Gtk/BrowserWindow.h>
+#include <UI/Gtk/Pickers.h>
+#include <LibWebView/URL.h>
+#include <UI/Gtk/Tab.h>
+
+namespace Ladybird {
+
+static GdkTexture* texture_from_bitmap(Gfx::Bitmap const& bitmap)
+{
+    auto format = bitmap.format() == Gfx::BitmapFormat::BGRA8888 ? GDK_MEMORY_B8G8R8A8_PREMULTIPLIED : GDK_MEMORY_B8G8R8X8;
+    auto* bytes = g_bytes_new(bitmap.scanline_u8(0), bitmap.pitch() * bitmap.height());
+    auto* texture = gdk_memory_texture_new(bitmap.width(), bitmap.height(), format, bytes, bitmap.pitch());
+    g_bytes_unref(bytes);
+    return texture;
+}
+
+Tab::Tab(BrowserWindow& window, Optional<u64> hub_view_id, WebView::IsPrivate is_private)
+    : m_window(window)
+    , m_view(make<WebContentView>(hub_view_id, is_private))
+{
+    // As in GNOME Web, the address of a hovered link shows in a bar over the bottom corner of the page.
+    m_overlay = gtk_overlay_new();
+    g_object_ref_sink(m_overlay);
+    gtk_overlay_set_child(GTK_OVERLAY(m_overlay), m_view->widget());
+
+    m_link_label = gtk_label_new(nullptr);
+    gtk_label_set_ellipsize(GTK_LABEL(m_link_label), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(GTK_LABEL(m_link_label), 80);
+    gtk_widget_set_halign(m_link_label, GTK_ALIGN_START);
+    gtk_widget_set_valign(m_link_label, GTK_ALIGN_END);
+    gtk_widget_set_can_target(m_link_label, FALSE);
+    gtk_widget_add_css_class(m_link_label, "osd");
+    gtk_widget_add_css_class(m_link_label, "toolbar");
+    gtk_widget_set_visible(m_link_label, FALSE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(m_overlay), m_link_label);
+
+    set_up_view_callbacks();
+    update_crash_overlay();
+}
+
+Tab::~Tab()
+{
+    // A tab that goes away leaves its site's requests unanswered, which the site hears of as ignored.
+    ignore_permission_prompts();
+    if (m_paste_popover)
+        close_paste_confirmation(false);
+    // NB: The view's widget goes along with the tab, so the popovers it holds leave it now.
+    for (auto* child = gtk_widget_get_first_child(m_view->widget()); child;) {
+        auto* next = gtk_widget_get_next_sibling(child);
+        if (GTK_IS_POPOVER(child))
+            gtk_widget_unparent(child);
+        child = next;
+    }
+    // NB: The site hears that the user gave no answer, while the view is there for the answer to go to.
+    m_passkey_prompt = nullptr;
+    // NB: The dialog goes along with the tab, and tells the tab nothing as it goes.
+    if (m_dialog) {
+        g_signal_handlers_disconnect_by_data(m_dialog, this);
+        adw_dialog_force_close(ADW_DIALOG(m_dialog));
+    }
+    g_object_unref(m_overlay);
+}
+
+void Tab::set_page(AdwTabPage* page)
+{
+    m_page = page;
+    update_page_title();
+    adw_tab_page_set_loading(m_page, m_view->is_loading());
+}
+
+ByteString Tab::display_title() const
+{
+    if (!m_title.is_empty())
+        return m_title.to_utf8().to_byte_string();
+    auto url = m_view->url();
+    if (url.serialize().is_empty() || url == URL::about_blank())
+        return "New Tab";
+    return url.to_byte_string();
+}
+
+void Tab::update_page_title()
+{
+    if (!m_page)
+        return;
+    auto title = display_title();
+    adw_tab_page_set_title(m_page, title.characters());
+    adw_tab_page_set_tooltip(m_page, title.characters());
+}
+
+void Tab::focus_view()
+{
+    gtk_widget_grab_focus(m_view->widget());
+}
+
+void Tab::set_hovered_link(Optional<URL::URL const&> url)
+{
+    if (!url.has_value()) {
+        gtk_widget_set_visible(m_link_label, FALSE);
+        return;
+    }
+    auto text = url->to_byte_string();
+    gtk_label_set_text(GTK_LABEL(m_link_label), text.characters());
+    gtk_widget_set_visible(m_link_label, TRUE);
+}
+
+void Tab::set_up_view_callbacks()
+{
+    auto& view = *m_view;
+
+    view.on_title_change = [this](Utf16String const& title) {
+        m_title = title;
+        update_page_title();
+        m_window.view_state_did_change(*this);
+    };
+
+    view.on_url_change = [this](URL::URL const&) {
+        update_page_title();
+        m_window.view_state_did_change(*this);
+    };
+
+    view.on_loading_state_change = [this](bool is_loading) {
+        if (m_page)
+            adw_tab_page_set_loading(m_page, is_loading);
+        m_window.view_state_did_change(*this);
+    };
+
+    view.on_state_change = [this](Hub::ViewState const&) {
+        m_window.view_state_did_change(*this);
+    };
+
+    view.on_favicon_change = [this](Optional<Gfx::Bitmap const&> bitmap) {
+        if (!m_page)
+            return;
+        if (!bitmap.has_value()) {
+            adw_tab_page_set_icon(m_page, nullptr);
+            return;
+        }
+        auto* texture = texture_from_bitmap(*bitmap);
+        adw_tab_page_set_icon(m_page, G_ICON(texture));
+        g_object_unref(texture);
+    };
+
+    view.on_link_hover = [this](URL::URL const& url) { set_hovered_link(url); };
+    view.on_link_unhover = [this] { set_hovered_link({}); };
+
+    view.on_activate_tab = [this] {
+        m_window.activate_tab(*this);
+        m_window.present();
+    };
+
+    view.on_close = [this] {
+        m_window.close_tab(*this);
+    };
+
+    view.on_open_new_view = [this](Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints, u64 view_id) {
+        // FIXME: Open a page that asks for a popup in a window of its own, as its hints say.
+        m_window.new_tab_for_hub_view(view_id, activate_tab);
+    };
+
+    view.on_urls_dropped = [this](Vector<URL::URL> const& urls) {
+        // The first link opens here, where it was dropped, and the others in tabs after this one.
+        if (urls.is_empty())
+            return;
+        m_view->load_from_user_input(urls.first());
+        for (size_t i = 1; i < urls.size(); ++i) {
+            if (WebView::is_url_handled_internally(urls[i]))
+                m_window.new_tab_from_url(urls[i], Web::HTML::ActivateTab::No);
+            else
+                m_view->open_url_in_new_tab(urls[i], Web::HTML::ActivateTab::No);
+        }
+    };
+
+    view.on_unhandled_key = [this](guint keyval, GdkModifierType state) {
+        m_window.handle_unhandled_key(keyval, state);
+    };
+
+    view.on_request_file_picker = [this](Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) {
+        show_file_picker(*m_view, accepted_file_types, allow_multiple_files);
+    };
+    view.on_request_color_picker = [this](Color current_color) {
+        show_color_picker(*m_view, current_color);
+    };
+    view.on_request_date_picker = [this](Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum) {
+        show_date_picker(*m_view, input_type, value, minimum, maximum);
+    };
+
+    view.on_find_in_page = [this](size_t current_match_index, Optional<size_t> const& total_match_count) {
+        m_find_result = FindResult { current_match_index, total_match_count };
+        m_window.find_in_page_result_changed(*this);
+    };
+
+    view.on_request_permission = [this](WebView::PermissionPromptRequest const& request, WebView::PermissionPromptCallback on_outcome) {
+        enqueue_permission_prompt(request, move(on_outcome));
+    };
+    view.on_cancel_permission_prompt = [this](WebView::PermissionPromptRequest const& request) {
+        cancel_permission_prompt(request);
+    };
+
+    view.on_request_paste_confirmation = [this](Function<void(bool)> on_answer) {
+        show_paste_confirmation(move(on_answer));
+    };
+    view.on_cancel_paste_confirmation = [this] {
+        if (m_paste_popover) {
+            m_paste_answer = nullptr;
+            close_paste_confirmation(false);
+        }
+    };
+
+    view.on_request_passkey_choice = [this](WebView::PasskeyChoiceKind kind, String const& rp_id, Vector<Utf16String> const& options, WebView::PasskeyChoiceCallback on_choice) {
+        passkey_prompt().show_choice(kind, rp_id, options, move(on_choice));
+    };
+    view.on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {
+        passkey_prompt().show_security_key_prompt(kind, rp_id, qr_code, move(on_cancel));
+    };
+    view.on_update_phone_prompt = [this](WebView::PhonePromptState state) {
+        if (m_passkey_prompt)
+            m_passkey_prompt->show_phone_state(state);
+    };
+    view.on_request_pin = [this](WebView::PinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
+        passkey_prompt().show_pin_prompt(reason, rp_id, move(on_pin));
+    };
+    view.on_show_passkey_message = [this](WebView::PasskeyMessage message, String const& rp_id) {
+        passkey_prompt().show_message(message, rp_id);
+    };
+    view.on_dismiss_passkey_prompt = [this] {
+        if (m_passkey_prompt)
+            m_passkey_prompt->dismiss();
+    };
+
+    view.on_pointer_lock_changed = [this] {
+        m_window.pointer_lock_changed(*this);
+    };
+
+    view.on_fullscreen_window = [this] {
+        m_window.enter_page_fullscreen(*this);
+    };
+    view.on_exit_fullscreen_window = [this] {
+        m_window.exit_page_fullscreen(BrowserWindow::FullscreenExitInitiatedBy::Page, this);
+    };
+    // NB: Only the tab on display may change its window, as a page of a tab in the background could otherwise move the
+    //     window under whatever the user is doing.
+    view.on_maximize_window = [this] {
+        if (m_window.is_current_tab(*this))
+            gtk_window_maximize(m_window.gtk_window());
+    };
+    view.on_minimize_window = [this] {
+        if (m_window.is_current_tab(*this))
+            gtk_window_minimize(m_window.gtk_window());
+    };
+    view.on_restore_window = [this] {
+        if (m_window.is_current_tab(*this))
+            gtk_window_unmaximize(m_window.gtk_window());
+    };
+
+    view.on_crash_overlay_state_change = [this](bool) {
+        update_crash_overlay();
+    };
+    // FIXME: Let the user review the crash report that was saved, and send it, as the Qt frontend's crash screen does.
+
+    // NB: What the crashed page asked the user about, its replacement does not get an answer to.
+    view.on_web_content_crashed = [this](auto) {
+        ignore_permission_prompts();
+        if (m_paste_popover)
+            close_paste_confirmation(false);
+    };
+
+    view.on_request_alert = [this](Utf16String const& message) { show_alert(message); };
+    view.on_request_confirm = [this](Utf16String const& message) { show_confirm(message); };
+    view.on_request_prompt = [this](Utf16String const& message, Utf16String const& default_value) { show_prompt(message, default_value); };
+    view.on_request_set_prompt_text = [this](Utf16String const& text) {
+        if (m_prompt_entry) {
+            auto utf8 = text.to_utf8().to_byte_string();
+            gtk_editable_set_text(GTK_EDITABLE(m_prompt_entry), utf8.characters());
+        }
+    };
+    view.on_request_before_unload = [this](String const&, Function<void(bool)> on_complete) {
+        show_before_unload(move(on_complete));
+    };
+    view.on_request_accept_dialog = [this] {
+        if (m_dialog)
+            g_signal_emit_by_name(m_dialog, "response", "ok");
+    };
+    view.on_request_dismiss_dialog = [this] {
+        if (m_dialog)
+            adw_dialog_close(ADW_DIALOG(m_dialog));
+    };
+}
+
+void Tab::present_dialog(AdwAlertDialog* dialog)
+{
+    if (m_dialog)
+        adw_dialog_force_close(ADW_DIALOG(m_dialog));
+    m_dialog = dialog;
+    set_hovered_link({});
+
+    g_signal_connect_swapped(dialog, "closed", G_CALLBACK(+[](Tab* self, AdwDialog* dialog) {
+        if (self->m_dialog == ADW_ALERT_DIALOG(dialog)) {
+            self->m_dialog = nullptr;
+            self->m_prompt_entry = nullptr;
+        }
+    }),
+        this);
+
+    // NB: A page's dialog belongs to its tab, so the user must first see the tab it comes from.
+    m_window.activate_tab(*this);
+    adw_dialog_present(ADW_DIALOG(dialog), m_view->widget());
+}
+
+// The heading of a page's dialog names the site it comes from, as GNOME Web's does, so the user knows who asks.
+static ByteString dialog_heading_for(WebContentView const& view)
+{
+    auto origin = view.url().origin();
+    if (origin.is_opaque())
+        return "This Page Says";
+    return ByteString::formatted("{} Says", origin.serialize());
+}
+
+void Tab::show_alert(Utf16String const& message)
+{
+    auto heading = dialog_heading_for(*m_view);
+    auto body = message.to_utf8().to_byte_string();
+    auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(heading.characters(), body.characters()));
+    adw_alert_dialog_add_response(dialog, "ok", "_OK");
+    adw_alert_dialog_set_close_response(dialog, "ok");
+    g_signal_connect_swapped(dialog, "response", G_CALLBACK(+[](Tab* self, char const*) {
+        self->m_view->alert_closed();
+    }),
+        this);
+    present_dialog(dialog);
+}
+
+void Tab::show_confirm(Utf16String const& message)
+{
+    auto heading = dialog_heading_for(*m_view);
+    auto body = message.to_utf8().to_byte_string();
+    auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(heading.characters(), body.characters()));
+    adw_alert_dialog_add_responses(dialog, "cancel", "_Cancel", "ok", "_OK", nullptr);
+    adw_alert_dialog_set_response_appearance(dialog, "ok", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(dialog, "ok");
+    adw_alert_dialog_set_close_response(dialog, "cancel");
+    g_signal_connect_swapped(dialog, "response", G_CALLBACK(+[](Tab* self, char const* response) {
+        self->m_view->confirm_closed(StringView { response, strlen(response) } == "ok"sv);
+    }),
+        this);
+    present_dialog(dialog);
+}
+
+void Tab::show_prompt(Utf16String const& message, Utf16String const& default_value)
+{
+    auto heading = dialog_heading_for(*m_view);
+    auto body = message.to_utf8().to_byte_string();
+    auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(heading.characters(), body.characters()));
+    adw_alert_dialog_add_responses(dialog, "cancel", "_Cancel", "ok", "_OK", nullptr);
+    adw_alert_dialog_set_response_appearance(dialog, "ok", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(dialog, "ok");
+    adw_alert_dialog_set_close_response(dialog, "cancel");
+
+    auto* entry = gtk_entry_new();
+    auto initial_text = default_value.to_utf8().to_byte_string();
+    gtk_editable_set_text(GTK_EDITABLE(entry), initial_text.characters());
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+    adw_alert_dialog_set_extra_child(dialog, entry);
+
+    g_signal_connect_swapped(dialog, "response", G_CALLBACK(+[](Tab* self, char const* response) {
+        Optional<Utf16String> text;
+        if (StringView { response, strlen(response) } == "ok"sv && self->m_prompt_entry) {
+            auto const* entered = gtk_editable_get_text(GTK_EDITABLE(self->m_prompt_entry));
+            text = Utf16String::from_utf8(StringView { entered, strlen(entered) });
+        }
+        self->m_view->prompt_closed(text);
+    }),
+        this);
+    present_dialog(dialog);
+    m_prompt_entry = GTK_ENTRY(entry);
+}
+
+void Tab::show_before_unload(Function<void(bool)> on_complete)
+{
+    auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Leave Page?", "Changes you made may not be saved."));
+    adw_alert_dialog_add_responses(dialog, "stay", "_Stay", "leave", "_Leave", nullptr);
+    adw_alert_dialog_set_response_appearance(dialog, "leave", ADW_RESPONSE_DESTRUCTIVE);
+    adw_alert_dialog_set_default_response(dialog, "stay");
+    adw_alert_dialog_set_close_response(dialog, "stay");
+
+    auto* heap_callback = new Function<void(bool)>(move(on_complete));
+    g_signal_connect_data(dialog, "response", G_CALLBACK(+[](AdwAlertDialog*, char const* response, gpointer user_data) {
+        auto& callback = *static_cast<Function<void(bool)>*>(user_data);
+        if (callback)
+            exchange(callback, nullptr)(StringView { response, strlen(response) } == "leave"sv);
+    }),
+        heap_callback, [](gpointer user_data, GClosure*) {
+            // NB: A dialog that goes without an answer, as when the tab does, leaves the page where it is.
+            auto* callback = static_cast<Function<void(bool)>*>(user_data);
+            if (*callback)
+                (*callback)(false);
+            delete callback; }, static_cast<GConnectFlags>(0));
+    present_dialog(dialog);
+}
+
+void Tab::did_become_current(bool is_current)
+{
+    if (m_is_current == is_current)
+        return;
+    m_is_current = is_current;
+    // NB: A prompt waits, unanswered, while its tab is not shown.
+    if (is_current)
+        present_permission_prompt();
+    else
+        hide_permission_prompt();
+}
+
+static ByteString requester_text(WebView::PermissionPromptRequest const& request)
+{
+    if (request.is_file)
+        return "This file";
+    if (request.top_level_origin.is_opaque())
+        return "This page";
+    auto host = request.top_level_origin.host().serialize().to_byte_string();
+    if (auto port = request.top_level_origin.port(); port.has_value())
+        return ByteString::formatted("{}:{}", host, *port);
+    return host;
+}
+
+static StringView feature_text(Web::Permissions::PermissionName name)
+{
+    switch (name) {
+    case Web::Permissions::PermissionName::Camera:
+        return "use your camera"sv;
+    case Web::Permissions::PermissionName::Geolocation:
+        return "know your location"sv;
+    case Web::Permissions::PermissionName::Microphone:
+        return "use your microphone"sv;
+    case Web::Permissions::PermissionName::Notifications:
+        return "send you notifications"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static char const* feature_icon_name(Web::Permissions::PermissionName name)
+{
+    switch (name) {
+    case Web::Permissions::PermissionName::Camera:
+        return "camera-web-symbolic";
+    case Web::Permissions::PermissionName::Geolocation:
+        return "mark-location-symbolic";
+    case Web::Permissions::PermissionName::Microphone:
+        return "audio-input-microphone-symbolic";
+    case Web::Permissions::PermissionName::Notifications:
+        return "preferences-system-notifications-symbolic";
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void Tab::enqueue_permission_prompt(WebView::PermissionPromptRequest request, WebView::PermissionPromptCallback on_outcome)
+{
+    m_pending_permission_prompts.append({ move(request), move(on_outcome) });
+    if (!m_current_permission_prompt.has_value())
+        show_next_permission_prompt();
+}
+
+void Tab::cancel_permission_prompt(WebView::PermissionPromptRequest const& request)
+{
+    // NB: A request that was settled elsewhere closes without an answer.
+    m_pending_permission_prompts.remove_all_matching([&](auto const& pending) { return pending.request.is_same_request_as(request); });
+    if (!m_current_permission_prompt.has_value() || !m_current_permission_prompt->request.is_same_request_as(request))
+        return;
+    m_current_permission_prompt = {};
+    hide_permission_prompt();
+    show_next_permission_prompt();
+}
+
+void Tab::ignore_permission_prompts()
+{
+    auto pending = move(m_pending_permission_prompts);
+    if (m_current_permission_prompt.has_value())
+        finish_permission_prompt(Web::Permissions::PromptOutcome::Ignored);
+    for (auto& entry : pending)
+        entry.on_outcome(Web::Permissions::PromptOutcome::Ignored);
+}
+
+void Tab::show_next_permission_prompt()
+{
+    if (m_current_permission_prompt.has_value() || m_pending_permission_prompts.is_empty())
+        return;
+    m_current_permission_prompt = m_pending_permission_prompts.take_first();
+    present_permission_prompt();
+}
+
+// The prompt comes from the top of the page, just below the address that names the site that asks.
+void Tab::present_permission_prompt()
+{
+    if (!m_current_permission_prompt.has_value() || !m_is_current || m_permission_popover)
+        return;
+    auto const& request = m_current_permission_prompt->request;
+    auto is_notice = request.kind == WebView::PermissionPromptKind::SystemDeniedNotice;
+    auto feature = feature_text(request.name);
+
+    auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_size_request(content, 320, -1);
+    gtk_widget_set_margin_top(content, 6);
+    gtk_widget_set_margin_bottom(content, 6);
+    gtk_widget_set_margin_start(content, 6);
+    gtk_widget_set_margin_end(content, 6);
+
+    auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    auto* icon = gtk_image_new_from_icon_name(feature_icon_name(request.name));
+    gtk_image_set_icon_size(GTK_IMAGE(icon), GTK_ICON_SIZE_LARGE);
+    gtk_widget_set_valign(icon, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(header), icon);
+    auto title = is_notice ? ByteString::formatted("Ladybird Can’t {}", feature) : ByteString::formatted("{} wants to {}", requester_text(request), feature);
+    auto* title_label = gtk_label_new(title.characters());
+    gtk_label_set_wrap(GTK_LABEL(title_label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(title_label), 0);
+    gtk_widget_add_css_class(title_label, "heading");
+    gtk_box_append(GTK_BOX(header), title_label);
+    gtk_box_append(GTK_BOX(content), header);
+
+    auto add_body = [&](ByteString const& text) {
+        auto* label = gtk_label_new(text.characters());
+        gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(label), 0);
+        gtk_widget_add_css_class(label, "dim-label");
+        gtk_box_append(GTK_BOX(content), label);
+    };
+    // The system asks whether Ladybird may use the feature right after this prompt, where it has not been asked yet.
+    if (request.show_os_hint)
+        add_body(ByteString::formatted("Your system will then ask you to let Ladybird {}.", feature));
+    if (is_notice)
+        add_body(ByteString::formatted("Your system’s privacy settings don’t let Ladybird {}.", feature));
+
+    // Where the site leaves the choice of device to the user, the allowing answers are for the one picked here.
+    m_permission_device_picker = nullptr;
+    if (!is_notice && request.devices.size() > 1) {
+        auto* labels = gtk_string_list_new(nullptr);
+        guint selected = 0;
+        for (size_t i = 0; i < request.devices.size(); ++i) {
+            auto const& device = request.devices[i];
+            auto label = device.label.is_empty() ? ByteString { "Unnamed Device" } : device.label.to_byte_string();
+            gtk_string_list_append(labels, label.characters());
+            if (device.is_default)
+                selected = i;
+        }
+        m_permission_device_picker = GTK_DROP_DOWN(gtk_drop_down_new(G_LIST_MODEL(labels), nullptr));
+        gtk_drop_down_set_selected(m_permission_device_picker, selected);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(m_permission_device_picker), GTK_ACCESSIBLE_PROPERTY_LABEL, "Device", -1);
+        gtk_box_append(GTK_BOX(content), GTK_WIDGET(m_permission_device_picker));
+    }
+
+    // NB: The browser recommends no answer, so no button is the suggested one.
+    auto* buttons = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    auto add_button = [&](char const* label, Web::Permissions::PromptOutcome outcome, bool opens_settings = false) {
+        auto* button = gtk_button_new_with_mnemonic(label);
+        g_object_set_data(G_OBJECT(button), "outcome", GUINT_TO_POINTER(static_cast<guint>(outcome)));
+        g_object_set_data(G_OBJECT(button), "opens-settings", GUINT_TO_POINTER(opens_settings));
+        g_signal_connect(button, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer user_data) {
+            auto& tab = *static_cast<Tab*>(user_data);
+            if (g_object_get_data(G_OBJECT(button), "opens-settings") && tab.m_current_permission_prompt.has_value()) {
+                if (auto device = WebView::capture_device_of(tab.m_current_permission_prompt->request.name); device.has_value()) {
+                    if (auto* authorizer = ApplicationCore::the_core().capture_authorizer())
+                        authorizer->open_system_settings(*device);
+                }
+            }
+            auto outcome = static_cast<Web::Permissions::PromptOutcome>(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "outcome")));
+            tab.finish_permission_prompt(outcome);
+        }),
+            this);
+        gtk_box_append(GTK_BOX(buttons), button);
+    };
+    if (is_notice) {
+        // The notice decides nothing for the site, so either button only closes it.
+        add_button("_Open Settings", Web::Permissions::PromptOutcome::Dismissed, true);
+        add_button("_Not Now", Web::Permissions::PromptOutcome::Dismissed);
+    } else if (request.name == Web::Permissions::PermissionName::Notifications) {
+        // A notification grant has no one-time form: one that lapsed with the site's tab would end right when a
+        // notification is wanted.
+        add_button("_Allow", Web::Permissions::PromptOutcome::AllowAlways);
+        add_button("_Never Allow", Web::Permissions::PromptOutcome::Block);
+    } else {
+        add_button("_Allow While Visiting the Site", Web::Permissions::PromptOutcome::AllowAlways);
+        add_button("Allow _This Time", Web::Permissions::PromptOutcome::AllowOnce);
+        add_button("_Never Allow", Web::Permissions::PromptOutcome::Block);
+    }
+    gtk_box_append(GTK_BOX(content), buttons);
+
+    m_permission_popover = gtk_popover_new();
+    gtk_popover_set_child(GTK_POPOVER(m_permission_popover), content);
+    gtk_widget_set_parent(m_permission_popover, m_view->widget());
+    gtk_popover_set_position(GTK_POPOVER(m_permission_popover), GTK_POS_BOTTOM);
+    GdkRectangle start { 24, 0, 1, 1 };
+    gtk_popover_set_pointing_to(GTK_POPOVER(m_permission_popover), &start);
+
+    // NB: Leaving the prompt any other way than by its buttons, as by Escape or a click outside it, dismisses it.
+    g_signal_connect_swapped(m_permission_popover, "closed", G_CALLBACK(+[](Tab* self) {
+        if (self->m_current_permission_prompt.has_value())
+            self->finish_permission_prompt(Web::Permissions::PromptOutcome::Dismissed);
+    }),
+        this);
+
+    gtk_popover_popup(GTK_POPOVER(m_permission_popover));
+    m_view->did_show_permission_prompt(request);
+}
+
+void Tab::hide_permission_prompt()
+{
+    auto* popover = exchange(m_permission_popover, nullptr);
+    m_permission_device_picker = nullptr;
+    if (!popover)
+        return;
+    // NB: The prompt stays unanswered, and comes back when its tab does.
+    g_signal_handlers_disconnect_by_data(popover, this);
+    gtk_popover_popdown(GTK_POPOVER(popover));
+    gtk_widget_unparent(popover);
+}
+
+void Tab::finish_permission_prompt(Web::Permissions::PromptOutcome outcome)
+{
+    if (!m_current_permission_prompt.has_value())
+        return;
+    auto prompt = m_current_permission_prompt.release_value();
+    m_current_permission_prompt = {};
+
+    auto allowed = outcome == Web::Permissions::PromptOutcome::AllowAlways || outcome == Web::Permissions::PromptOutcome::AllowOnce;
+    if (allowed && m_permission_device_picker) {
+        auto index = gtk_drop_down_get_selected(m_permission_device_picker);
+        if (index < prompt.request.devices.size())
+            m_view->did_choose_permission_prompt_device(prompt.request, prompt.request.devices[index].id);
+    }
+
+    // NB: The popover goes once GTK is done with the click that answered it.
+    if (auto* popover = exchange(m_permission_popover, nullptr)) {
+        g_signal_handlers_disconnect_by_data(popover, this);
+        gtk_popover_popdown(GTK_POPOVER(popover));
+        g_idle_add_once([](gpointer data) {
+            auto* popover = GTK_WIDGET(data);
+            if (gtk_widget_get_parent(popover))
+                gtk_widget_unparent(popover);
+            g_object_unref(popover);
+        },
+            g_object_ref(popover));
+    }
+    m_permission_device_picker = nullptr;
+
+    prompt.on_outcome(outcome);
+    show_next_permission_prompt();
+}
+
+// A page may read the clipboard only once the user says so, as by a Paste button that comes up where the user is.
+void Tab::show_paste_confirmation(Function<void(bool)> on_answer)
+{
+    if (m_paste_popover)
+        close_paste_confirmation(false);
+    m_paste_answer = move(on_answer);
+
+    auto* button = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(button), adw_button_content_new());
+    adw_button_content_set_icon_name(ADW_BUTTON_CONTENT(gtk_button_get_child(GTK_BUTTON(button))), "edit-paste-symbolic");
+    adw_button_content_set_label(ADW_BUTTON_CONTENT(gtk_button_get_child(GTK_BUTTON(button))), "_Paste");
+    adw_button_content_set_use_underline(ADW_BUTTON_CONTENT(gtk_button_get_child(GTK_BUTTON(button))), TRUE);
+    g_signal_connect_swapped(button, "clicked", G_CALLBACK(+[](Tab* self) {
+        self->close_paste_confirmation(true);
+    }),
+        this);
+
+    m_paste_popover = gtk_popover_new();
+    gtk_popover_set_child(GTK_POPOVER(m_paste_popover), button);
+    gtk_widget_set_parent(m_paste_popover, m_view->widget());
+    gtk_popover_set_position(GTK_POPOVER(m_paste_popover), GTK_POS_BOTTOM);
+    GdkRectangle top { gtk_widget_get_width(m_view->widget()) / 2, 0, 1, 1 };
+    gtk_popover_set_pointing_to(GTK_POPOVER(m_paste_popover), &top);
+    g_signal_connect_swapped(m_paste_popover, "closed", G_CALLBACK(+[](Tab* self) {
+        self->close_paste_confirmation(false);
+    }),
+        this);
+    gtk_popover_popup(GTK_POPOVER(m_paste_popover));
+    gtk_widget_grab_focus(button);
+}
+
+void Tab::close_paste_confirmation(bool answer)
+{
+    if (auto* popover = exchange(m_paste_popover, nullptr)) {
+        g_signal_handlers_disconnect_by_data(popover, this);
+        gtk_popover_popdown(GTK_POPOVER(popover));
+        g_idle_add_once([](gpointer data) {
+            auto* popover = GTK_WIDGET(data);
+            if (gtk_widget_get_parent(popover))
+                gtk_widget_unparent(popover);
+            g_object_unref(popover);
+        },
+            g_object_ref(popover));
+    }
+    if (auto on_answer = move(m_paste_answer))
+        on_answer(answer);
+}
+
+// NB: The dialogs of the ceremony belong to the tab, as AdwDialogs of its view, so that they show with the tab only.
+PasskeyPrompt& Tab::passkey_prompt()
+{
+    if (!m_passkey_prompt)
+        m_passkey_prompt = make<PasskeyPrompt>(*m_view->widget());
+    return *m_passkey_prompt;
+}
+
+// As GNOME Web's, a crashed page gives way to a page that says so, and offers to load it again.
+void Tab::update_crash_overlay()
+{
+    if (!m_view->crash_overlay_active()) {
+        if (m_crash_overlay) {
+            auto had_focus = gtk_widget_has_focus(GTK_WIDGET(m_crash_overlay)) || gtk_widget_get_focus_child(GTK_WIDGET(m_crash_overlay));
+            gtk_widget_set_visible(GTK_WIDGET(m_crash_overlay), FALSE);
+            if (had_focus)
+                focus_view();
+        }
+        return;
+    }
+
+    if (!m_crash_overlay) {
+        m_crash_overlay = ADW_STATUS_PAGE(adw_status_page_new());
+        adw_status_page_set_icon_name(m_crash_overlay, "computer-fail-symbolic");
+        // NB: The status page hides the page behind it, which the user cannot use while it shows.
+        gtk_widget_add_css_class(GTK_WIDGET(m_crash_overlay), "background");
+
+        auto* column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
+        gtk_widget_set_halign(column, GTK_ALIGN_CENTER);
+
+        m_crash_overlay_url = GTK_LABEL(gtk_label_new(nullptr));
+        gtk_label_set_ellipsize(m_crash_overlay_url, PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_max_width_chars(m_crash_overlay_url, 60);
+        gtk_label_set_selectable(m_crash_overlay_url, TRUE);
+        gtk_widget_add_css_class(GTK_WIDGET(m_crash_overlay_url), "dim-label");
+        gtk_box_append(GTK_BOX(column), GTK_WIDGET(m_crash_overlay_url));
+
+        auto* reload_button = gtk_button_new_with_mnemonic("_Reload");
+        gtk_widget_set_halign(reload_button, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(reload_button, "pill");
+        gtk_widget_add_css_class(reload_button, "suggested-action");
+        g_signal_connect_swapped(reload_button, "clicked", G_CALLBACK(+[](Tab* self) {
+            self->m_view->reload();
+        }),
+            this);
+        gtk_box_append(GTK_BOX(column), reload_button);
+
+        adw_status_page_set_child(m_crash_overlay, column);
+        gtk_overlay_add_overlay(GTK_OVERLAY(m_overlay), GTK_WIDGET(m_crash_overlay));
+    }
+
+    if (m_view->crash_overlay_is_for_memory_limit()) {
+        adw_status_page_set_title(m_crash_overlay, "This Tab Ran Out of Memory");
+        adw_status_page_set_description(m_crash_overlay, "This page used too much memory, so it was stopped.");
+    } else {
+        adw_status_page_set_title(m_crash_overlay, "This Tab Crashed");
+        adw_status_page_set_description(m_crash_overlay, "Something went wrong while showing this page. Your other tabs are fine.");
+    }
+    auto url = m_view->crash_overlay_failed_url().to_byte_string();
+    gtk_label_set_text(m_crash_overlay_url, url.characters());
+    gtk_widget_set_visible(GTK_WIDGET(m_crash_overlay_url), !url.is_empty());
+
+    gtk_widget_set_visible(GTK_WIDGET(m_crash_overlay), TRUE);
+    set_hovered_link({});
+    // NB: Enter reloads the page, as the Reload button has the focus.
+    if (m_is_current) {
+        if (auto* column = adw_status_page_get_child(m_crash_overlay))
+            gtk_widget_grab_focus(gtk_widget_get_last_child(column));
+    }
+}
+
+}

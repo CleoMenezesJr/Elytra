@@ -16,18 +16,14 @@
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/HubConnection.h>
+#include <UI/Qt/RemoteViewHost.h>
 #include <UI/Qt/SessionStore.h>
-
-#include <QObject>
-
-class QAction;
-class QMenu;
-class QWidget;
 
 namespace Ladybird {
 
 // The UI's side of a tab's view. The view itself lives in the Hub. This holds what the UI needs to show it, and offers
-// the rest of the UI the calls and callbacks that it takes to use the view.
+// the rest of the UI the calls and callbacks that it takes to use the view. It names no toolkit: each frontend derives
+// from it to show the view, and to make the actions that follow its state.
 class RemoteView : public BookmarkStoreObserver
     , public Weakable<RemoteView> {
 public:
@@ -43,7 +39,7 @@ public:
     };
 
     // Shows the view that the Hub has made, if any, or else makes a new one.
-    RemoteView(QWidget&, Optional<u64> view_id, Hub::View::InitialState);
+    RemoteView(Optional<u64> view_id, Hub::View::InitialState);
     virtual ~RemoteView();
 
     static RemoteView* find(u64 view_id);
@@ -51,6 +47,7 @@ public:
 
     virtual void did_request_context_menu(WebView::ContextMenuRequest const&) = 0;
     void did_make_link_to_highlight(Optional<URL::URL>);
+    Optional<URL::URL> const& link_to_highlight() const { return m_link_to_highlight; }
 
     void set_state(Hub::ViewState);
     void set_initial_state(Hub::ViewState state) { set_state(move(state)); }
@@ -81,6 +78,7 @@ public:
     void did_show_permission_prompt(WebView::PermissionPromptRequest const& request) { HubConnection::the().async_view_did_show_permission_prompt(view_id(), request); }
     void did_choose_permission_prompt_device(WebView::PermissionPromptRequest const& request, ByteString const& device_id) { HubConnection::the().async_view_did_choose_permission_prompt_device(view_id(), request, device_id); }
     u64 view_id() const { return m_view_id; }
+    Hub::ViewState const& state() const { return m_state; }
     pid_t web_content_pid() const { return m_state.web_content_pid; }
     URL::URL url() const { return m_state.url; }
     URL::URL const& displayed_url() const { return m_state.displayed_url; }
@@ -239,15 +237,8 @@ public:
     void show_all_compositor_layers();
     void reset_compositor_layer_raster_counts();
     void remove_navigation_listener(u64 listener_id) { m_navigation_listeners.remove(listener_id); }
-    QAction& navigate_back_action() { return *m_navigate_back_action; }
-    QAction& navigate_forward_action() { return *m_navigate_forward_action; }
-    QAction& toggle_bookmark_action() { return *m_toggle_bookmark_action; }
-    void update_bookmark_action();
-    QAction& reset_zoom_action() { return *m_reset_zoom_action; }
-    QAction& copy_link_to_highlight_action() { return *m_copy_link_to_highlight_action; }
-    QAction& translate_action() { return *m_translate_action; }
-    void populate_translation_menu(QMenu&) const;
-    void update_action_icons();
+    // Whether the page is bookmarked can change with the URL, or with the bookmarks.
+    virtual void update_bookmark_action() { }
 
     Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> session_history_traversal_items(int direction) const;
     Vector<SessionHistoryTraversalMenuItem> session_history_traversal_menu_items(int direction) const;
@@ -318,6 +309,9 @@ protected:
     virtual Optional<ScreenRects> screen_rects() const = 0;
     virtual void update_zoom() { }
     virtual void did_open_view() { }
+    // The frontend's actions follow the view's state, and the link that the user may copy.
+    virtual void did_change_state(Hub::ViewState const& previous_state) { (void)previous_state; }
+    virtual void link_to_highlight_changed() { }
     static Gfx::IntRect rect_fitting_frame(Gfx::IntSize frame_size, Gfx::IntSize target_size) { return Hub::View::rect_fitting_frame(frame_size, target_size); }
 
 private:
@@ -326,31 +320,11 @@ private:
     bool open_view(Hub::View::InitialState);
     void retry_opening_view();
 
-    void update_view_actions();
-    void create_translation_actions();
-    void update_translation_actions();
-    void update_bookmark_icon(bool is_bookmarked);
-    void update_translation_icon();
-
 #ifndef LADYBIRD_HUB_IN_OWN_PROCESS
     Hub::View* m_view { nullptr };
 #endif
 
-    QWidget& m_widget;
-    QObject m_action_owner;
-    QAction* m_navigate_back_action { nullptr };
-    QAction* m_navigate_forward_action { nullptr };
-    QAction* m_toggle_bookmark_action { nullptr };
-    QAction* m_reset_zoom_action { nullptr };
-    QAction* m_copy_link_to_highlight_action { nullptr };
     Optional<URL::URL> m_link_to_highlight;
-    QAction* m_translate_action { nullptr };
-    // One of each per target language, in the order of the state's translation targets.
-    Vector<QAction*> m_translate_to_actions;
-    Vector<QAction*> m_download_languages_actions;
-    QAction* m_show_original_action { nullptr };
-    QAction* m_prefer_higher_quality_action { nullptr };
-    QAction* m_edit_preferred_languages_action { nullptr };
 
     // 0 names no view: The Hub couldn't open the tab's page, so it keeps what it's asked for until Reload opens one.
     u64 m_view_id { 0 };

@@ -27,6 +27,7 @@
 #include <LibWebView/UpdateCheck.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/HubConnection.h>
+#include <UI/Qt/ApplicationCore.h>
 
 #include <QApplication>
 #include <QPointer>
@@ -64,12 +65,12 @@ enum class ShowWindow {
 };
 
 class Application final
-    : public Hub::ApplicationHost
-    , public WebView::AutocompleteHost
+    : public ApplicationCore
     , public WebView::CrashReportOutboxObserver {
     friend class Bookmarks;
     friend class BookmarksPage;
     friend class RemoteDownloads;
+    friend class QtRemoteView;
     friend class RemoteView;
     friend class HubConnection;
 
@@ -86,46 +87,26 @@ public:
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&);
     static Application& the() { return *s_the; }
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    static ErrorOr<ByteString> hub_executable_path();
     static WebView::BrowserOptions const& browser_options() { return s_the->m_browser_options; }
 #else
     static Hub::Application& hub() { return Hub::Application::the(); }
     static WebView::BrowserOptions const& browser_options() { return WebView::Application::browser_options(); }
 #endif
 
-    Optional<u16> devtools_port() const { return m_devtools_port; }
     URL::URL new_bug_report_url() const;
     bool shows_cpu_painting_bar() const { return !m_gpu_painting_enabled && !m_cpu_painting_bar_dismissed; }
     void dismiss_cpu_painting_bar();
-    bool has_translator() const;
-    WebView::CaptureAuthorizer* capture_authorizer() { return m_capture_authorizer.ptr(); }
-    WebView::DefaultBrowser* default_browser() { return m_default_browser.ptr(); }
+#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
+    virtual bool has_translator() const override;
+#endif
     // The status to exit with right away, if the browser has nothing for this process to do.
     Optional<int> exit_status_if_done() const;
     ErrorOr<int> execute();
 
-    Function<void(Vector<URL::URL> const&)> on_new_tab;
-    Function<void(Vector<URL::URL> const&, WebView::IsPrivate)> on_new_window;
-    static WebView::Settings& settings() { return *s_the->m_settings; }
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BackgroundTabLoader& background_tab_loader();
-    static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
-
-    // The windows and tabs of each kind of window, which this run keeps for the next one unless they are private.
-    static SessionStore& session_store(WebView::IsPrivate);
-
-    // Browsing history and the favicons it, the bookmarks and the open tabs show. Private windows keep no history.
-    static WebView::HistoryStore& history_store() { return *s_the->m_history_store; }
-    static WebView::FaviconStore& favicon_store(WebView::IsPrivate);
-    void remove_unreferenced_favicons(HashTable<String> referenced_hashes);
-
-    // The location bars make their suggestions from the history, and from the search engine through the Hub.
-    virtual WebView::AutocompleteService& autocomplete_service() override { return *m_autocomplete_service; }
-    virtual WebView::Settings& autocomplete_settings() override { return *m_settings; }
-    virtual Function<void()> fetch_remote_suggestions(WebView::SearchEngine const&, String const& query, WebView::IsPrivate, Function<void(RemoteResponse)>) override;
 
     static WebUIPages& web_ui_pages() { return *s_the->m_web_ui_pages; }
-    String const& command_line() const { return m_command_line; }
 
     virtual ~Application() override;
 
@@ -140,7 +121,6 @@ public:
     // After the last run ended unexpectedly, offers to restore the tabs it left open that didn't come back by themselves.
     void offer_to_restore_unexpectedly_closed_tabs();
     void open_startup_tabs(BrowserWindow&, Vector<URL::URL> const&);
-    SessionLaunchPolicy launch_restore_policy() const;
 
     void open_new_tab();
     void open_new_window(WebView::IsPrivate);
@@ -237,8 +217,8 @@ public:
     QAction* report_website_issue_action() const { return m_report_website_issue_action; }
     QAction* quit_action() const { return m_quit_action; }
 
-    void set_clipboard_text(String, ClipboardType = ClipboardType::Text);
-    void insert_clipboard_item(Web::Clipboard::SystemClipboardItem);
+    virtual void set_clipboard_text(String, ClipboardType = ClipboardType::Text) override;
+    virtual void insert_clipboard_item(Web::Clipboard::SystemClipboardItem) override;
     virtual bool supports_private_browsing_windows() const override { return true; }
 
 private:
@@ -286,18 +266,17 @@ private:
     void show_bookmark_popover();
     virtual Optional<String> system_font_family() const override;
 
-    OwnPtr<WebView::NotificationBackend> create_notification_backend();
-    WebView::NotificationBackend& notification_backend();
+    virtual OwnPtr<WebView::NotificationBackend> create_notification_backend() override;
     OwnPtr<WebView::MediaSessionPlatformBackend> create_media_session_platform_backend();
-    WebView::MediaSessionPlatformBackend* media_session_platform_backend();
-    void focus_view_from_notification(u64 view_id);
-    void open_url_in_new_tab_from_notification(URL::URL const&, Optional<u64> view_id, WebView::IsPrivate);
+    virtual WebView::MediaSessionPlatformBackend* media_session_platform_backend() override;
+    virtual void focus_view_from_notification(u64 view_id) override;
+    virtual void open_url_in_new_tab_from_notification(URL::URL const&, Optional<u64> view_id, WebView::IsPrivate) override;
 
     virtual bool supports_picture_in_picture() const override { return true; }
-    void open_picture_in_picture_window(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size);
-    void hide_picture_in_picture_window(u64 view_id);
-    void set_picture_in_picture_video_size(u64 view_id, Gfx::IntSize);
-    void close_picture_in_picture_window(u64 view_id);
+    virtual void open_picture_in_picture_window(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size) override;
+    virtual void hide_picture_in_picture_window(u64 view_id) override;
+    virtual void set_picture_in_picture_video_size(u64 view_id, Gfx::IntSize) override;
+    virtual void close_picture_in_picture_window(u64 view_id) override;
 
     Vector<BookmarkItem::Bookmark> bookmarks_for_all_tabs_in_active_window() const;
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment) const;
@@ -305,34 +284,44 @@ private:
 
     BrowserWindow* window_of_view(u64 view_id) const;
     BrowserWindow* window_for_new_tab(Optional<u64> source_view_id, WebView::IsPrivate) const;
-    void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab);
-    void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const;
-    void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const;
-    void open_url_in_new_window(URL::URL const&, WebView::IsPrivate);
-    void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const;
-    void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate);
+    virtual void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab) override;
+    virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const override;
+    virtual void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const override;
+    virtual void open_url_in_new_window(URL::URL const&, WebView::IsPrivate) override;
+    virtual void open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const override;
+    virtual void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate) override;
 
     virtual void resolve_external_url_handler(URL::URL const&, WebView::ExternalURLHandlerCallback) const override;
-    void resolve_external_url_handler_for_hub(u64 request_id, URL::URL const&);
-    void launch_external_url(u64 handler_id, u64 request_id, URL::URL const&);
-    void release_external_url_handler(u64 handler_id);
 
-    void ask_user_for_download_path(u64 request_id, ByteString const& file) const;
-    void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const;
-    void display_error_dialog(StringView error_message) const;
-    void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version);
+    virtual void ask_user_for_download_path(u64 request_id, ByteString const& file) const override;
+    virtual void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const override;
+    virtual void display_error_dialog(StringView error_message) const override;
+
+    // ^ApplicationCore
+    virtual void view_state_did_change(RemoteView&) const override;
+    virtual WebUIPages& web_ui_pages_for_hub() override { return web_ui_pages(); }
+    virtual void extension_actions_changed(Vector<Hub::ExtensionAction>, bool has_loaded_extensions) override;
+    virtual bool show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize) override;
+    virtual void resize_extension_popup(u64 view_id, Gfx::IntSize) override;
+    virtual void close_extension_popup(u64 view_id) override;
+    virtual void show_extension_install_prompt(Hub::ExtensionInstallPrompt const&) override;
+    virtual void show_extension_notice(String const& title, String const& text) override;
+    virtual void choose_extension_to_install() override;
+    virtual void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version) override;
     void show_openssl_mismatch_card(BrowserWindow&);
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    void display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> const& version, Optional<URL::URL> const& release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger);
+    virtual void display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> const& version, Optional<URL::URL> const& release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger) override;
 #endif
-    void open_file(String const& path) const;
+    virtual void open_file(String const& path) const override;
 
     virtual void crash_reports_changed() override;
 
     virtual bool supports_clipboard_type(ClipboardType) const override;
     Utf16String clipboard_text(ClipboardType) const;
+    virtual void read_clipboard_text(ClipboardType type, Function<void(Utf16String)> callback) const override { callback(clipboard_text(type)); }
 
     Web::Clipboard::SystemClipboardItem clipboard_item() const;
+    virtual void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> callback) const override { callback(clipboard_item()); }
 
     virtual bool supports_system_menu_bar() const override;
     virtual bool supports_vertical_tabs() const override { return true; }
@@ -355,7 +344,7 @@ private:
     virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const override;
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const override;
 
-    void update_tabs_display() const;
+    virtual void update_tabs_display() const override;
 
     void rebuild_bookmarks_menu() const;
     void show_bookmark_context_menu(Gfx::IntPoint, Optional<BookmarkItem const&>, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id);
@@ -364,34 +353,32 @@ private:
     NonnullRefPtr<BookmarkPromise> display_add_bookmark_folder_dialog(Optional<String const&> default_title = {}, Optional<String const&> target_folder_id = {}) const;
     NonnullRefPtr<BookmarkPromise> display_edit_bookmark_folder_dialog(BookmarkItem const& current_folder, Optional<String const&> parent_folder_id) const;
 
-    void did_enable_devtools(u16 port);
-    void did_disable_devtools();
-    void did_change_gpu_painting(bool enabled);
+    virtual void did_enable_devtools(u16 port) override;
+    virtual void did_disable_devtools() override;
+    virtual void did_change_gpu_painting(bool enabled) override;
     void update_cpu_painting_bars() const;
-    void on_recently_closed_entries_changed() const;
-    void did_clear_history_since(UnixDateTime);
-    void create_session_store(ByteString const& data_directory, bool persists_sessions);
-    void create_history_store(ByteString const& data_directory, bool uses_sql_database);
-    void quit_for_signal();
+    virtual void on_recently_closed_entries_changed() const override;
+    virtual void quit_for_signal() override;
 
     static Application* s_the;
 
-    String m_command_line;
-    Optional<u16> m_devtools_port;
-    bool m_gpu_painting_enabled { true };
     bool m_cpu_painting_bar_dismissed { false };
 
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-    ErrorOr<void> connect_to_hub(Main::Arguments const&);
-    Hub::UIInfo current_ui_info() const;
+    // ^ApplicationCore
+    virtual void create_platform_services() override;
+    virtual Vector<ByteString> platform_urls_to_open() override;
+    virtual Vector<ByteString> urls_opened_before_browser_started() const override;
+    virtual bool user_wants_to_replace_unresponsive_browser() override;
+    virtual void did_spawn_hub(Core::Process) override;
+    virtual void did_receive_initial_state(Hub::InitialState&) override;
+    virtual void did_connect_to_hub() override;
     Vector<WebView::ProcessSnapshot> process_snapshots();
 
     // NB: QApplication holds on to these by reference, so they must live as long as it does.
     Main::Arguments m_arguments_for_qt;
 
     Core::EventLoop* m_event_loop { nullptr };
-    WebView::BrowserOptions m_browser_options;
-    Optional<int> m_exit_status_if_done;
     Core::Platform::ProcessStatistics m_ui_process_statistics;
 #    if defined(AK_OS_MACOS)
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
@@ -400,31 +387,13 @@ private:
     OwnPtr<Hub::Application> m_hub;
     RefPtr<Hub::ConnectionFromUI> m_connection_from_ui;
 #endif
-    WebView::Translator* translator() { return m_translator.ptr(); }
-    WebView::SpellChecker* spell_checker() { return m_spell_checker.ptr(); }
-
-    OwnPtr<WebView::Translator> m_translator;
-    OwnPtr<WebView::SpellChecker> m_spell_checker;
-    OwnPtr<WebView::CaptureAuthorizer> m_capture_authorizer;
-    OwnPtr<WebView::DefaultBrowser> m_default_browser;
-    OwnPtr<WebView::Settings> m_settings;
 #if defined(LADYBIRD_HAS_SPARKLE)
     OwnPtr<SoftwareUpdater> m_software_updater;
 #endif
-    OwnPtr<SessionStore> m_session_store;
-    OwnPtr<SessionStore> m_private_session_store;
-    OwnPtr<WebView::FaviconStore> m_favicon_store;
-    OwnPtr<WebView::FaviconStore> m_private_favicon_store;
-    OwnPtr<BookmarkStore> m_bookmark_store;
-    OwnPtr<WebView::HistoryStore> m_history_store;
-    OwnPtr<WebView::AutocompleteService> m_autocomplete_service;
-    bool m_should_remove_unreferenced_favicons { false };
-    Vector<int> m_session_signal_handlers;
     OwnPtr<Bookmarks> m_bookmarks;
     OwnPtr<BackgroundTabLoader> m_background_tab_loader;
     // NB: Declared after the stores and the bookmarks, so the pages that show them are gone first.
     OwnPtr<WebUIPages> m_web_ui_pages;
-    RefPtr<HubConnection> m_hub_connection;
     OwnPtr<QApplication> m_application;
 
     // A widget owns the application menus and actions, including while no browser window is open.
@@ -497,10 +466,7 @@ private:
     QActionGroup* m_motion_actions { nullptr };
 
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
-    OwnPtr<WebView::NotificationBackend> m_notification_backend;
     OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
-    HashMap<u64, NonnullRefPtr<WebView::ExternalURLHandler>> m_external_url_handlers;
-    u64 m_next_external_url_handler_id { 1 };
     BrowserWindow* m_active_window { nullptr };
     OwnPtr<ProcessManagerWindow> m_process_manager_window;
     OwnPtr<CompositorLayersWindow> m_compositor_layers_window;
@@ -536,7 +502,6 @@ private:
     };
     void set_update_offer(Optional<UpdateOffer>);
     Optional<UpdateOffer> m_update_offer;
-    bool m_profile_is_temporary { false };
     RestartCommand m_restart_command;
 
     struct OpenSSLMismatch {

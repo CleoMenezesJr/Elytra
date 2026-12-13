@@ -29,7 +29,7 @@
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/BackingStoreRelease.h>
 #include <UI/Qt/CompositorLayerPicker.h>
-#include <UI/Qt/RemoteView.h>
+#include <UI/Qt/QtRemoteView.h>
 #include <UI/Qt/ScreenshotSelectionOverlay.h>
 
 #include <LibWebCommon/Page/QueuedInputEvent.h>
@@ -104,7 +104,7 @@ struct WebContentViewInitialState {
 
 class WebContentView final
     : public WebContentViewBase
-    , public RemoteView
+    , public QtRemoteView
 #if !defined(Q_OS_WIN)
     , public QAccessible::ActivationObserver
 #endif

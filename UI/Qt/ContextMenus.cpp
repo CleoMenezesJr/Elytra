@@ -186,7 +186,7 @@ static void add_spelling_actions(QMenu& menu, u64 view_id, ContextMenuRequest co
     });
 }
 
-static void add_copy_link_to_highlight_action(QMenu& menu, RemoteView& view, ContextMenuRequest const& request)
+static void add_copy_link_to_highlight_action(QMenu& menu, QtRemoteView& view, ContextMenuRequest const& request)
 {
     if (request.makes_link_to_highlight)
         menu.addAction(&view.copy_link_to_highlight_action());

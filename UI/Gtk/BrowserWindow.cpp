@@ -1,0 +1,1140 @@
+/*
+ * Copyright (c) 2026, Johan Dahlin <jdahlin@gmail.com>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <LibCore/BrowserVersion.h>
+#include <LibCore/EventLoop.h>
+#include <LibURL/Parser.h>
+#include <UI/Gtk/Application.h>
+#include <UI/Gtk/Bookmarks.h>
+#include <UI/Gtk/BrowserWindow.h>
+#include <UI/Gtk/Tab.h>
+
+namespace Ladybird {
+
+BrowserWindow::BrowserWindow(AdwApplication* application, WebView::IsPrivate is_private, Optional<SessionWindowId> restored_window_id)
+    : BookmarkStoreObserver(ApplicationCore::bookmark_store())
+    , m_is_private(is_private)
+    , m_session_window_id(restored_window_id)
+{
+    if (!m_session_window_id.has_value()) {
+        if (auto window_id = session().window_opened(); window_id.is_error())
+            dbgln("Unable to register the new window with the session store: {}", window_id.error());
+        else
+            m_session_window_id = window_id.value();
+    }
+    build_ui(application);
+    add_actions();
+    set_accelerators(application);
+}
+
+BrowserWindow::~BrowserWindow()
+{
+    // NB: The tabs hold the views, whose widgets the tab view still shows until the window goes.
+    g_signal_handlers_disconnect_by_data(m_application, this);
+    g_object_unref(m_application);
+    if (!m_window_is_destroyed) {
+        g_signal_handlers_disconnect_by_data(m_window, this);
+        g_signal_handlers_disconnect_by_data(m_tab_view, this);
+        gtk_window_destroy(GTK_WINDOW(m_window));
+    }
+    m_tabs.clear();
+    g_object_unref(m_actions);
+    g_object_unref(m_window);
+}
+
+void BrowserWindow::build_ui(AdwApplication* application)
+{
+    m_window = ADW_APPLICATION_WINDOW(adw_application_window_new(GTK_APPLICATION(application)));
+    g_object_ref(m_window);
+    gtk_window_set_default_size(GTK_WINDOW(m_window), 1024, 768);
+    gtk_window_set_title(GTK_WINDOW(m_window), "Ladybird");
+    if (m_is_private == WebView::IsPrivate::Yes)
+        gtk_widget_add_css_class(GTK_WIDGET(m_window), "private");
+
+    // The header bar holds the navigation buttons, then the address in the middle, then the tabs and the main menu, as
+    // GNOME Web's does.
+    auto* header_bar = adw_header_bar_new();
+
+    auto* back_button = gtk_button_new_from_icon_name("go-previous-symbolic");
+    gtk_widget_set_tooltip_text(back_button, "Back");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(back_button), "win.navigation-back");
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), back_button);
+
+    auto* forward_button = gtk_button_new_from_icon_name("go-next-symbolic");
+    gtk_widget_set_tooltip_text(forward_button, "Forward");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(forward_button), "win.navigation-forward");
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), forward_button);
+
+    m_reload_button = GTK_BUTTON(gtk_button_new_from_icon_name("view-refresh-symbolic"));
+    gtk_widget_set_tooltip_text(GTK_WIDGET(m_reload_button), "Reload");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(m_reload_button), "win.reload");
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), GTK_WIDGET(m_reload_button));
+
+    m_location = make<LocationEntry>(m_is_private);
+    m_location_entry = m_location->entry();
+    if (m_is_private == WebView::IsPrivate::Yes)
+        gtk_entry_set_icon_from_icon_name(m_location_entry, GTK_ENTRY_ICON_PRIMARY, "view-private-symbolic");
+    g_signal_connect_swapped(m_location_entry, "icon-press", G_CALLBACK(+[](BrowserWindow* self, GtkEntryIconPosition position) {
+        if (position == GTK_ENTRY_ICON_SECONDARY)
+            gtk_widget_activate_action(GTK_WIDGET(self->m_window), "win.bookmark-page", nullptr);
+    }),
+        this);
+    m_location->on_navigation = [this](String input, Optional<URL::URL> url, WebView::OmniboxDestinationKind destination_kind) {
+        navigate_from_location_entry(move(input), move(url), destination_kind);
+    };
+    // NB: Escape takes back what the user typed, and gives the page the focus again.
+    m_location->on_cancel = [this] {
+        if (auto* tab = current_tab())
+            tab->focus_view();
+        update_location_entry();
+    };
+
+    auto* clamp = adw_clamp_new();
+    adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 860);
+    adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), 560);
+    gtk_widget_set_hexpand(clamp, TRUE);
+    adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(m_location_entry));
+    adw_header_bar_set_title_widget(ADW_HEADER_BAR(header_bar), clamp);
+
+    auto* menu = g_menu_new();
+    auto* window_section = g_menu_new();
+    g_menu_append(window_section, "_New Window", "win.new-window");
+    g_menu_append(window_section, "New _Private Window", "win.new-private-window");
+    g_menu_append(window_section, "Reopen Closed _Tab", "win.reopen-closed-tab");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(window_section));
+    auto* find_section = g_menu_new();
+    g_menu_append(find_section, "_Find…", "win.find");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(find_section));
+    g_object_unref(find_section);
+    auto* zoom_section = g_menu_new();
+    g_menu_append(zoom_section, "Zoom _In", "win.zoom-in");
+    g_menu_append(zoom_section, "Zoom _Out", "win.zoom-out");
+    g_menu_append(zoom_section, "_Reset Zoom", "win.zoom-reset");
+    g_menu_append(zoom_section, "_Fullscreen", "win.fullscreen");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(zoom_section));
+    auto* pages_section = g_menu_new();
+    g_menu_append(pages_section, "_Bookmarks", "win.bookmarks");
+    g_menu_append(pages_section, "_History", "win.history");
+    g_menu_append(pages_section, "_Downloads", "win.downloads");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(pages_section));
+    auto* app_section = g_menu_new();
+    g_menu_append(app_section, "Pr_eferences", "win.preferences");
+    g_menu_append(app_section, "_About Ladybird", "win.about");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(app_section));
+
+    auto* menu_button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(menu_button), "open-menu-symbolic");
+    gtk_menu_button_set_primary(GTK_MENU_BUTTON(menu_button), TRUE);
+    gtk_widget_set_tooltip_text(menu_button, "Main Menu");
+    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(menu_button), G_MENU_MODEL(menu));
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), menu_button);
+    g_object_unref(app_section);
+    g_object_unref(zoom_section);
+    g_object_unref(window_section);
+    g_object_unref(menu);
+
+    m_tab_view = ADW_TAB_VIEW(adw_tab_view_new());
+    gtk_widget_set_vexpand(GTK_WIDGET(m_tab_view), TRUE);
+
+    auto* tab_button = adw_tab_button_new();
+    adw_tab_button_set_view(ADW_TAB_BUTTON(tab_button), m_tab_view);
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(tab_button), "win.tab-overview");
+    gtk_widget_set_tooltip_text(tab_button, "View Open Tabs");
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), tab_button);
+
+    auto* new_tab_button = gtk_button_new_from_icon_name("tab-new-symbolic");
+    gtk_widget_set_tooltip_text(new_tab_button, "New Tab");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(new_tab_button), "win.new-tab");
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), new_tab_button);
+
+    m_tab_bar = ADW_TAB_BAR(adw_tab_bar_new());
+    adw_tab_bar_set_view(m_tab_bar, m_tab_view);
+    adw_tab_bar_set_autohide(m_tab_bar, TRUE);
+
+    m_toast_overlay = ADW_TOAST_OVERLAY(adw_toast_overlay_new());
+    adw_toast_overlay_set_child(m_toast_overlay, GTK_WIDGET(m_tab_view));
+
+    auto* toolbar_view = adw_toolbar_view_new();
+    m_toolbar_view = ADW_TOOLBAR_VIEW(toolbar_view);
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header_bar);
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), GTK_WIDGET(m_tab_bar));
+    build_find_bar(toolbar_view);
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar_view), GTK_WIDGET(m_toast_overlay));
+
+    m_tab_overview = ADW_TAB_OVERVIEW(adw_tab_overview_new());
+    adw_tab_overview_set_view(m_tab_overview, m_tab_view);
+    adw_tab_overview_set_enable_new_tab(m_tab_overview, TRUE);
+    adw_tab_overview_set_child(m_tab_overview, toolbar_view);
+    g_signal_connect_swapped(m_tab_overview, "create-tab", G_CALLBACK(+[](BrowserWindow* self) -> AdwTabPage* {
+        return self->new_tab_from_url(ApplicationCore::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes).page();
+    }),
+        this);
+
+    adw_application_window_set_content(m_window, GTK_WIDGET(m_tab_overview));
+
+    g_signal_connect_swapped(m_tab_view, "notify::selected-page", G_CALLBACK(+[](BrowserWindow* self, GParamSpec*) {
+        self->current_tab_changed();
+    }),
+        this);
+    g_signal_connect_swapped(m_tab_view, "close-page", G_CALLBACK(+[](BrowserWindow* self, AdwTabPage* page) -> gboolean {
+        self->page_wants_to_close(page);
+        return GDK_EVENT_STOP;
+    }),
+        this);
+    g_signal_connect_swapped(m_tab_view, "page-detached", G_CALLBACK(+[](BrowserWindow* self, AdwTabPage* page, int) {
+        self->page_was_detached(page);
+    }),
+        this);
+
+    g_signal_connect_swapped(m_tab_view, "page-reordered", G_CALLBACK(+[](BrowserWindow* self, AdwTabPage*, int) {
+        self->sync_session_tab_order();
+    }),
+        this);
+
+    g_signal_connect_swapped(m_window, "notify::is-active", G_CALLBACK(+[](BrowserWindow* self, GParamSpec*) {
+        if (!gtk_window_is_active(GTK_WINDOW(self->m_window)))
+            return;
+        if (self->m_session_window_id.has_value())
+            self->session().window_activated(*self->m_session_window_id);
+        if (self->on_activate)
+            self->on_activate();
+    }),
+        this);
+    for (auto const* property : { "notify::default-width", "notify::default-height", "notify::maximized" }) {
+        g_signal_connect_swapped(m_window, property, G_CALLBACK(+[](BrowserWindow* self, GParamSpec*) {
+            self->record_geometry();
+        }),
+            this);
+    }
+    // NB: As in GNOME Web, closing the last window quits the browser, which keeps the window for the next launch to
+    //     bring back. Any other window that the user closes goes to the windows they can reopen.
+    g_signal_connect_swapped(m_window, "close-request", G_CALLBACK(+[](BrowserWindow* self) -> gboolean {
+        if (self->m_window_close_approved) {
+            self->record_closing();
+            return GDK_EVENT_PROPAGATE;
+        }
+        if (Application::the().window_count() == 1) {
+            Application::the().quit();
+            return GDK_EVENT_STOP;
+        }
+        if (self->m_close_preflight_is_running)
+            return GDK_EVENT_STOP;
+        // NB: The pages may ask the user whether to leave them, and the window closes once every one of them agreed.
+        self->m_close_preflight_is_running = true;
+        self->request_close_preflight([window = GTK_WINDOW(g_object_ref(self->m_window))](bool approved) {
+            if (auto* browser_window = Application::the().window_for(window)) {
+                browser_window->m_close_preflight_is_running = false;
+                if (approved) {
+                    browser_window->m_window_close_approved = true;
+                    gtk_window_close(window);
+                }
+            }
+            g_object_unref(window);
+        });
+        return GDK_EVENT_STOP;
+    }),
+        this);
+    g_signal_connect_swapped(m_window, "notify::fullscreened", G_CALLBACK(+[](BrowserWindow* self, GParamSpec*) {
+        self->window_fullscreen_state_changed();
+    }),
+        this);
+
+    // NB: The page has every key first, but Esc always takes the user out of the page's full screen, so the window sees
+    //     it before the page does.
+    auto* fullscreen_keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(fullscreen_keys, GTK_PHASE_CAPTURE);
+    g_signal_connect_swapped(fullscreen_keys, "key-pressed", G_CALLBACK(+[](BrowserWindow* self, guint keyval, guint, GdkModifierType) -> gboolean {
+        if (keyval != GDK_KEY_Escape || !self->m_fullscreen_tab)
+            return GDK_EVENT_PROPAGATE;
+        // NB: Esc first takes the pointer back from the page that holds it, which the page does as it gets the key.
+        if (auto* tab = self->current_tab(); tab && tab->view().pointer_is_locked())
+            return GDK_EVENT_PROPAGATE;
+        self->exit_page_fullscreen(FullscreenExitInitiatedBy::User);
+        return GDK_EVENT_STOP;
+    }),
+        this);
+    gtk_widget_add_controller(GTK_WIDGET(m_window), fullscreen_keys);
+
+    // NB: GTK emits "destroy" only once the last reference to the window goes, and this holds one, so a closed window
+    //     is known by its leaving the application instead.
+    m_application = GTK_APPLICATION(g_object_ref(application));
+    g_signal_connect_swapped(m_application, "window-removed", G_CALLBACK(+[](BrowserWindow* self, GtkWindow* window) {
+        if (window != GTK_WINDOW(self->m_window) || self->m_window_is_destroyed)
+            return;
+        self->record_closing();
+        self->m_window_is_destroyed = true;
+        if (self->on_destroy)
+            self->on_destroy();
+    }),
+        this);
+}
+
+void BrowserWindow::add_actions()
+{
+    m_actions = g_simple_action_group_new();
+
+    struct ActionEntry {
+        char const* name;
+        void (*activate)(BrowserWindow&);
+    };
+    static constexpr ActionEntry entries[] = {
+        { "navigation-back", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().traverse_the_history_by_delta(-1); } },
+        { "navigation-forward", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().traverse_the_history_by_delta(1); } },
+        { "reload", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().reload(); } },
+        { "reload-bypass-cache", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().reload(WebView::BypassCache::Yes); } },
+        { "stop", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().stop_loading(); } },
+        { "location", [](BrowserWindow& self) { gtk_widget_grab_focus(GTK_WIDGET(self.m_location_entry)); } },
+        { "new-tab", [](BrowserWindow& self) {
+             auto& tab = self.new_tab_from_url(ApplicationCore::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes);
+             (void)tab;
+             gtk_widget_grab_focus(GTK_WIDGET(self.m_location_entry)); } },
+        { "close-tab", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) adw_tab_view_close_page(self.m_tab_view, tab->page()); } },
+        { "tab-overview", [](BrowserWindow& self) { adw_tab_overview_set_open(self.m_tab_overview, TRUE); } },
+        { "new-window", [](BrowserWindow&) { Application::the().new_window({}); } },
+        { "new-private-window", [](BrowserWindow&) { Application::the().new_window({}, WebView::IsPrivate::Yes); } },
+        { "close", [](BrowserWindow& self) { gtk_window_close(GTK_WINDOW(self.m_window)); } },
+        { "quit", [](BrowserWindow&) { Application::the().quit(); } },
+        { "zoom-in", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().zoom_in(); } },
+        { "zoom-out", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().zoom_out(); } },
+        { "zoom-reset", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().reset_zoom(); } },
+        { "about", [](BrowserWindow& self) { self.show_about_dialog(); } },
+        { "history", [](BrowserWindow& self) { self.open_internal_page("about:history"sv); } },
+        { "bookmarks", [](BrowserWindow& self) { self.open_internal_page("about:bookmarks"sv); } },
+        { "bookmark-page", [](BrowserWindow& self) {
+             if (auto* tab = self.current_tab(); tab && gtk_entry_get_icon_name(self.m_location_entry, GTK_ENTRY_ICON_SECONDARY))
+                 Bookmarks::bookmark_page(*tab); } },
+        { "downloads", [](BrowserWindow& self) { self.open_internal_page("about:downloads"sv); } },
+        { "preferences", [](BrowserWindow& self) { self.open_internal_page("about:settings"sv); } },
+        { "fullscreen", [](BrowserWindow& self) {
+             // NB: The user's own full screen ends the page's too, and leaves the window as it was before.
+             if (self.m_fullscreen_tab) {
+                 self.exit_page_fullscreen(FullscreenExitInitiatedBy::User);
+                 return;
+             }
+             if (gtk_window_is_fullscreen(GTK_WINDOW(self.m_window)))
+                 gtk_window_unfullscreen(GTK_WINDOW(self.m_window));
+             else
+                 gtk_window_fullscreen(GTK_WINDOW(self.m_window)); } },
+        { "find", [](BrowserWindow& self) { self.show_find_bar(); } },
+        // NB: The source opens in a tab of its own, next to the page.
+        { "reopen-closed-tab", [](BrowserWindow& self) { Application::the().reopen_recently_closed_tab(self); } },
+        { "save-as", [](BrowserWindow& self) { self.save_page_as(); } },
+        { "page-source", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().view_source(); } },
+        { "find-next", [](BrowserWindow& self) {
+             if (!gtk_search_bar_get_search_mode(self.m_find_bar)) {
+                 self.show_find_bar();
+                 return;
+             }
+             if (auto* tab = self.current_tab()) tab->view().find_in_page_next_match(); } },
+        { "find-previous", [](BrowserWindow& self) {
+             if (!gtk_search_bar_get_search_mode(self.m_find_bar)) {
+                 self.show_find_bar();
+                 return;
+             }
+             if (auto* tab = self.current_tab()) tab->view().find_in_page_previous_match(); } },
+    };
+
+    for (auto const& entry : entries) {
+        auto* action = g_simple_action_new(entry.name, nullptr);
+        g_object_set_data(G_OBJECT(action), "activate", reinterpret_cast<gpointer>(entry.activate));
+        g_signal_connect(action, "activate", G_CALLBACK(+[](GSimpleAction* action, GVariant*, gpointer user_data) {
+            auto activate = reinterpret_cast<void (*)(BrowserWindow&)>(g_object_get_data(G_OBJECT(action), "activate"));
+            activate(*static_cast<BrowserWindow*>(user_data));
+        }),
+            this);
+        g_action_map_add_action(G_ACTION_MAP(m_actions), G_ACTION(action));
+        g_object_unref(action);
+    }
+
+    gtk_widget_insert_action_group(GTK_WIDGET(m_window), "win", G_ACTION_GROUP(m_actions));
+}
+
+void BrowserWindow::set_accelerators(AdwApplication* application)
+{
+    static bool accelerators_are_set = false;
+    if (accelerators_are_set)
+        return;
+    accelerators_are_set = true;
+
+    // The shortcuts that GNOME Web has, which users of GNOME expect of a browser.
+    struct Accelerators {
+        char const* action;
+        char const* accelerators[4];
+    };
+    static constexpr Accelerators table[] = {
+        { "win.navigation-back", { "<Alt>Left", "Back", nullptr } },
+        { "win.navigation-forward", { "<Alt>Right", "Forward", nullptr } },
+        { "win.reload", { "<Control>r", "F5", "Reload", nullptr } },
+        { "win.reload-bypass-cache", { "<Control><Shift>r", "<Shift>F5", nullptr } },
+        { "win.location", { "<Control>l", "<Alt>d", "F6", nullptr } },
+        { "win.new-tab", { "<Control>t", nullptr } },
+        { "win.close-tab", { "<Control>w", "<Control>F4", nullptr } },
+        { "win.tab-overview", { "<Control><Shift>o", nullptr } },
+        { "win.new-window", { "<Control>n", nullptr } },
+        { "win.new-private-window", { "<Control><Shift>p", nullptr } },
+        { "win.close", { "<Control><Shift>w", nullptr } },
+        { "win.quit", { "<Control>q", nullptr } },
+        { "win.zoom-in", { "<Control>plus", "<Control>equal", "<Control>KP_Add", nullptr } },
+        { "win.zoom-out", { "<Control>minus", "<Control>KP_Subtract", nullptr } },
+        { "win.zoom-reset", { "<Control>0", "<Control>KP_0", nullptr } },
+        { "win.find", { "<Control>f", nullptr } },
+        { "win.fullscreen", { "F11", nullptr } },
+        { "win.history", { "<Control>h", nullptr } },
+        { "win.bookmarks", { "<Control><Alt>d", nullptr } },
+        { "win.bookmark-page", { "<Control>d", nullptr } },
+        { "win.downloads", { "<Control><Shift>y", nullptr } },
+        { "win.preferences", { "<Control>comma", nullptr } },
+        { "win.find-next", { "<Control>g", nullptr } },
+        { "win.page-source", { "<Control>u", nullptr } },
+        { "win.reopen-closed-tab", { "<Control><Shift>t", nullptr } },
+        { "win.save-as", { "<Control>s", nullptr } },
+        { "win.find-previous", { "<Control><Shift>g", nullptr } },
+    };
+    for (auto const& entry : table)
+        gtk_application_set_accels_for_action(GTK_APPLICATION(application), entry.action, entry.accelerators);
+}
+
+void BrowserWindow::handle_unhandled_key(guint keyval, GdkModifierType state)
+{
+    // NB: The page has every key first, so GTK never sees the shortcuts that the window has. Those that the page leaves
+    //     alone come back here, and go to the action their accelerator names.
+    auto modifiers = static_cast<GdkModifierType>(state & gtk_accelerator_get_default_mod_mask());
+    if (!gtk_accelerator_valid(keyval, modifiers))
+        return;
+    g_autofree char* accelerator = gtk_accelerator_name(keyval, modifiers);
+    auto* application = gtk_window_get_application(GTK_WINDOW(m_window));
+    if (!application)
+        return;
+    g_auto(GStrv) actions = gtk_application_get_actions_for_accel(application, accelerator);
+    for (auto** action = actions; action && *action; ++action) {
+        if (gtk_widget_activate_action_variant(GTK_WIDGET(m_window), *action, nullptr))
+            return;
+    }
+}
+
+void BrowserWindow::set_action_enabled(char const* name, bool enabled)
+{
+    if (auto* action = g_action_map_lookup_action(G_ACTION_MAP(m_actions), name))
+        g_simple_action_set_enabled(G_SIMPLE_ACTION(action), enabled);
+}
+
+void BrowserWindow::present()
+{
+    gtk_window_present(GTK_WINDOW(m_window));
+}
+
+Tab& BrowserWindow::add_tab(NonnullOwnPtr<Tab> tab, Web::HTML::ActivateTab activate_tab, URL::URL const& initial_url, Optional<int> position, Optional<SessionStore::ReopenedTab> reopened)
+{
+    auto& tab_ref = *tab;
+    m_tabs.append(move(tab));
+
+    // New tabs open next to the current one, as GNOME Web's do.
+    AdwTabPage* page = nullptr;
+    if (position.has_value())
+        page = adw_tab_view_insert(m_tab_view, tab_ref.widget(), min(*position, adw_tab_view_get_n_pages(m_tab_view)));
+    else if (auto* selected = adw_tab_view_get_selected_page(m_tab_view))
+        page = adw_tab_view_insert(m_tab_view, tab_ref.widget(), adw_tab_view_get_page_position(m_tab_view, selected) + 1);
+    else
+        page = adw_tab_view_append(m_tab_view, tab_ref.widget());
+    tab_ref.set_page(page);
+
+    if (activate_tab == Web::HTML::ActivateTab::Yes || adw_tab_view_get_n_pages(m_tab_view) == 1)
+        adw_tab_view_set_selected_page(m_tab_view, page);
+
+    // NB: A tab that the last run left open has its row in the session store already.
+    auto& view = tab_ref.view();
+    if (m_session_window_id.has_value() && !view.session_tab_id().has_value()) {
+        SessionStore::TabOpened opened {
+            .window_id = m_session_window_id,
+            // NB: A tab that hasn't loaded reports no history, so the session store knows its page only from here.
+            .initial_url = initial_url,
+            .insertion_index = adw_tab_view_get_page_position(m_tab_view, page),
+            .is_active = adw_tab_view_get_selected_page(m_tab_view) == page ? SessionStore::IsActive::Yes : SessionStore::IsActive::No,
+        };
+        // NB: A reopened tab takes over the row it closed with, which keeps its history.
+        if (auto tab_id = session().tab_opened(move(opened), move(reopened)); tab_id.is_error())
+            dbgln("Unable to register the new tab with the session store: {}", tab_id.error());
+        else
+            view.set_session_tab_id(tab_id.value());
+    }
+    return tab_ref;
+}
+
+SessionStore& BrowserWindow::session() const
+{
+    return ApplicationCore::session_store(m_is_private);
+}
+
+void BrowserWindow::sync_session_tab_order()
+{
+    if (!m_session_window_id.has_value() || m_closing_was_recorded)
+        return;
+    SessionStore::TabOrderChanged changed { .window_id = *m_session_window_id, .ordered_tabs = {} };
+    auto page_count = adw_tab_view_get_n_pages(m_tab_view);
+    for (int i = 0; i < page_count; ++i) {
+        auto* tab = tab_for_page(adw_tab_view_get_nth_page(m_tab_view, i));
+        if (auto tab_id = tab ? tab->view().session_tab_id() : OptionalNone {}; tab_id.has_value())
+            changed.ordered_tabs.append(*tab_id);
+    }
+    session().tab_order_changed(move(changed));
+}
+
+// NB: A Wayland window has no position that it knows, so the next launch places it where the compositor likes.
+void BrowserWindow::record_geometry()
+{
+    if (!m_session_window_id.has_value() || m_closing_was_recorded)
+        return;
+    int width = 0;
+    int height = 0;
+    gtk_window_get_default_size(GTK_WINDOW(m_window), &width, &height);
+    session().window_geometry_changed(*m_session_window_id, { .x = 0, .y = 0, .width = width, .height = height, .maximized = gtk_window_is_maximized(GTK_WINDOW(m_window)) != FALSE });
+}
+
+void BrowserWindow::restore_geometry(SessionWindowGeometry const& geometry)
+{
+    if (geometry.width > 0 && geometry.height > 0)
+        gtk_window_set_default_size(GTK_WINDOW(m_window), geometry.width, geometry.height);
+    if (geometry.maximized)
+        gtk_window_maximize(GTK_WINDOW(m_window));
+}
+
+// The tabs come back in their order, each with the history it had, and the one that was active is active again.
+// FIXME: Load a restored tab only once the user goes to it, as the Qt frontend does, rather than all of them at once.
+void BrowserWindow::reopen_closed_unit(ClosedSessionUnit unit, bool is_source_window)
+{
+    // NB: Back in its own window, a tab goes back where it was. Elsewhere, the tabs go after the others.
+    auto position = is_source_window && unit.source_tab_index.has_value()
+        ? static_cast<int>(clamp<i64>(*unit.source_tab_index, 0, adw_tab_view_get_n_pages(m_tab_view)))
+        : adw_tab_view_get_n_pages(m_tab_view);
+
+    Tab* tab_to_activate = nullptr;
+    for (size_t i = 0; i < unit.tabs.size(); ++i) {
+        auto& closed_tab = unit.tabs[i];
+        Optional<SessionStore::ReopenedTab> reopened;
+        if (closed_tab.tab_id.has_value())
+            reopened = SessionStore::ReopenedTab { .unit_id = unit.id, .tab_id = *closed_tab.tab_id, .active_url = closed_tab.active_url, .current_used_step_index = closed_tab.current_used_step_index };
+        auto& tab = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), Web::HTML::ActivateTab::No, closed_tab.active_url, position++, move(reopened));
+        if (static_cast<i64>(i) == unit.active_tab_index)
+            tab_to_activate = &tab;
+
+        // NB: The tab comes back with its back and forward history, as it was.
+        if (!closed_tab.history.has_value() || tab.view().restore_session_history_from_snapshot(closed_tab.history.release_value()).is_error())
+            tab.view().load(closed_tab.active_url);
+        if (closed_tab.pinned)
+            adw_tab_view_set_page_pinned(m_tab_view, tab.page(), TRUE);
+    }
+    if (tab_to_activate)
+        activate_tab(*tab_to_activate);
+}
+
+void BrowserWindow::update_reopen_closed_tab_action()
+{
+    set_action_enabled("reopen-closed-tab", session().has_closed_units());
+}
+
+void BrowserWindow::save_page_as()
+{
+    auto* tab = current_tab();
+    if (!tab)
+        return;
+    auto url = tab->view().url();
+    // NB: Only a page that came from somewhere can be fetched again, to be saved.
+    if (!url.scheme().is_one_of("http"sv, "https"sv, "file"sv))
+        return;
+    tab->view().download_url(url, RemoteView::PromptForPath::Yes);
+}
+
+void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 active_tab_index)
+{
+    if (tabs.is_empty())
+        return;
+    auto active_index = static_cast<size_t>(clamp<i64>(active_tab_index, 0, static_cast<i64>(tabs.size()) - 1));
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        auto const& restored = tabs[i];
+        auto tab = make<Tab>(*this, Optional<u64> {}, m_is_private);
+        // NB: The tab has its row already, so add_tab() doesn't register a new one.
+        tab->view().set_session_tab_id(restored.tab_id);
+        auto& tab_ref = add_tab(move(tab), i == active_index ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, {}, static_cast<int>(i));
+        // NB: A pinned page stays at the start of the tab bar, where the pinned tabs were.
+        if (restored.pinned)
+            adw_tab_view_set_page_pinned(m_tab_view, tab_ref.page(), TRUE);
+
+        auto history = session().load_tab_history(restored.tab_id);
+        if (!history.has_value() || tab_ref.view().restore_session_history_from_snapshot(history.release_value()).is_error())
+            tab_ref.view().load(restored.url);
+    }
+}
+
+static void ask_views_to_close(GtkWindow* window, Vector<u64> view_ids, size_t index, Function<void(bool)> on_complete)
+{
+    for (; index < view_ids.size(); ++index) {
+        // NB: A tab that closed while an earlier page asked has nothing left to ask.
+        auto* view = RemoteView::find(view_ids[index]);
+        auto* browser_window = Application::the().window_for(window);
+        if (!browser_window)
+            break;
+        if (!view)
+            continue;
+        // The page asks on its own tab, which comes to the front, so that the user sees what they are asked about.
+        if (auto* tab = browser_window->tab_for_view(*view)) {
+            browser_window->activate_tab(*tab);
+            browser_window->present();
+        }
+        view->request_close_preflight([window, view_ids = move(view_ids), index, on_complete = move(on_complete)](bool approved) mutable {
+            if (!approved) {
+                g_object_unref(window);
+                on_complete(false);
+                return;
+            }
+            ask_views_to_close(window, move(view_ids), index + 1, move(on_complete));
+        });
+        return;
+    }
+    g_object_unref(window);
+    on_complete(true);
+}
+
+void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_complete)
+{
+    if (m_window_close_approved) {
+        on_complete(true);
+        return;
+    }
+    Vector<u64> view_ids;
+    for (auto& tab : m_tabs)
+        view_ids.append(tab->view().view_id());
+    ask_views_to_close(GTK_WINDOW(g_object_ref(m_window)), move(view_ids), 0, move(on_complete));
+}
+
+void BrowserWindow::record_closing()
+{
+    if (m_closing_was_recorded)
+        return;
+    m_closing_was_recorded = true;
+    if (!m_session_window_id.has_value())
+        return;
+
+    i64 active_tab_index = 0;
+    if (auto* selected = adw_tab_view_get_selected_page(m_tab_view))
+        active_tab_index = adw_tab_view_get_page_position(m_tab_view, selected);
+    SessionStore::WindowClosing closing {
+        .window_id = *m_session_window_id,
+        .active_tab_index = active_tab_index,
+        .closed_at = UnixDateTime::now(),
+    };
+    if (auto result = session().window_closing(move(closing)); result.is_error())
+        dbgln("Unable to record the closing window in the session store: {}", result.error());
+    // NB: The views may still report their history until they are deleted, which is no longer the window's.
+    for (auto& tab : m_tabs)
+        tab->view().clear_session_tab_id();
+}
+
+Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
+{
+    auto& tab = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), activate_tab, url);
+    tab.view().load(url);
+    return tab;
+}
+
+Tab& BrowserWindow::new_tab_for_hub_view(u64 view_id, Web::HTML::ActivateTab activate_tab)
+{
+    return add_tab(make<Tab>(*this, view_id, m_is_private), activate_tab);
+}
+
+Tab& BrowserWindow::new_tab_for_navigation(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab)
+{
+    auto& tab = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), activate_tab);
+    tab.view().load(move(navigation));
+    return tab;
+}
+
+void BrowserWindow::close_tab(Tab& tab)
+{
+    // NB: The page let the tab go already, so it is not asked again.
+    m_tabs_closing_without_prompt.set(&tab);
+    adw_tab_view_close_page(m_tab_view, tab.page());
+}
+
+void BrowserWindow::page_wants_to_close(AdwTabPage* page)
+{
+    auto* tab = tab_for_page(page);
+    // NB: The last tab of the last window takes the browser with it, which asks every page, and about the downloads.
+    if (tab && !m_tabs_closing_without_prompt.contains(tab) && adw_tab_view_get_n_pages(m_tab_view) == 1 && Application::the().window_count() == 1) {
+        adw_tab_view_close_page_finish(m_tab_view, page, FALSE);
+        Application::the().quit();
+        return;
+    }
+    if (!tab || m_tabs_closing_without_prompt.remove(tab)) {
+        adw_tab_view_close_page_finish(m_tab_view, page, TRUE);
+        return;
+    }
+
+    // NB: A page may ask the user whether to leave it, and the window may be gone by the time the user answers, so the
+    //     answer holds on to the tab view and its page.
+    auto* tab_view = ADW_TAB_VIEW(g_object_ref(m_tab_view));
+    g_object_ref(page);
+    tab->view().request_close_preflight([tab_view, page](bool may_close) {
+        if (adw_tab_view_get_page_position(tab_view, page) >= 0)
+            adw_tab_view_close_page_finish(tab_view, page, may_close);
+        g_object_unref(page);
+        g_object_unref(tab_view);
+    });
+}
+
+void BrowserWindow::page_was_detached(AdwTabPage* page)
+{
+    auto* tab = tab_for_page(page);
+    if (!tab)
+        return;
+    m_tabs_closing_without_prompt.remove(tab);
+    if (m_find_tab == tab)
+        m_find_tab = nullptr;
+    if (m_fullscreen_tab == tab)
+        exit_page_fullscreen(FullscreenExitInitiatedBy::User);
+    // The user can reopen a tab that they closed. One that closes with its window goes with the window instead.
+    if (auto tab_id = tab->view().session_tab_id(); tab_id.has_value()) {
+        SessionStore::TabClosed closed {
+            .tab_id = *tab_id,
+            .closed_at = UnixDateTime::now(),
+            .keep_for_reopening = SessionStore::KeepForReopening::Yes,
+        };
+        if (auto result = session().tab_closed(move(closed)); result.is_error())
+            dbgln("Unable to record the closed tab in the session store: {}", result.error());
+        tab->view().clear_session_tab_id();
+    }
+    // NB: The tab view still runs the signal that removed the tab's widget, so the tab goes once it returns.
+    for (size_t i = 0; i < m_tabs.size(); ++i) {
+        if (m_tabs[i].ptr() == tab) {
+            Core::deferred_invoke([tab = m_tabs.take(i)] {});
+            break;
+        }
+    }
+
+    // A window without tabs closes, as GNOME Web's does.
+    if (adw_tab_view_get_n_pages(m_tab_view) == 0 && !m_window_is_destroyed)
+        gtk_window_destroy(GTK_WINDOW(m_window));
+}
+
+Tab* BrowserWindow::current_tab() const
+{
+    return tab_for_page(adw_tab_view_get_selected_page(m_tab_view));
+}
+
+Tab* BrowserWindow::tab_for_page(AdwTabPage* page) const
+{
+    if (!page)
+        return nullptr;
+    for (auto& tab : m_tabs) {
+        if (tab->page() == page)
+            return tab.ptr();
+    }
+    return nullptr;
+}
+
+Tab* BrowserWindow::tab_for_view(RemoteView const& view) const
+{
+    for (auto& tab : m_tabs) {
+        if (&tab->view() == &view)
+            return tab.ptr();
+    }
+    return nullptr;
+}
+
+void BrowserWindow::activate_tab(Tab& tab)
+{
+    if (tab.page())
+        adw_tab_view_set_selected_page(m_tab_view, tab.page());
+}
+
+void BrowserWindow::current_tab_changed()
+{
+    // NB: The find bar searches the tab it was opened in, so another tab starts without it. And the page that filled the
+    //     screen leaves it, as its tab is no longer on display.
+    hide_find_bar();
+    if (m_fullscreen_tab && m_fullscreen_tab != current_tab())
+        exit_page_fullscreen(FullscreenExitInitiatedBy::User);
+    for (auto& tab : m_tabs) {
+        auto is_current = tab.ptr() == current_tab();
+        tab->view().set_current_tab_of_window(is_current);
+        tab->did_become_current(is_current);
+    }
+    if (auto* tab = current_tab(); tab && !m_closing_was_recorded) {
+        if (auto tab_id = tab->view().session_tab_id(); tab_id.has_value())
+            session().active_tab_changed(*tab_id);
+    }
+    update_navigation_controls();
+    update_location_entry();
+    if (auto* tab = current_tab())
+        tab->focus_view();
+}
+
+void BrowserWindow::update_tabs_display()
+{
+    update_navigation_controls();
+}
+
+void BrowserWindow::view_state_did_change(Tab& tab)
+{
+    if (&tab != current_tab())
+        return;
+    update_navigation_controls();
+    update_location_entry();
+}
+
+void BrowserWindow::update_navigation_controls()
+{
+    auto* tab = current_tab();
+    set_action_enabled("navigation-back", tab && tab->view().can_navigate_back());
+    set_action_enabled("navigation-forward", tab && tab->view().can_navigate_forward());
+    set_action_enabled("page-source", tab && tab->view().can_view_source());
+    set_action_enabled("save-as", tab && tab->view().url().scheme().is_one_of("http"sv, "https"sv, "file"sv));
+
+    // NB: The one button reloads the page, or stops it loading while it does, as in GNOME Web.
+    auto is_loading = tab && tab->view().is_loading();
+    gtk_button_set_icon_name(m_reload_button, is_loading ? "process-stop-symbolic" : "view-refresh-symbolic");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(m_reload_button), is_loading ? "Stop" : "Reload");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(m_reload_button), is_loading ? "win.stop" : "win.reload");
+
+    auto title = tab ? tab->display_title() : ByteString { "Ladybird" };
+    gtk_window_set_title(GTK_WINDOW(m_window), title.characters());
+}
+
+void BrowserWindow::update_bookmark_icon()
+{
+    auto* tab = current_tab();
+    Optional<URL::URL> url;
+    if (tab)
+        url = tab->view().url();
+    // NB: Only a page can be bookmarked, which an empty tab is not.
+    if (!url.has_value() || *url == URL::about_blank() || *url == ApplicationCore::settings().new_tab_page_url()) {
+        gtk_entry_set_icon_from_icon_name(m_location_entry, GTK_ENTRY_ICON_SECONDARY, nullptr);
+        return;
+    }
+    auto is_bookmarked = ApplicationCore::bookmark_store().is_bookmarked(*url);
+    gtk_entry_set_icon_from_icon_name(m_location_entry, GTK_ENTRY_ICON_SECONDARY, is_bookmarked ? "starred-symbolic" : "non-starred-symbolic");
+    gtk_entry_set_icon_tooltip_text(m_location_entry, GTK_ENTRY_ICON_SECONDARY, is_bookmarked ? "Edit Bookmark" : "Bookmark This Page");
+}
+
+void BrowserWindow::update_location_entry()
+{
+    update_bookmark_icon();
+    // NB: What the user is typing stays until they are done with it.
+    if (m_location->is_editing())
+        return;
+    auto* tab = current_tab();
+    if (!tab) {
+        m_location->set_text({});
+        return;
+    }
+    auto const& url = tab->view().displayed_url();
+    // The new tab page shows an empty entry, ready for the user to type into.
+    auto text = url == ApplicationCore::settings().new_tab_page_url() || url == URL::about_blank() ? ByteString {} : url.to_byte_string();
+    m_location->set_text(text);
+}
+
+// The browser's own pages open once: the window goes to the tab that shows one already. Otherwise the page takes the
+// place of an empty tab, or opens in a tab of its own.
+void BrowserWindow::open_internal_page(StringView address)
+{
+    auto url = URL::Parser::basic_parse(address);
+    VERIFY(url.has_value());
+
+    for (auto const& tab : m_tabs) {
+        if (tab->view().url().equals(*url, URL::ExcludeFragment::Yes)) {
+            activate_tab(*tab);
+            return;
+        }
+    }
+
+    if (auto* tab = current_tab()) {
+        auto const& current_url = tab->view().url();
+        if (current_url == ApplicationCore::settings().new_tab_page_url() || current_url == URL::about_blank()) {
+            tab->view().load(*url);
+            tab->focus_view();
+            return;
+        }
+    }
+    new_tab_from_url(*url, Web::HTML::ActivateTab::Yes);
+}
+
+void BrowserWindow::navigate_from_location_entry(String input, Optional<URL::URL> url, WebView::OmniboxDestinationKind destination_kind)
+{
+    if (input.is_empty())
+        return;
+    auto* tab = current_tab();
+    if (!tab)
+        tab = &new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::Yes);
+    auto& view = tab->view();
+
+    view.set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
+    if (destination_kind == WebView::OmniboxDestinationKind::Search) {
+        // NB: Without a search engine, a search shows the page that says so.
+        if (url.has_value())
+            view.load(*url);
+        else
+            view.load_navigation_error_page(input);
+    } else {
+        view.load_from_user_input(input, move(url));
+    }
+    tab->focus_view();
+    // NB: An address that another application opens leaves the page where it was, and its address with it.
+    update_location_entry();
+}
+
+void BrowserWindow::enter_page_fullscreen(Tab& tab)
+{
+    // NB: Only the tab on display fills the screen. A request from another tab came after the user moved on.
+    if (&tab != current_tab()) {
+        tab.view().deny_fullscreen_window();
+        return;
+    }
+    // NB: One tab holds the screen at a time.
+    if (m_fullscreen_tab && m_fullscreen_tab != &tab)
+        exit_page_fullscreen(FullscreenExitInitiatedBy::User);
+
+    auto window_is_fullscreen = gtk_window_is_fullscreen(GTK_WINDOW(m_window));
+    if (m_fullscreen_tab != &tab) {
+        m_fullscreen_tab = &tab;
+        m_window_was_fullscreen_before_page = window_is_fullscreen;
+    }
+
+    // The page has the whole screen, without the window's bars.
+    hide_find_bar();
+    adw_toolbar_view_set_reveal_top_bars(m_toolbar_view, FALSE);
+
+    // NB: A window that already fills the screen has no change to report, so the page hears at once that it does.
+    if (window_is_fullscreen)
+        window_fullscreen_state_changed();
+    else
+        gtk_window_fullscreen(GTK_WINDOW(m_window));
+}
+
+void BrowserWindow::exit_page_fullscreen(FullscreenExitInitiatedBy initiated_by, Tab const* requesting_tab)
+{
+    if (!m_fullscreen_tab || (requesting_tab && requesting_tab != m_fullscreen_tab))
+        return;
+
+    // NB: The tab is let go of first, so the window leaving full screen below does not end it a second time.
+    auto* tab = exchange(m_fullscreen_tab, nullptr);
+    if (initiated_by == FullscreenExitInitiatedBy::User)
+        tab->view().exit_fullscreen();
+    tab->view().set_is_fullscreen(Web::ViewportIsFullscreen::No);
+
+    if (m_fullscreen_toast)
+        adw_toast_dismiss(exchange(m_fullscreen_toast, nullptr));
+    adw_toolbar_view_set_reveal_top_bars(m_toolbar_view, TRUE);
+    if (!m_window_was_fullscreen_before_page)
+        gtk_window_unfullscreen(GTK_WINDOW(m_window));
+}
+
+void BrowserWindow::pointer_lock_changed(Tab& tab)
+{
+    if (&tab != current_tab())
+        return;
+    if (m_pointer_lock_toast)
+        adw_toast_dismiss(exchange(m_pointer_lock_toast, nullptr));
+
+    auto const& host = tab.view().pointer_lock_host();
+    if (!host.has_value())
+        return;
+
+    // The user is told which site has control of the pointer, and how to take it back, as the cursor disappears.
+    auto title = host->is_empty()
+        ? ByteString { "This page has control of your pointer — press Esc to take it back" }
+        : ByteString::formatted("{} has control of your pointer — press Esc to take it back", *host);
+    m_pointer_lock_toast = adw_toast_new(title.characters());
+    adw_toast_set_timeout(m_pointer_lock_toast, 3);
+    g_signal_connect_swapped(m_pointer_lock_toast, "dismissed", G_CALLBACK(+[](BrowserWindow* self, AdwToast* toast) {
+        if (self->m_pointer_lock_toast == toast)
+            self->m_pointer_lock_toast = nullptr;
+    }),
+        this);
+    show_toast(m_pointer_lock_toast);
+}
+
+void BrowserWindow::window_fullscreen_state_changed()
+{
+    if (!m_fullscreen_tab)
+        return;
+
+    if (!gtk_window_is_fullscreen(GTK_WINDOW(m_window))) {
+        // The user, or the desktop, took the window out of full screen, which ends the page's.
+        m_window_was_fullscreen_before_page = false;
+        exit_page_fullscreen(FullscreenExitInitiatedBy::User);
+        return;
+    }
+
+    m_fullscreen_tab->view().set_is_fullscreen(Web::ViewportIsFullscreen::Yes);
+
+    // The user is told how to leave, and which site took the screen, as GNOME Web does.
+    auto url = m_fullscreen_tab->view().url();
+    auto host = url.serialized_host();
+    auto title = !host.is_empty()
+        ? ByteString::formatted("{} is now fullscreen — press Esc to exit", host)
+        : ByteString { "Press Esc to exit fullscreen" };
+    if (m_fullscreen_toast)
+        adw_toast_dismiss(m_fullscreen_toast);
+    m_fullscreen_toast = adw_toast_new(title.characters());
+    adw_toast_set_timeout(m_fullscreen_toast, 3);
+    g_signal_connect_swapped(m_fullscreen_toast, "dismissed", G_CALLBACK(+[](BrowserWindow* self, AdwToast* toast) {
+        if (self->m_fullscreen_toast == toast)
+            self->m_fullscreen_toast = nullptr;
+    }),
+        this);
+    show_toast(m_fullscreen_toast);
+}
+
+void BrowserWindow::build_find_bar(GtkWidget* toolbar_view)
+{
+    m_find_entry = GTK_SEARCH_ENTRY(gtk_search_entry_new());
+    gtk_search_entry_set_placeholder_text(m_find_entry, "Find in Page");
+    gtk_widget_set_hexpand(GTK_WIDGET(m_find_entry), TRUE);
+    // NB: The page searches as the user types, which it does at once, as GNOME Web's find bar does.
+    gtk_search_entry_set_search_delay(m_find_entry, 0);
+
+    m_find_result_label = GTK_LABEL(gtk_label_new(nullptr));
+    gtk_widget_add_css_class(GTK_WIDGET(m_find_result_label), "dim-label");
+    gtk_widget_add_css_class(GTK_WIDGET(m_find_result_label), "numeric");
+
+    auto* previous_button = gtk_button_new_from_icon_name("go-up-symbolic");
+    gtk_widget_set_tooltip_text(previous_button, "Previous Result");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(previous_button), "win.find-previous");
+    auto* next_button = gtk_button_new_from_icon_name("go-down-symbolic");
+    gtk_widget_set_tooltip_text(next_button, "Next Result");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(next_button), "win.find-next");
+
+    auto* buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(buttons, "linked");
+    gtk_box_append(GTK_BOX(buttons), previous_button);
+    gtk_box_append(GTK_BOX(buttons), next_button);
+
+    auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_append(GTK_BOX(row), GTK_WIDGET(m_find_entry));
+    gtk_box_append(GTK_BOX(row), GTK_WIDGET(m_find_result_label));
+    gtk_box_append(GTK_BOX(row), buttons);
+
+    auto* clamp = adw_clamp_new();
+    adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 400);
+    adw_clamp_set_child(ADW_CLAMP(clamp), row);
+
+    m_find_bar = GTK_SEARCH_BAR(gtk_search_bar_new());
+    gtk_search_bar_set_child(m_find_bar, clamp);
+    gtk_search_bar_set_show_close_button(m_find_bar, TRUE);
+    gtk_search_bar_connect_entry(m_find_bar, GTK_EDITABLE(m_find_entry));
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), GTK_WIDGET(m_find_bar));
+
+    g_signal_connect_swapped(m_find_entry, "search-changed", G_CALLBACK(+[](BrowserWindow* self) {
+        self->find_query_changed();
+    }),
+        this);
+    g_signal_connect_swapped(m_find_entry, "activate", G_CALLBACK(+[](BrowserWindow* self) {
+        if (auto* tab = self->current_tab())
+            tab->view().find_in_page_next_match();
+    }),
+        this);
+    g_signal_connect_swapped(m_find_entry, "next-match", G_CALLBACK(+[](BrowserWindow* self) {
+        if (auto* tab = self->current_tab())
+            tab->view().find_in_page_next_match();
+    }),
+        this);
+    g_signal_connect_swapped(m_find_entry, "previous-match", G_CALLBACK(+[](BrowserWindow* self) {
+        if (auto* tab = self->current_tab())
+            tab->view().find_in_page_previous_match();
+    }),
+        this);
+    // NB: Escape, or the close button, ends the search, which takes the highlights off the page.
+    g_signal_connect_swapped(m_find_bar, "notify::search-mode-enabled", G_CALLBACK(+[](BrowserWindow* self, GParamSpec*) {
+        if (gtk_search_bar_get_search_mode(self->m_find_bar))
+            return;
+        if (auto* tab = exchange(self->m_find_tab, nullptr)) {
+            tab->view().find_in_page_end();
+            tab->clear_find_result();
+            if (tab == self->current_tab())
+                tab->focus_view();
+        }
+        self->update_find_result_label();
+    }),
+        this);
+}
+
+void BrowserWindow::show_find_bar()
+{
+    gtk_search_bar_set_search_mode(m_find_bar, TRUE);
+    gtk_widget_grab_focus(GTK_WIDGET(m_find_entry));
+    // NB: A search that is still there when the bar comes back is selected, so that typing replaces it.
+    gtk_editable_select_region(GTK_EDITABLE(m_find_entry), 0, -1);
+}
+
+void BrowserWindow::hide_find_bar()
+{
+    if (m_find_bar && gtk_search_bar_get_search_mode(m_find_bar))
+        gtk_search_bar_set_search_mode(m_find_bar, FALSE);
+}
+
+void BrowserWindow::find_query_changed()
+{
+    auto* tab = current_tab();
+    if (!tab)
+        return;
+    auto const* text = gtk_editable_get_text(GTK_EDITABLE(m_find_entry));
+    StringView query { text, strlen(text) };
+    if (query.is_empty()) {
+        tab->view().find_in_page_end();
+        tab->clear_find_result();
+        update_find_result_label();
+        return;
+    }
+    m_find_tab = tab;
+    tab->view().find_in_page(Utf16String::from_utf8(query));
+}
+
+void BrowserWindow::find_in_page_result_changed(Tab& tab)
+{
+    if (&tab == current_tab())
+        update_find_result_label();
+}
+
+void BrowserWindow::update_find_result_label()
+{
+    auto* tab = current_tab();
+    auto const& result = tab ? tab->find_result() : Optional<Tab::FindResult> {};
+    if (!result.has_value() || !result->total_match_count.has_value()) {
+        gtk_label_set_text(m_find_result_label, "");
+        gtk_widget_remove_css_class(GTK_WIDGET(m_find_entry), "error");
+        return;
+    }
+    auto total = *result->total_match_count;
+    // Without a match, the entry turns red, as GNOME's search entries do.
+    if (total == 0) {
+        gtk_label_set_text(m_find_result_label, "No Results");
+        gtk_widget_add_css_class(GTK_WIDGET(m_find_entry), "error");
+        return;
+    }
+    gtk_widget_remove_css_class(GTK_WIDGET(m_find_entry), "error");
+    auto text = ByteString::formatted("{} of {}", result->current_match_index + 1, total);
+    gtk_label_set_text(m_find_result_label, text.characters());
+}
+
+void BrowserWindow::show_toast(AdwToast* toast)
+{
+    adw_toast_overlay_add_toast(m_toast_overlay, toast);
+}
+
+void BrowserWindow::show_about_dialog()
+{
+    auto* dialog = adw_about_dialog_new();
+    adw_about_dialog_set_application_name(ADW_ABOUT_DIALOG(dialog), "Ladybird");
+    adw_about_dialog_set_application_icon(ADW_ABOUT_DIALOG(dialog), "org.ladybird.Ladybird");
+    adw_about_dialog_set_version(ADW_ABOUT_DIALOG(dialog), BROWSER_VERSION);
+    adw_about_dialog_set_developer_name(ADW_ABOUT_DIALOG(dialog), "The Ladybird developers");
+    adw_about_dialog_set_website(ADW_ABOUT_DIALOG(dialog), "https://ladybird.org");
+    adw_about_dialog_set_issue_url(ADW_ABOUT_DIALOG(dialog), "https://github.com/LadybirdBrowser/ladybird/issues");
+    adw_about_dialog_set_license_type(ADW_ABOUT_DIALOG(dialog), GTK_LICENSE_BSD);
+    adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(m_window));
+}
+
+}
