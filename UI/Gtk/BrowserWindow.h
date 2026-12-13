@@ -18,6 +18,7 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/Settings.h>
 #include <UI/Gtk/LocationEntry.h>
+#include <UI/Gtk/BookmarksBar.h>
 #include <UI/Gtk/DownloadsButton.h>
 #include <UI/Gtk/Screenshot.h>
 #include <UI/Qt/BookmarkStore.h>
@@ -37,6 +38,7 @@ class BrowserWindow final
     : public BookmarkStoreObserver
     , public WebView::SettingsObserver {
 public:
+    void sync_debug_menu();
     AK_ALLOC_WITH_KMALLOC;
 
     // A window that the last run left open comes back with its id in the session store, and its tabs.
@@ -80,6 +82,7 @@ public:
     void view_state_did_change(Tab&);
 
     void show_toast(AdwToast*);
+    void dismiss_download_start_toast();
 
     // The extensions menu of the header bar, as in GNOME Web: the actions of the extensions, and the popup of one.
     void update_extensions_button();
@@ -93,6 +96,20 @@ public:
     int index_of_tab(Tab const&) const;
     void move_tab_to(Tab&, int index);
     void set_tab_pinned(Tab&, bool pinned);
+    void duplicate_tab(Tab&);
+    void build_tab_menu();
+    // The tab whose menu is open, or else the current one.
+    Tab* tab_for_menu() const;
+    void update_tab_menu_actions(AdwTabPage*);
+    void build_site_menu();
+    void show_site_menu();
+    void update_site_menu_zoom_level();
+    void sync_fullscreen_autohide();
+    void hide_fullscreen_bars();
+    void fullscreen_pointer_moved(double y);
+    void build_narrow_mode();
+    void set_narrow(bool);
+    void move_header_bar_to_bottom(bool);
 
     // Starts taking a screenshot of the tab's page, or stops the one being taken, as GNOME Web's shortcut does.
     void toggle_screenshot(Tab&);
@@ -150,6 +167,9 @@ private:
     // The tabs go in a sidebar instead of the tab bar while the user wants vertical tabs, as in GNOME Web.
     virtual void tab_settings_changed() override { sync_tab_sidebar(); }
     virtual void appearance_changed() override { sync_appearance(); }
+    virtual void config_variable_changed(WebView::ConfigVariableID) override;
+
+    // The main menu has the debug menu while the advanced settings ask for it.
     void sync_appearance();
     void build_tab_sidebar(GtkWidget* content);
     void sync_tab_sidebar();
@@ -159,7 +179,7 @@ private:
     // With everything in the sidebar, the header bar goes to the top of the sidebar, and the address under it.
     void set_toolbar_in_sidebar(bool);
 
-    void build_extensions_button(GtkWidget* header_bar);
+    void build_extensions_button();
     void dismiss_extension_popup();
 
     void build_find_bar(GtkWidget* toolbar_view);
@@ -183,12 +203,30 @@ private:
     AdwToolbarView* m_toolbar_view { nullptr };
 
     GtkWidget* m_header_bar { nullptr };
+    GtkWidget* m_feedback_button { nullptr };
+    GMenu* m_debug_section { nullptr };
+    AdwTabPage* m_menu_page { nullptr };
+    GtkWidget* m_site_menu { nullptr };
+    guint m_fullscreen_hide_timeout { 0 };
+    bool m_fullscreen_autohide { false };
+    GtkWidget* m_back_button { nullptr };
+    GtkWidget* m_forward_button { nullptr };
+    GtkWidget* m_narrow_bar { nullptr };
+    GtkWidget* m_wide_start_box { nullptr };
+    GtkWidget* m_wide_end_box { nullptr };
+    bool m_is_narrow { false };
+    bool m_header_bar_is_at_bottom { false };
+    GtkWidget* m_site_menu_zoom_level { nullptr };
     GtkWidget* m_sidebar_start_controls { nullptr };
     GtkWidget* m_sidebar_end_controls { nullptr };
     GtkWidget* m_location_clamp { nullptr };
     AdwToolbarView* m_sidebar_toolbar_view { nullptr };
     GtkWidget* m_sidebar_location_bar { nullptr };
     bool m_toolbar_is_in_sidebar { false };
+    AdwAnimation* m_tab_sidebar_width_animation { nullptr };
+    // The widths that the sidebar keeps between once it has grown or shrunk.
+    double m_tab_sidebar_final_min_width { 0 };
+    double m_tab_sidebar_final_max_width { 0 };
 
     AdwOverlaySplitView* m_tab_split_view { nullptr };
     GtkWidget* m_tab_sidebar { nullptr };
@@ -240,6 +278,8 @@ private:
     Vector<NonnullOwnPtr<Tab>> m_tabs;
     OwnPtr<ScreenshotSession> m_screenshot_session;
     OwnPtr<DownloadsButton> m_downloads_button;
+    OwnPtr<BookmarksBar> m_bookmarks_bar;
+    AdwToast* m_download_start_toast { nullptr };
     void end_screenshot_session();
     // The tabs whose page already let them go, which the window closes without asking it again.
     HashTable<Tab*> m_tabs_closing_without_prompt;

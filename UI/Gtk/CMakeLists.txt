@@ -27,10 +27,12 @@ add_library(ladybird_impl STATIC
     ${LADYBIRD_SHARED_UI_SOURCES}
     Application.cpp
     Bookmarks.cpp
+    BookmarksBar.cpp
     BookmarksPage.cpp
     BrowserWindow.cpp
     ContextMenu.cpp
     EventLoopImplementationGtk.cpp
+    DebugMenu.cpp
     DownloadsButton.cpp
     Extensions.cpp
     Events.cpp
@@ -40,6 +42,8 @@ add_library(ladybird_impl STATIC
     SuggestionProvider.cpp
     Pickers.cpp
     Screenshot.cpp
+    Shortcuts.cpp
+    SiteSecurityDialog.cpp
     Tab.cpp
     WebContentView.cpp
     Widgets/LadybirdWebView.cpp
@@ -53,7 +57,9 @@ add_custom_command(
     OUTPUT "${EPIPHANY_RESOURCES_C}"
     COMMAND "${GLIB_COMPILE_RESOURCES}" --generate-source --manual-register --c-name ladybird_epiphany --sourcedir "${EPIPHANY_DIR}"
         --target "${EPIPHANY_RESOURCES_C}" "${EPIPHANY_DIR}/epiphany.gresource.xml"
-    DEPENDS "${EPIPHANY_DIR}/epiphany.gresource.xml" "${EPIPHANY_DIR}/tab-sidebar.css" "${EPIPHANY_DIR}/screenshot.css"
+    DEPENDS "${EPIPHANY_DIR}/epiphany.gresource.xml" "${EPIPHANY_DIR}/tab-sidebar.css" "${EPIPHANY_DIR}/screenshot.css" "${EPIPHANY_DIR}/incognito.css"
+        "${EPIPHANY_DIR}/ephy-site-menu-button-symbolic.gpa" "${EPIPHANY_DIR}/ephy-shield-safe-symbolic.svg"
+        "${EPIPHANY_DIR}/ephy-permission-generic-symbolic.svg" "${EPIPHANY_DIR}/channel-insecure-symbolic.svg"
         "${EPIPHANY_DIR}/ephy-sidebar-hide-symbolic.svg" "${EPIPHANY_DIR}/ephy-sidebar-hide-symbolic-rtl.svg"
         "${EPIPHANY_DIR}/ephy-download-symbolic.svg" "${EPIPHANY_DIR}/ephy-download-done-symbolic.svg"
     VERBATIM

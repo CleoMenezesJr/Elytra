@@ -25,6 +25,7 @@ class Tab;
 // says to the Hub, ApplicationCore does, as it does for every frontend.
 class Application final : public ApplicationCore {
 public:
+    virtual void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const override;
     AK_ALLOC_WITH_KMALLOC;
 
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&);
@@ -41,6 +42,8 @@ public:
 
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {});
     BrowserWindow* active_window() const { return m_active_window; }
+    // Whether the windows' main menus have the debug menu, which the advanced settings turn on.
+    bool has_debug_menu() const { return m_has_debug_actions; }
     // Closes every window, which ends the browser once the last one goes.
     void quit();
     BrowserWindow* non_private_window() const;
@@ -107,6 +110,7 @@ private:
     virtual bool user_wants_to_replace_unresponsive_browser() override;
     virtual void did_spawn_hub(Core::Process) override;
     virtual void did_connect_to_hub() override;
+    virtual void did_receive_initial_state(Hub::InitialState&) override;
 
     virtual void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab) override;
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const override;
@@ -129,7 +133,6 @@ private:
     virtual void did_change_gpu_painting(bool enabled) override { m_gpu_painting_enabled = enabled; }
 
     virtual void ask_user_for_download_path(u64 request_id, ByteString const& file) const override;
-    virtual void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const override;
     virtual void display_error_dialog(StringView error_message) const override;
     virtual void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version) override;
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
@@ -179,6 +182,7 @@ private:
 
     Vector<NonnullOwnPtr<BrowserWindow>> m_windows;
     BrowserWindow* m_active_window { nullptr };
+    bool m_has_debug_actions { false };
 };
 
 }

@@ -263,6 +263,14 @@ void WebContentView::did_allocate(int width, int height)
     set_device_pixel_ratio_and_viewport(device_pixel_ratio, m_viewport_size);
 }
 
+// NB: The page lays itself out again for a new zoom once it is told its viewport again, as the Qt frontend does.
+void WebContentView::update_zoom()
+{
+    if (auto width = gtk_widget_get_width(widget()), height = gtk_widget_get_height(widget()); width > 0 && height > 0)
+        did_allocate(width, height);
+    gtk_widget_queue_draw(widget());
+}
+
 void WebContentView::did_change_scale_factor()
 {
     did_allocate(gtk_widget_get_width(widget()), gtk_widget_get_height(widget()));

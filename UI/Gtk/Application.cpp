@@ -13,6 +13,7 @@
 #include <UI/Gtk/Application.h>
 #include <UI/Gtk/BookmarksPage.h>
 #include <UI/Gtk/BrowserWindow.h>
+#include <UI/Gtk/DebugMenu.h>
 #include <UI/Gtk/EventLoopImplementationGtk.h>
 #include <UI/Gtk/Extensions.h>
 #include <UI/Gtk/Tab.h>
@@ -154,13 +155,29 @@ static void load_epiphany_resources()
     ladybird_epiphany_register_resource();
     auto* display = gdk_display_get_default();
     gtk_icon_theme_add_resource_path(gtk_icon_theme_get_for_display(display), "/org/ladybird/Ladybird/Epiphany/icons");
-    for (auto const* style_sheet : { "tab-sidebar.css", "screenshot.css" }) {
+    for (auto const* style_sheet : { "tab-sidebar.css", "screenshot.css", "incognito.css" }) {
         auto* provider = gtk_css_provider_new();
         auto path = ByteString::formatted("/org/ladybird/Ladybird/Epiphany/{}", style_sheet);
         gtk_css_provider_load_from_resource(provider, path.characters());
         gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
         g_object_unref(provider);
     }
+}
+
+// NB: The debug menu starts out with the page options of the Hub, as the Qt frontend's does.
+void Application::did_receive_initial_state(Hub::InitialState& state)
+{
+    if (m_has_debug_actions)
+        return;
+    DebugMenu::add_actions(G_ACTION_MAP(m_adw_application), {
+        .user_agent = state.user_agent,
+        .navigator_compatibility_mode = state.navigator_compatibility_mode,
+        .scripting_enabled = state.scripting_enabled,
+        .blocks_pop_ups = state.blocks_pop_ups,
+    });
+    m_has_debug_actions = true;
+    for (auto& window : m_windows)
+        window->sync_debug_menu();
 }
 
 void Application::did_connect_to_hub()
@@ -735,10 +752,12 @@ void Application::display_download_confirmation_dialog(StringView download_name,
     if (!m_active_window)
         return;
 
-    // GNOME tells of a finished download in passing, and offers to show where it went.
-    auto title = ByteString::formatted("“{}” downloaded", download_name);
-    auto* toast = adw_toast_new(title.characters());
-    adw_toast_set_button_label(toast, "_Show in Folder");
+    // NB: As GNOME Web does, the finished download takes the place of the toast that told of its start, and offers to
+    //     show where it went.
+    (void)download_name;
+    m_active_window->dismiss_download_start_toast();
+    auto* toast = adw_toast_new("Download finished");
+    adw_toast_set_button_label(toast, "_Open Folder");
     auto* heap_path = new ByteString(path);
     g_signal_connect_data(toast, "button-clicked", G_CALLBACK(+[](AdwToast*, gpointer user_data) {
         auto const& path = *static_cast<ByteString*>(user_data);

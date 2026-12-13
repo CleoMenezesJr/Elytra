@@ -76,6 +76,26 @@ void Tab::set_page(AdwTabPage* page)
     m_page = page;
     update_page_title();
     adw_tab_page_set_loading(m_page, m_view->is_loading());
+    adw_tab_page_set_indicator_activatable(m_page, TRUE);
+    update_audio_indicator();
+}
+
+// NB: As in GNOME Web, a tab playing sound, or muted, says so with an icon that mutes or unmutes it when clicked. A muted
+//     tab keeps the icon, as it is the way to unmute it.
+void Tab::update_audio_indicator()
+{
+    if (!m_page)
+        return;
+    auto muted = m_view->page_mute_state() == Web::HTML::MuteState::Muted;
+    auto playing = m_view->tab_indicator_visible(WebView::TabIndicator::PlayingAudio);
+    if (!muted && !playing) {
+        adw_tab_page_set_indicator_icon(m_page, nullptr);
+        return;
+    }
+    auto* icon = g_themed_icon_new(muted ? "audio-volume-muted-symbolic" : "audio-volume-high-symbolic");
+    adw_tab_page_set_indicator_icon(m_page, icon);
+    adw_tab_page_set_indicator_tooltip(m_page, muted ? "Unmute Tab" : "Mute Tab");
+    g_object_unref(icon);
 }
 
 ByteString Tab::display_title() const
@@ -93,6 +113,9 @@ void Tab::update_page_title()
     if (!m_page)
         return;
     auto title = display_title();
+    // NB: For debugging, the title may tell which process the page runs in, as in the Qt frontend.
+    if (ApplicationCore::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle) && m_view->web_content_pid() > 0)
+        title = ByteString::formatted("{} [{}]", title, m_view->web_content_pid());
     adw_tab_page_set_title(m_page, title.characters());
     adw_tab_page_set_tooltip(m_page, title.characters());
 }
@@ -135,6 +158,7 @@ void Tab::set_up_view_callbacks()
     };
 
     view.on_state_change = [this](Hub::ViewState const&) {
+        update_audio_indicator();
         m_window.view_state_did_change(*this);
     };
 

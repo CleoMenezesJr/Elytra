@@ -65,7 +65,7 @@ private:
     // ^RemoteView
     virtual void did_request_context_menu(WebView::ContextMenuRequest const&) override;
     virtual Optional<ScreenRects> screen_rects() const override;
-    virtual void update_zoom() override { gtk_widget_queue_draw(widget()); }
+    virtual void update_zoom() override;
 
     static Hub::View::InitialState initial_state_for(GtkWidget*, WebView::IsPrivate);
     static Core::AnonymousBuffer system_theme();

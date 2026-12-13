@@ -42,6 +42,8 @@ public:
     ByteString display_title() const;
 
     void focus_view();
+    void update_page_title();
+    void update_audio_indicator();
 
     // The window shows the tab, or another one instead. The tab's prompts show only while the tab does.
     void did_become_current(bool is_current);
@@ -56,7 +58,6 @@ public:
 
 private:
     void set_up_view_callbacks();
-    void update_page_title();
     void set_hovered_link(Optional<URL::URL const&>);
 
     void present_dialog(AdwAlertDialog*);

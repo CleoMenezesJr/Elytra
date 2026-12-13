@@ -153,21 +153,14 @@ void show_install_prompt(Hub::ExtensionInstallPrompt const& prompt, GtkWidget* p
     adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "cancel");
     adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
 
-    auto request_id = prompt.request_id;
-    g_object_set_data(G_OBJECT(dialog), "request-id", reinterpret_cast<gpointer>(static_cast<uintptr_t>(request_id)));
-    g_signal_connect(dialog, "response", G_CALLBACK(+[](AdwAlertDialog* dialog, char const* response, gpointer) {
-        auto request_id = static_cast<u64>(reinterpret_cast<uintptr_t>(g_object_get_data(G_OBJECT(dialog), "request-id")));
-        answer_install(request_id, !strcmp(response, "install"));
-    }),
-        nullptr);
-    // NB: A prompt that goes away unanswered declines. The Hub ignores the answer to a request that was answered already.
-    g_signal_connect(dialog, "closed", G_CALLBACK(+[](AdwDialog* dialog, gpointer) {
-        auto request_id = static_cast<u64>(reinterpret_cast<uintptr_t>(g_object_get_data(G_OBJECT(dialog), "request-id")));
-        answer_install(request_id, false);
-    }),
-        nullptr);
-
-    adw_dialog_present(ADW_DIALOG(dialog), parent);
+    // NB: The dialog gives one answer, the close response when it goes away unanswered, so the Hub never hears a
+    //     decline before an acceptance.
+    adw_alert_dialog_choose(ADW_ALERT_DIALOG(dialog), parent, nullptr, [](GObject* source, GAsyncResult* result, gpointer data) {
+        auto request_id = static_cast<u64>(reinterpret_cast<uintptr_t>(data));
+        auto const* response = adw_alert_dialog_choose_finish(ADW_ALERT_DIALOG(source), result);
+        answer_install(request_id, response && !strcmp(response, "install"));
+    },
+        reinterpret_cast<gpointer>(static_cast<uintptr_t>(prompt.request_id)));
 }
 
 void choose_file_to_install(GtkWindow* parent)

@@ -16,5 +16,11 @@ the GTK frontend is distributed under the GPL-3.0-or-later as a whole.
 
 `config.h` is ours: it stands in for the one that Epiphany's build generates.
 
+`ephy-tab-sidebar.c` and `tab-sidebar.css` are changed from GNOME Web's in one way, in the parts marked "Ladybird":
+a tab shows a spinner while its page loads, the indicator of its page (such as the one for sound) before its close
+button, and a mark when it needs attention, as the tab bar does. A tab that is only its icon, pinned or in a collapsed
+sidebar, shows the indicator in the place of its icon, as a pinned tab of the tab bar does, and a collapsed sidebar lays
+its tabs out like the pinned ones.
+
 To update them, copy them again from the newer Epiphany commit and record it here. Keep the changes that the frontend
 needs outside of these files.

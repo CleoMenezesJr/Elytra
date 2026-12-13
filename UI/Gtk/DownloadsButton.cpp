@@ -217,8 +217,11 @@ void DownloadsButton::download_updated(RemoteDownloads::Download const& download
     }
     auto was_active = gtk_widget_get_sensitive(row_widgets(*row).progress);
     update_row(download);
-    if (was_active && download.status == DownloadStatus::Completed)
+    if (was_active && download.status == DownloadStatus::Completed) {
         ephy_downloads_paintable_animate_done(EPHY_DOWNLOADS_PAINTABLE(m_paintable));
+        if (on_download_finished)
+            on_download_finished(download);
+    }
     update_button();
 }
 

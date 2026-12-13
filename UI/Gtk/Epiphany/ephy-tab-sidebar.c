@@ -244,17 +244,144 @@ icon_transform_cb (GBinding     *binding,
   return TRUE;
 }
 
+/* Ladybird: while the page loads, a spinner takes the place of its icon, as in
+ * AdwTabBar. */
+static void
+update_icon_loading_cb (GtkStack   *stack,
+                        GParamSpec *pspec,
+                        AdwTabPage *page)
+{
+  gtk_stack_set_visible_child_name (stack, adw_tab_page_get_loading (page) ? "spinner" : "icon");
+}
+
 static GtkWidget *
 create_icon (AdwTabPage *page,
              AdwTabView *view)
 {
+  GtkWidget *stack = gtk_stack_new ();
   GtkWidget *icon = gtk_image_new ();
+  GtkWidget *spinner = adw_spinner_new ();
 
   g_object_bind_property_full (page, "icon", icon, "gicon", G_BINDING_SYNC_CREATE,
                                (GBindingTransformFunc)icon_transform_cb, NULL,
                                g_object_ref (view), g_object_unref);
 
-  return icon;
+  gtk_widget_set_size_request (spinner, 16, 16);
+  gtk_stack_add_named (GTK_STACK (stack), icon, "icon");
+  gtk_stack_add_named (GTK_STACK (stack), spinner, "spinner");
+  g_signal_connect_object (page, "notify::loading", G_CALLBACK (update_icon_loading_cb), stack, G_CONNECT_SWAPPED);
+  update_icon_loading_cb (GTK_STACK (stack), NULL, page);
+
+  return stack;
+}
+
+/* Ladybird: the page's indicator, such as the one for sound, shows before the
+ * close button, and does what it does in AdwTabBar when it is clicked. A tab
+ * that is only its icon, pinned or in a collapsed sidebar, shows the indicator
+ * in the place of the icon, and it can be clicked once the tab is selected, as
+ * a pinned tab of AdwTabBar does. */
+static void
+update_indicator (GtkWidget  *indicator,
+                  AdwTabPage *page,
+                  gboolean    compact)
+{
+  GIcon *icon = adw_tab_page_get_indicator_icon (page);
+  GtkWidget *page_icon = g_object_get_data (G_OBJECT (indicator), "ladybird-icon");
+  gboolean activatable = adw_tab_page_get_indicator_activatable (page);
+
+  if (compact) {
+    GtkWidget *tab = gtk_widget_get_ancestor (indicator, GTK_TYPE_LIST_BOX_ROW);
+
+    if (!tab)
+      tab = gtk_widget_get_ancestor (indicator, GTK_TYPE_FLOW_BOX_CHILD);
+    activatable = activatable && tab && (gtk_widget_get_state_flags (tab) & GTK_STATE_FLAG_SELECTED);
+  }
+
+  /* This runs as the state of the tab changes, in the middle of a click on
+   * the indicator: the image stays, and nothing changes that is not new. */
+  gtk_image_set_from_gicon (GTK_IMAGE (gtk_button_get_child (GTK_BUTTON (indicator))), icon);
+  if (g_strcmp0 (gtk_widget_get_tooltip_markup (indicator), adw_tab_page_get_indicator_tooltip (page)) != 0)
+    gtk_widget_set_tooltip_markup (indicator, adw_tab_page_get_indicator_tooltip (page));
+  if (gtk_widget_get_can_target (indicator) != activatable)
+    gtk_widget_set_can_target (indicator, activatable);
+  if (gtk_widget_get_visible (indicator) != (icon != NULL))
+    gtk_widget_set_visible (indicator, icon != NULL);
+  gtk_widget_set_halign (indicator, compact ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
+  gtk_widget_set_hexpand (indicator, compact);
+  if (page_icon && gtk_widget_get_visible (page_icon) != (!compact || icon == NULL))
+    gtk_widget_set_visible (page_icon, !compact || icon == NULL);
+}
+
+static void
+update_indicator_cb (GtkWidget  *indicator,
+                     GParamSpec *pspec,
+                     AdwTabPage *page)
+{
+  GtkWidget *sidebar = gtk_widget_get_ancestor (indicator, EPHY_TYPE_TAB_SIDEBAR);
+  gboolean compact = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (indicator), "ladybird-pinned"))
+                     || (sidebar && ephy_tab_sidebar_get_collapsed (EPHY_TAB_SIDEBAR (sidebar)));
+
+  update_indicator (indicator, page, compact);
+}
+
+static void
+tab_state_flags_changed_cb (GtkWidget     *tab,
+                            GtkStateFlags  previous_flags,
+                            GtkWidget     *indicator)
+{
+  if (((gtk_widget_get_state_flags (tab) ^ previous_flags) & GTK_STATE_FLAG_SELECTED) == 0)
+    return;
+
+  update_indicator_cb (indicator, NULL, g_object_get_data (G_OBJECT (indicator), "ladybird-page"));
+}
+
+static void
+indicator_clicked_cb (GtkButton *button)
+{
+  GtkWidget *sidebar = gtk_widget_get_ancestor (GTK_WIDGET (button), EPHY_TYPE_TAB_SIDEBAR);
+  AdwTabPage *page = g_object_get_data (G_OBJECT (button), "ladybird-page");
+
+  if (sidebar && page && ephy_tab_sidebar_get_view (EPHY_TAB_SIDEBAR (sidebar)))
+    g_signal_emit_by_name (ephy_tab_sidebar_get_view (EPHY_TAB_SIDEBAR (sidebar)), "indicator-activated", page);
+}
+
+static GtkWidget *
+create_indicator (AdwTabPage *page,
+                  GtkWidget  *tab,
+                  GtkWidget  *page_icon,
+                  gboolean    pinned)
+{
+  GtkWidget *indicator = gtk_button_new ();
+
+  gtk_button_set_child (GTK_BUTTON (indicator), gtk_image_new ());
+  g_object_set_data (G_OBJECT (indicator), "ladybird-icon", page_icon);
+  g_object_set_data (G_OBJECT (indicator), "ladybird-pinned", GINT_TO_POINTER (pinned));
+
+  gtk_widget_add_css_class (indicator, "flat");
+  gtk_widget_add_css_class (indicator, "circular");
+  gtk_widget_add_css_class (indicator, "tab-indicator");
+  gtk_widget_set_valign (indicator, GTK_ALIGN_CENTER);
+  gtk_widget_set_focus_on_click (indicator, FALSE);
+  g_object_set_data_full (G_OBJECT (indicator), "ladybird-page", g_object_ref (page), g_object_unref);
+  g_signal_connect (indicator, "clicked", G_CALLBACK (indicator_clicked_cb), NULL);
+  for (const char *const *property = (const char *const[]){ "notify::indicator-icon", "notify::indicator-tooltip", "notify::indicator-activatable", NULL }; *property; property++)
+    g_signal_connect_object (page, *property, G_CALLBACK (update_indicator_cb), indicator, G_CONNECT_SWAPPED);
+  g_signal_connect_object (tab, "state-flags-changed", G_CALLBACK (tab_state_flags_changed_cb), indicator, G_CONNECT_DEFAULT);
+  update_indicator (indicator, page, pinned);
+
+  return indicator;
+}
+
+/* Ladybird: a tab that needs attention is marked, as in AdwTabBar. */
+static void
+update_needs_attention_cb (GtkWidget  *tab,
+                           GParamSpec *pspec,
+                           AdwTabPage *page)
+{
+  if (adw_tab_page_get_needs_attention (page))
+    gtk_widget_add_css_class (tab, "needs-attention");
+  else
+    gtk_widget_remove_css_class (tab, "needs-attention");
 }
 
 /* Context menu */
@@ -819,6 +946,22 @@ row_title_notify_cb (AdwTabPage *page,
 /* Collapsed, a row is its icon: the title and the close button leave, the
  * title stays as the tooltip, and the row takes the title as its accessible
  * label, like the pinned tabs do. */
+/* Pinned tabs are as wide as a row is high, and wrap to a new line when they
+ * do not fit. Ladybird: a collapsed sidebar shows its other tabs the same way,
+ * so a tab that is only its icon always looks like a pinned tab. */
+static void
+set_tile_layout (GtkWidget *tab,
+                 gboolean   tile)
+{
+  gtk_widget_set_size_request (tab, tile ? 34 : -1, -1);
+  gtk_widget_set_halign (tab, tile ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
+  gtk_widget_set_hexpand (tab, FALSE);
+  if (tile)
+    gtk_widget_add_css_class (tab, "tile");
+  else
+    gtk_widget_remove_css_class (tab, "tile");
+}
+
 static void
 update_row_collapsed (EphyTabSidebar *self,
                       GtkWidget      *row)
@@ -826,15 +969,19 @@ update_row_collapsed (EphyTabSidebar *self,
   GtkWidget *box = gtk_list_box_row_get_child (GTK_LIST_BOX_ROW (row));
   GtkWidget *title = NULL;
 
+  set_tile_layout (row, self->collapsed);
+
   for (GtkWidget *child = gtk_widget_get_first_child (box);
        child;
        child = gtk_widget_get_next_sibling (child)) {
     if (GTK_IS_LABEL (child)) {
       title = child;
       gtk_widget_set_visible (child, !self->collapsed);
+    } else if (gtk_widget_has_css_class (child, "tab-indicator")) {
+      update_indicator (child, get_page (row), self->collapsed);
     } else if (GTK_IS_BUTTON (child)) {
       gtk_widget_set_visible (child, !self->collapsed);
-    } else if (GTK_IS_IMAGE (child)) {
+    } else if (GTK_IS_IMAGE (child) || GTK_IS_STACK (child)) {
       gtk_widget_set_halign (child,
                              self->collapsed ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
       gtk_widget_set_hexpand (child, self->collapsed);
@@ -868,6 +1015,7 @@ create_row (AdwTabPage     *page,
   GtkWidget *box;
   GtkWidget *title;
   GtkWidget *close_button;
+  GtkWidget *icon;
 
   row = g_object_new (GTK_TYPE_LIST_BOX_ROW,
                       "accessible-role", GTK_ACCESSIBLE_ROLE_TAB,
@@ -876,7 +1024,8 @@ create_row (AdwTabPage     *page,
 
   box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
 
-  gtk_box_append (GTK_BOX (box), create_icon (page, self->view));
+  icon = create_icon (page, self->view);
+  gtk_box_append (GTK_BOX (box), icon);
 
   title = gtk_label_new (NULL);
   gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
@@ -885,6 +1034,8 @@ create_row (AdwTabPage     *page,
   g_object_bind_property (page, "title", title, "label", G_BINDING_SYNC_CREATE);
   g_object_bind_property (page, "title", row, "tooltip-text", G_BINDING_SYNC_CREATE);
   gtk_box_append (GTK_BOX (box), title);
+
+  gtk_box_append (GTK_BOX (box), create_indicator (page, row, icon, FALSE));
 
   close_button = gtk_button_new_from_icon_name ("window-close-symbolic");
   gtk_widget_add_css_class (close_button, "flat");
@@ -910,6 +1061,8 @@ create_row (AdwTabPage     *page,
 
   g_signal_connect_object (page, "notify::title",
                            G_CALLBACK (row_title_notify_cb), row, G_CONNECT_DEFAULT);
+  g_signal_connect_object (page, "notify::needs-attention", G_CALLBACK (update_needs_attention_cb), row, G_CONNECT_SWAPPED);
+  update_needs_attention_cb (row, NULL, page);
   update_row_collapsed (self, row);
 
   return row;
@@ -931,21 +1084,28 @@ create_pinned_tab (AdwTabPage     *page,
                    EphyTabSidebar *self)
 {
   GtkWidget *child;
+  GtkWidget *icon_box;
+  GtkWidget *icon;
 
   child = g_object_new (GTK_TYPE_FLOW_BOX_CHILD,
                         "accessible-role", GTK_ACCESSIBLE_ROLE_TAB,
                         NULL);
   setup_tab (self, child, page);
 
-  /* Pinned tabs are as wide as a row is high, and wrap to a new line when
-   * they do not fit. */
-  gtk_widget_set_size_request (child, 34, -1);
-  gtk_widget_set_hexpand (child, FALSE);
+  set_tile_layout (child, TRUE);
 
-  gtk_flow_box_child_set_child (GTK_FLOW_BOX_CHILD (child), create_icon (page, self->view));
+  /* Ladybird: the indicator takes the place of the icon, as said above. */
+  icon_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  icon = create_icon (page, self->view);
+  gtk_widget_set_hexpand (icon, TRUE);
+  gtk_box_append (GTK_BOX (icon_box), icon);
+  gtk_box_append (GTK_BOX (icon_box), create_indicator (page, child, icon, TRUE));
+  gtk_flow_box_child_set_child (GTK_FLOW_BOX_CHILD (child), icon_box);
 
   g_signal_connect_object (page, "notify::title", G_CALLBACK (update_pinned_tab_label_cb), child, G_CONNECT_SWAPPED);
   update_pinned_tab_label_cb (child);
+  g_signal_connect_object (page, "notify::needs-attention", G_CALLBACK (update_needs_attention_cb), child, G_CONNECT_SWAPPED);
+  update_needs_attention_cb (child, NULL, page);
 
   return child;
 }
@@ -1215,6 +1375,12 @@ ephy_tab_sidebar_set_collapsed (EphyTabSidebar *self,
     return;
 
   self->collapsed = collapsed;
+
+  /* Ladybird: for the style of a collapsed sidebar. */
+  if (collapsed)
+    gtk_widget_add_css_class (GTK_WIDGET (self), "collapsed");
+  else
+    gtk_widget_remove_css_class (GTK_WIDGET (self), "collapsed");
 
   for (guint i = 0; ; i++) {
     GtkListBoxRow *row = gtk_list_box_get_row_at_index (self->list, i);

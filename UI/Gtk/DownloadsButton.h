@@ -25,6 +25,9 @@ class DownloadsButton final : public RemoteDownloadsObserver {
     AK_ALLOC_WITH_KMALLOC;
 
 public:
+    // Called when a download of the button's session finishes.
+    Function<void(RemoteDownloads::Download const&)> on_download_finished;
+
     explicit DownloadsButton(WebView::IsPrivate);
     virtual ~DownloadsButton() override;
 

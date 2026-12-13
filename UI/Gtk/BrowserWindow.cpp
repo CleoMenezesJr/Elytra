@@ -10,7 +10,11 @@
 #include <LibURL/Parser.h>
 #include <UI/Gtk/Application.h>
 #include <UI/Gtk/Bookmarks.h>
+#include <LibURL/Parser.h>
 #include <UI/Gtk/BrowserWindow.h>
+#include <UI/Gtk/Shortcuts.h>
+#include <UI/Gtk/SiteSecurityDialog.h>
+#include <UI/Gtk/DebugMenu.h>
 #include <UI/Gtk/Extensions.h>
 #include <UI/Gtk/WebContentView.h>
 #include <UI/Gtk/Tab.h>
@@ -45,6 +49,7 @@ BrowserWindow::~BrowserWindow()
     // NB: The tabs hold the views, whose widgets the tab view still shows until the window goes.
     g_signal_handlers_disconnect_by_data(m_application, this);
     g_object_unref(m_application);
+    g_clear_handle_id(&m_fullscreen_hide_timeout, g_source_remove);
     if (!m_window_is_destroyed) {
         g_signal_handlers_disconnect_by_data(m_window, this);
         g_signal_handlers_disconnect_by_data(m_tab_view, this);
@@ -53,10 +58,19 @@ BrowserWindow::~BrowserWindow()
             g_source_remove(m_tab_sidebar_hover_timeout_id);
         if (m_tab_sidebar_sync_tick_id)
             gtk_widget_remove_tick_callback(GTK_WIDGET(m_tab_split_view), m_tab_sidebar_sync_tick_id);
+        if (m_tab_sidebar_width_animation) {
+            g_signal_handlers_disconnect_by_data(m_tab_sidebar_width_animation, this);
+            g_clear_object(&m_tab_sidebar_width_animation);
+        }
         ephy_tab_sidebar_set_view(EPHY_TAB_SIDEBAR(m_tab_sidebar), nullptr);
         gtk_window_destroy(GTK_WINDOW(m_window));
     }
+    g_clear_object(&m_debug_section);
+    g_clear_object(&m_narrow_bar);
     m_screenshot_session = nullptr;
+    // NB: A toast goes when its overlay does, which can be after the window.
+    if (m_download_start_toast)
+        g_signal_handlers_disconnect_by_data(m_download_start_toast, this);
     dismiss_extension_popup();
     m_tabs.clear();
     g_object_unref(m_actions);
@@ -67,10 +81,18 @@ void BrowserWindow::build_ui(AdwApplication* application)
 {
     m_window = ADW_APPLICATION_WINDOW(adw_application_window_new(GTK_APPLICATION(application)));
     g_object_ref(m_window);
-    gtk_window_set_default_size(GTK_WINDOW(m_window), 1024, 768);
+    // NB: A new window takes the size that the last one closed with, as GNOME Web's does. A Wayland window has no
+    //     position that it could take.
+    auto const& window_settings = ApplicationCore::settings().window_settings();
+    gtk_window_set_default_size(GTK_WINDOW(m_window), max(window_settings.size.width(), 360), max(window_settings.size.height(), 294));
+    if (window_settings.maximized)
+        gtk_window_maximize(GTK_WINDOW(m_window));
     gtk_window_set_title(GTK_WINDOW(m_window), "Ladybird");
-    if (m_is_private == WebView::IsPrivate::Yes)
+    if (m_is_private == WebView::IsPrivate::Yes) {
         gtk_widget_add_css_class(GTK_WIDGET(m_window), "private");
+        // NB: GNOME Web tints the bars of a private window, with its mark in the header bar.
+        gtk_widget_add_css_class(GTK_WIDGET(m_window), "incognito-mode");
+    }
 
     // The header bar holds the navigation buttons, then the address in the middle, then the tabs and the main menu, as
     // GNOME Web's does.
@@ -92,33 +114,42 @@ void BrowserWindow::build_ui(AdwApplication* application)
 
     adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), m_collapse_sidebar_button);
 
+    // NB: The buttons beside the address are in two boxes, which a narrow window leaves out, as GNOME Web's action bars.
+    //     What each button shows stays up to the settings.
+    m_wide_start_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    m_wide_end_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), m_wide_start_box);
+
     auto* back_button = gtk_button_new_from_icon_name("go-previous-symbolic");
+    m_back_button = back_button;
     gtk_widget_set_tooltip_text(back_button, "Back");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(back_button), "win.navigation-back");
-    adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), back_button);
+    gtk_box_append(GTK_BOX(m_wide_start_box), back_button);
 
     auto* forward_button = gtk_button_new_from_icon_name("go-next-symbolic");
+    m_forward_button = forward_button;
     gtk_widget_set_tooltip_text(forward_button, "Forward");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(forward_button), "win.navigation-forward");
-    adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), forward_button);
+    gtk_box_append(GTK_BOX(m_wide_start_box), forward_button);
 
     m_reload_button = GTK_BUTTON(gtk_button_new_from_icon_name("view-refresh-symbolic"));
     gtk_widget_set_tooltip_text(GTK_WIDGET(m_reload_button), "Reload");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(m_reload_button), "win.reload");
-    adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), GTK_WIDGET(m_reload_button));
+    gtk_box_append(GTK_BOX(m_wide_start_box), GTK_WIDGET(m_reload_button));
 
     m_home_button = gtk_button_new_from_icon_name("go-home-symbolic");
     gtk_widget_set_tooltip_text(m_home_button, "Go to the New Tab Page");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(m_home_button), "win.home");
-    adw_header_bar_pack_start(ADW_HEADER_BAR(header_bar), m_home_button);
+    gtk_box_append(GTK_BOX(m_wide_start_box), m_home_button);
 
     m_location = make<LocationEntry>(m_is_private);
     m_location_entry = m_location->entry();
-    if (m_is_private == WebView::IsPrivate::Yes)
-        gtk_entry_set_icon_from_icon_name(m_location_entry, GTK_ENTRY_ICON_PRIMARY, "view-private-symbolic");
+    build_site_menu();
     g_signal_connect_swapped(m_location_entry, "icon-press", G_CALLBACK(+[](BrowserWindow* self, GtkEntryIconPosition position) {
         if (position == GTK_ENTRY_ICON_SECONDARY)
             gtk_widget_activate_action(GTK_WIDGET(self->m_window), "win.bookmark-page", nullptr);
+        else
+            self->show_site_menu();
     }),
         this);
     m_location->on_navigation = [this](String input, Optional<URL::URL> url, WebView::OmniboxDestinationKind destination_kind) {
@@ -140,23 +171,15 @@ void BrowserWindow::build_ui(AdwApplication* application)
     m_header_bar = header_bar;
     m_location_clamp = clamp;
 
+    // NB: The main menu has what GNOME Web's does: what is about the page is in the site menu of the location entry.
     auto* menu = g_menu_new();
     auto* window_section = g_menu_new();
     g_menu_append(window_section, "_New Window", "win.new-window");
     g_menu_append(window_section, "New _Private Window", "win.new-private-window");
     g_menu_append(window_section, "Reopen Closed _Tab", "win.reopen-closed-tab");
+    g_menu_append(window_section, "_Fullscreen", "win.fullscreen");
+    g_menu_append(window_section, "_Vertical Tabs", "win.vertical-tabs");
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(window_section));
-    auto* find_section = g_menu_new();
-    g_menu_append(find_section, "_Find…", "win.find");
-    g_menu_append_section(menu, nullptr, G_MENU_MODEL(find_section));
-    g_object_unref(find_section);
-    auto* zoom_section = g_menu_new();
-    g_menu_append(zoom_section, "Zoom _In", "win.zoom-in");
-    g_menu_append(zoom_section, "Zoom _Out", "win.zoom-out");
-    g_menu_append(zoom_section, "_Reset Zoom", "win.zoom-reset");
-    g_menu_append(zoom_section, "_Fullscreen", "win.fullscreen");
-    g_menu_append(zoom_section, "_Vertical Tabs", "win.vertical-tabs");
-    g_menu_append_section(menu, nullptr, G_MENU_MODEL(zoom_section));
     auto* pages_section = g_menu_new();
     g_menu_append(pages_section, "_Bookmarks", "win.bookmarks");
     g_menu_append(pages_section, "_History", "win.history");
@@ -165,8 +188,16 @@ void BrowserWindow::build_ui(AdwApplication* application)
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(pages_section));
     auto* app_section = g_menu_new();
     g_menu_append(app_section, "Pr_eferences", "win.preferences");
+    g_menu_append(app_section, "_Keyboard Shortcuts", "win.shortcuts");
     g_menu_append(app_section, "_About Ladybird", "win.about");
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(app_section));
+    m_debug_section = g_menu_new();
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(m_debug_section));
+    auto* quit_section = g_menu_new();
+    g_menu_append(quit_section, "_Quit", "win.quit");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(quit_section));
+    g_object_unref(quit_section);
+    g_object_unref(pages_section);
 
     auto* menu_button = gtk_menu_button_new();
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(menu_button), "open-menu-symbolic");
@@ -174,43 +205,59 @@ void BrowserWindow::build_ui(AdwApplication* application)
     gtk_widget_set_tooltip_text(menu_button, "Main Menu");
     gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(menu_button), G_MENU_MODEL(menu));
     adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), menu_button);
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), m_wide_end_box);
     g_object_unref(app_section);
-    g_object_unref(zoom_section);
     g_object_unref(window_section);
     g_object_unref(menu);
 
     m_tab_view = ADW_TAB_VIEW(adw_tab_view_new());
     gtk_widget_set_vexpand(GTK_WIDGET(m_tab_view), TRUE);
 
-    m_tab_overview_button = adw_tab_button_new();
-    adw_tab_button_set_view(ADW_TAB_BUTTON(m_tab_overview_button), m_tab_view);
+    // NB: The button is GNOME Web's, a grid, while a narrow window has the one that counts the tabs.
+    m_tab_overview_button = gtk_button_new_from_icon_name("view-grid-symbolic");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(m_tab_overview_button), "win.tab-overview");
     gtk_widget_set_tooltip_text(m_tab_overview_button, "View Open Tabs");
-    adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), m_tab_overview_button);
+    gtk_box_prepend(GTK_BOX(m_wide_end_box), m_tab_overview_button);
 
-    build_extensions_button(header_bar);
+    build_extensions_button();
+
+    // NB: Builds that are not final releases have a way to tell of problems, as the Qt frontend does. A bug in the
+    //     browser itself is the fork's, so this has no way to report it to Ladybird.
+    auto* feedback_menu = g_menu_new();
+    g_menu_append(feedback_menu, "Report a Problem With This _Site", "win.report-site-issue");
+    g_menu_append(feedback_menu, "_Crash Reports", "win.crash-reports");
+    m_feedback_button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(m_feedback_button), "dialog-warning-symbolic");
+    gtk_widget_set_tooltip_text(m_feedback_button, "Send Feedback");
+    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(m_feedback_button), G_MENU_MODEL(feedback_menu));
+    g_object_unref(feedback_menu);
+    gtk_box_prepend(GTK_BOX(m_wide_end_box), m_feedback_button);
 
     m_new_tab_button = gtk_button_new_from_icon_name("tab-new-symbolic");
     gtk_widget_set_tooltip_text(m_new_tab_button, "New Tab");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(m_new_tab_button), "win.new-tab");
-    adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), m_new_tab_button);
+    gtk_box_append(GTK_BOX(m_wide_start_box), m_new_tab_button);
 
     // NB: As in GNOME Web, the downloads come first among the buttons at the end, once there are any.
     m_downloads_button = make<DownloadsButton>(m_is_private);
-    // NB: The window that the user is in tells that a download started, with a way to see it.
-    m_downloads_button->on_download_started = [this](RemoteDownloads::Download const& download) {
+    // NB: Every window has the button, but only the one in use tells of a finished download.
+    m_downloads_button->on_download_finished = [this](RemoteDownloads::Download const& download) {
+        if (gtk_window_is_active(GTK_WINDOW(m_window)))
+            Application::the().display_download_confirmation_dialog(download.destination.basename(), download.destination.string());
+    };
+    // NB: The window that the user is in tells that a download started, as GNOME Web does, until it finishes.
+    m_downloads_button->on_download_started = [this](RemoteDownloads::Download const&) {
         if (!gtk_window_is_active(GTK_WINDOW(m_window)))
             return;
-        auto title = ByteString::formatted("Downloading “{}”", download.destination.basename());
-        auto* toast = adw_toast_new(title.characters());
-        adw_toast_set_button_label(toast, "_Show Downloads");
-        g_signal_connect_swapped(toast, "button-clicked", G_CALLBACK(+[](BrowserWindow* self) {
-            self->m_downloads_button->show_popover();
+        dismiss_download_start_toast();
+        m_download_start_toast = adw_toast_new("Download started");
+        g_signal_connect_swapped(m_download_start_toast, "dismissed", G_CALLBACK(+[](BrowserWindow* self) {
+            self->m_download_start_toast = nullptr;
         }),
             this);
-        show_toast(toast);
+        show_toast(m_download_start_toast);
     };
-    adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), m_downloads_button->widget());
+    gtk_box_prepend(GTK_BOX(m_wide_end_box), m_downloads_button->widget());
 
     m_tab_bar = ADW_TAB_BAR(adw_tab_bar_new());
     adw_tab_bar_set_view(m_tab_bar, m_tab_view);
@@ -220,10 +267,25 @@ void BrowserWindow::build_ui(AdwApplication* application)
     adw_toast_overlay_set_child(m_toast_overlay, GTK_WIDGET(m_tab_view));
 
     auto* toolbar_view = adw_toolbar_view_new();
+    adw_toolbar_view_set_top_bar_style(ADW_TOOLBAR_VIEW(toolbar_view), ADW_TOOLBAR_RAISED_BORDER);
     m_toolbar_view = ADW_TOOLBAR_VIEW(toolbar_view);
+    auto* fullscreen_motion = gtk_event_controller_motion_new();
+    gtk_event_controller_set_propagation_phase(fullscreen_motion, GTK_PHASE_CAPTURE);
+    g_signal_connect_swapped(fullscreen_motion, "motion", G_CALLBACK(+[](BrowserWindow* self, double, double y) { self->fullscreen_pointer_moved(y); }), this);
+    g_signal_connect_swapped(fullscreen_motion, "enter", G_CALLBACK(+[](BrowserWindow* self, double, double y) { self->fullscreen_pointer_moved(y); }), this);
+    gtk_widget_add_controller(toolbar_view, fullscreen_motion);
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), header_bar);
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), GTK_WIDGET(m_tab_bar));
+    build_tab_menu();
+    m_bookmarks_bar = make<BookmarksBar>();
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar_view), m_bookmarks_bar->widget());
+    // NB: A bar that shows on hover shows while the pointer is over the header bar too.
+    auto* header_motion = gtk_event_controller_motion_new();
+    g_signal_connect_swapped(header_motion, "enter", G_CALLBACK(+[](BrowserWindow* self, double, double) { self->m_bookmarks_bar->set_is_hovered(true); }), this);
+    g_signal_connect_swapped(header_motion, "leave", G_CALLBACK(+[](BrowserWindow* self) { self->m_bookmarks_bar->set_is_hovered(false); }), this);
+    gtk_widget_add_controller(header_bar, header_motion);
     build_find_bar(toolbar_view);
+    build_narrow_mode();
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar_view), GTK_WIDGET(m_toast_overlay));
 
     m_tab_overview = ADW_TAB_OVERVIEW(adw_tab_overview_new());
@@ -388,6 +450,23 @@ void BrowserWindow::add_actions()
                  Bookmarks::bookmark_page(*tab); } },
         { "downloads", [](BrowserWindow& self) { self.open_internal_page("about:downloads"sv); } },
         { "extensions", [](BrowserWindow& self) { self.open_internal_page("about:extensions"sv); } },
+        { "crash-reports", [](BrowserWindow& self) { self.open_internal_page("about:crashes"sv); } },
+        { "shortcuts", [](BrowserWindow& self) { Shortcuts::present(GTK_WIDGET(self.m_window)); } },
+        { "site-settings", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) SiteSecurityDialog::present(self, *tab); } },
+        { "tab-reload", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) tab->view().reload(); } },
+        { "tab-reload-all", [](BrowserWindow& self) { for (auto& tab : self.m_tabs) tab->view().reload(); } },
+        { "tab-duplicate", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) self.duplicate_tab(*tab); } },
+        { "tab-pin", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) self.set_tab_pinned(*tab, true); } },
+        { "tab-unpin", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) self.set_tab_pinned(*tab, false); } },
+        { "tab-mute", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) tab->view().toggle_page_mute_state(); } },
+        { "tab-unmute", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) tab->view().toggle_page_mute_state(); } },
+        { "tab-close-left", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) adw_tab_view_close_pages_before(self.m_tab_view, tab->page()); } },
+        { "tab-close-right", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) adw_tab_view_close_pages_after(self.m_tab_view, tab->page()); } },
+        { "tab-close-others", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) adw_tab_view_close_other_pages(self.m_tab_view, tab->page()); } },
+        { "tab-close", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) adw_tab_view_close_page(self.m_tab_view, tab->page()); } },
+        { "report-site-issue", [](BrowserWindow& self) {
+             if (auto* tab = self.current_tab(); tab && tab->view().can_report_website_issue())
+                 tab->view().report_website_issue(); } },
         { "preferences", [](BrowserWindow& self) { self.open_internal_page("about:settings"sv); } },
         { "fullscreen", [](BrowserWindow& self) {
              // NB: The user's own full screen ends the page's too, and leaves the window as it was before.
@@ -437,6 +516,23 @@ void BrowserWindow::add_actions()
     }),
         this);
     g_action_map_add_action(G_ACTION_MAP(m_actions), G_ACTION(toggle_tab_sidebar_action));
+
+    // NB: The bookmarks bar opens its bookmarks in the tab on display.
+    auto* open_url_action = g_simple_action_new("open-url", G_VARIANT_TYPE_STRING);
+    g_signal_connect_swapped(open_url_action, "activate", G_CALLBACK(+[](BrowserWindow* self, GVariant* parameter) {
+        auto const* text = g_variant_get_string(parameter, nullptr);
+        auto url = URL::Parser::basic_parse(StringView { text, strlen(text) });
+        auto* tab = self->current_tab();
+        if (!url.has_value())
+            return;
+        if (tab)
+            tab->view().load(*url);
+        else
+            self->new_tab_from_url(*url, Web::HTML::ActivateTab::Yes);
+    }),
+        this);
+    g_action_map_add_action(G_ACTION_MAP(m_actions), G_ACTION(open_url_action));
+    g_object_unref(open_url_action);
     g_object_unref(toggle_tab_sidebar_action);
 
     // NB: The vertical tabs, and whether their sidebar is a column of icons, are the browser's settings, which every
@@ -464,14 +560,19 @@ void BrowserWindow::add_actions()
     gtk_widget_insert_action_group(GTK_WIDGET(m_window), "win", G_ACTION_GROUP(m_actions));
     sync_tab_sidebar();
     sync_appearance();
+    sync_debug_menu();
 }
 
 // The appearance settings that the GTK frontend has a use for: the buttons of the header bar, and whether the browser
 // is light or dark, or follows the system.
 void BrowserWindow::sync_appearance()
 {
+    // NB: The sidebar's own button follows the appearance settings too.
+    sync_tab_sidebar();
     auto const& appearance = ApplicationCore::settings().appearance();
     gtk_widget_set_visible(m_home_button, appearance.show_home_button);
+    m_bookmarks_bar->sync_visibility();
+    gtk_widget_set_visible(m_feedback_button, ApplicationCore::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowFeedbackButton));
     gtk_widget_set_visible(m_tab_overview_button, appearance.show_all_tabs_button && !m_toolbar_is_in_sidebar);
 
     auto color_scheme = ADW_COLOR_SCHEME_DEFAULT;
@@ -519,6 +620,7 @@ void BrowserWindow::set_accelerators(AdwApplication* application)
         { "win.bookmark-page", { "<Control>d", nullptr } },
         { "win.downloads", { "<Control><Shift>y", nullptr } },
         { "win.preferences", { "<Control>comma", nullptr } },
+        { "win.shortcuts", { "<Control>question", nullptr } },
         { "win.find-next", { "<Control>g", nullptr } },
         { "win.page-source", { "<Control>u", nullptr } },
         { "win.reopen-closed-tab", { "<Control><Shift>t", nullptr } },
@@ -748,6 +850,19 @@ void BrowserWindow::record_closing()
         return;
     m_closing_was_recorded = true;
     report_window_to_hub();
+    // NB: A private window leaves nothing behind, its size included.
+    if (m_is_private == WebView::IsPrivate::No) {
+        int width = 0;
+        int height = 0;
+        gtk_window_get_default_size(GTK_WINDOW(m_window), &width, &height);
+        if (width > 0 && height > 0) {
+            ApplicationCore::settings().set_window_settings({
+                .position = {},
+                .size = { width, height },
+                .maximized = gtk_window_is_maximized(GTK_WINDOW(m_window)) != FALSE,
+            });
+        }
+    }
     if (!m_session_window_id.has_value())
         return;
 
@@ -920,6 +1035,7 @@ void BrowserWindow::view_state_did_change(Tab& tab)
         return;
     update_navigation_controls();
     update_location_entry();
+    update_site_menu_zoom_level();
 }
 
 void BrowserWindow::update_navigation_controls()
@@ -959,6 +1075,10 @@ void BrowserWindow::update_bookmark_icon()
 void BrowserWindow::update_location_entry()
 {
     update_bookmark_icon();
+    if (m_bookmarks_bar) {
+        auto* current = current_tab();
+        m_bookmarks_bar->set_shows_new_tab_page(current && current->view().url() == ApplicationCore::settings().new_tab_page_url());
+    }
     // NB: What the user is typing stays until they are done with it.
     if (m_location->is_editing())
         return;
@@ -1042,6 +1162,7 @@ void BrowserWindow::enter_page_fullscreen(Tab& tab)
     // The page has the whole screen, without the window's bars.
     hide_find_bar();
     adw_toolbar_view_set_reveal_top_bars(m_toolbar_view, FALSE);
+    sync_fullscreen_autohide();
     sync_tab_sidebar();
 
     // NB: A window that already fills the screen has no change to report, so the page hears at once that it does.
@@ -1065,6 +1186,7 @@ void BrowserWindow::exit_page_fullscreen(FullscreenExitInitiatedBy initiated_by,
     if (m_fullscreen_toast)
         adw_toast_dismiss(exchange(m_fullscreen_toast, nullptr));
     adw_toolbar_view_set_reveal_top_bars(m_toolbar_view, TRUE);
+    sync_fullscreen_autohide();
     sync_tab_sidebar();
     if (!m_window_was_fullscreen_before_page)
         gtk_window_unfullscreen(GTK_WINDOW(m_window));
@@ -1237,7 +1359,7 @@ void BrowserWindow::sync_tab_sidebar()
     bool shown = vertical && show_tabs && needed;
     bool overlaid = gtk_window_is_fullscreen(GTK_WINDOW(m_window));
 
-    gtk_widget_set_visible(GTK_WIDGET(m_tab_bar), !vertical);
+    gtk_widget_set_visible(GTK_WIDGET(m_tab_bar), !vertical && !m_is_narrow);
     // Only track the pages while vertical tabs are on, and keep them while the sidebar hides.
     ephy_tab_sidebar_set_view(EPHY_TAB_SIDEBAR(m_tab_sidebar), vertical ? m_tab_view : nullptr);
 
@@ -1269,7 +1391,8 @@ void BrowserWindow::sync_tab_sidebar()
 
     m_tab_sidebar_shown = shown;
     m_tab_sidebar_overlaid = overlaid;
-    gtk_widget_set_visible(m_collapse_sidebar_button, shown);
+    // NB: The settings may leave out the button that collapses the sidebar, which F9 and the menu still do.
+    gtk_widget_set_visible(m_collapse_sidebar_button, shown && ApplicationCore::settings().appearance().show_sidebar_button);
     // NB: A sidebar of icons leaves the header bar across the top of the window, as in the Qt frontend.
     set_toolbar_in_sidebar(shown && !overlaid && settings.everything_in_sidebar && !icons_only);
     // NB: The sidebar has its own button for a new tab.
@@ -1283,6 +1406,9 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
     gtk_widget_set_visible(m_sidebar_end_controls, in_sidebar && !sidebar_at_end);
     if (in_sidebar == m_toolbar_is_in_sidebar)
         return;
+    // NB: The header bar only goes to the bottom of a narrow window while it is above the page.
+    if (in_sidebar)
+        move_header_bar_to_bottom(false);
     m_toolbar_is_in_sidebar = in_sidebar;
 
     g_object_ref(m_header_bar);
@@ -1311,9 +1437,11 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
         adw_header_bar_set_show_title(ADW_HEADER_BAR(m_header_bar), TRUE);
         // NB: The header bar comes first among the page's top bars, before the tab bar and the find bar.
         adw_toolbar_view_remove(m_toolbar_view, GTK_WIDGET(m_tab_bar));
+        adw_toolbar_view_remove(m_toolbar_view, m_bookmarks_bar->widget());
         adw_toolbar_view_remove(m_toolbar_view, GTK_WIDGET(m_find_bar));
         adw_toolbar_view_add_top_bar(m_toolbar_view, m_header_bar);
         adw_toolbar_view_add_top_bar(m_toolbar_view, GTK_WIDGET(m_tab_bar));
+        adw_toolbar_view_add_top_bar(m_toolbar_view, m_bookmarks_bar->widget());
         adw_toolbar_view_add_top_bar(m_toolbar_view, GTK_WIDGET(m_find_bar));
         gtk_widget_set_visible(m_tab_overview_button, ApplicationCore::settings().appearance().show_all_tabs_button);
     }
@@ -1323,18 +1451,134 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
     g_object_unref(m_location_clamp);
     g_object_unref(m_sidebar_location_bar);
     g_object_unref(m_header_bar);
+    if (!in_sidebar && m_is_narrow)
+        move_header_bar_to_bottom(true);
+}
+
+// NB: A narrow window, such as on a phone, is GNOME Web's: the header bar goes to the bottom, with only the address and
+//     the menu, and a bar under it has the buttons to go back and forth and to see the tabs.
+void BrowserWindow::build_narrow_mode()
+{
+    m_narrow_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_set_homogeneous(GTK_BOX(m_narrow_bar), TRUE);
+    gtk_widget_add_css_class(m_narrow_bar, "toolbar");
+    auto add_button = [&](GtkWidget* button, char const* tooltip, char const* action) {
+        gtk_widget_set_tooltip_text(button, tooltip);
+        gtk_actionable_set_action_name(GTK_ACTIONABLE(button), action);
+        gtk_widget_add_css_class(button, "toolbar-button");
+        gtk_box_append(GTK_BOX(m_narrow_bar), button);
+    };
+    add_button(gtk_button_new_from_icon_name("go-previous-symbolic"), "Back", "win.navigation-back");
+    add_button(gtk_button_new_from_icon_name("go-next-symbolic"), "Forward", "win.navigation-forward");
+    auto* tab_button = adw_tab_button_new();
+    adw_tab_button_set_view(ADW_TAB_BUTTON(tab_button), m_tab_view);
+    add_button(tab_button, "View Open Tabs", "win.tab-overview");
+    add_button(gtk_button_new_from_icon_name("user-bookmarks-symbolic"), "Bookmarks", "win.bookmarks");
+    g_object_ref_sink(m_narrow_bar);
+    gtk_widget_set_visible(m_narrow_bar, FALSE);
+
+    auto* breakpoint = adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 600sp"));
+    g_signal_connect_swapped(breakpoint, "apply", G_CALLBACK(+[](BrowserWindow* self) { self->set_narrow(true); }), this);
+    g_signal_connect_swapped(breakpoint, "unapply", G_CALLBACK(+[](BrowserWindow* self) { self->set_narrow(false); }), this);
+    adw_application_window_add_breakpoint(m_window, breakpoint);
+}
+
+void BrowserWindow::set_narrow(bool narrow)
+{
+    if (narrow == m_is_narrow)
+        return;
+    m_is_narrow = narrow;
+
+    gtk_widget_set_visible(m_wide_start_box, !narrow);
+    gtk_widget_set_visible(m_wide_end_box, !narrow);
+    sync_tab_sidebar();
+    adw_header_bar_set_show_end_title_buttons(ADW_HEADER_BAR(m_header_bar), !narrow);
+    if (narrow)
+        gtk_widget_add_css_class(GTK_WIDGET(m_window), "narrow");
+    else
+        gtk_widget_remove_css_class(GTK_WIDGET(m_window), "narrow");
+    move_header_bar_to_bottom(narrow);
+}
+
+void BrowserWindow::move_header_bar_to_bottom(bool bottom)
+{
+    if (m_toolbar_is_in_sidebar || bottom == m_header_bar_is_at_bottom)
+        return;
+    m_header_bar_is_at_bottom = bottom;
+
+    g_object_ref(m_header_bar);
+    g_object_ref(m_tab_bar);
+    g_object_ref(m_find_bar);
+    adw_toolbar_view_remove(m_toolbar_view, m_header_bar);
+    if (bottom) {
+        adw_toolbar_view_add_bottom_bar(m_toolbar_view, m_header_bar);
+        adw_toolbar_view_add_bottom_bar(m_toolbar_view, m_narrow_bar);
+        gtk_widget_set_visible(m_narrow_bar, TRUE);
+    } else {
+        adw_toolbar_view_remove(m_toolbar_view, m_narrow_bar);
+        gtk_widget_set_visible(m_narrow_bar, FALSE);
+        // NB: The header bar comes first among the page's top bars, before the tab bar and the find bar.
+        adw_toolbar_view_remove(m_toolbar_view, GTK_WIDGET(m_tab_bar));
+        adw_toolbar_view_remove(m_toolbar_view, m_bookmarks_bar->widget());
+        adw_toolbar_view_remove(m_toolbar_view, GTK_WIDGET(m_find_bar));
+        adw_toolbar_view_add_top_bar(m_toolbar_view, m_header_bar);
+        adw_toolbar_view_add_top_bar(m_toolbar_view, GTK_WIDGET(m_tab_bar));
+        adw_toolbar_view_add_top_bar(m_toolbar_view, m_bookmarks_bar->widget());
+        adw_toolbar_view_add_top_bar(m_toolbar_view, GTK_WIDGET(m_find_bar));
+    }
+    g_object_unref(m_find_bar);
+    g_object_unref(m_tab_bar);
+    g_object_unref(m_header_bar);
+}
+
+static void set_sidebar_width_range(AdwOverlaySplitView* split_view, double min_width, double max_width)
+{
+    // NB: The maximum goes first when the sidebar grows, and the minimum first when it shrinks, so neither ever passes
+    //     the other.
+    if (max_width >= adw_overlay_split_view_get_max_sidebar_width(split_view)) {
+        adw_overlay_split_view_set_max_sidebar_width(split_view, max_width);
+        adw_overlay_split_view_set_min_sidebar_width(split_view, min_width);
+    } else {
+        adw_overlay_split_view_set_min_sidebar_width(split_view, min_width);
+        adw_overlay_split_view_set_max_sidebar_width(split_view, max_width);
+    }
 }
 
 void BrowserWindow::sync_tab_sidebar_width()
 {
     // NB: The split view keeps the sidebar between these widths.
-    if (ephy_tab_sidebar_get_collapsed(EPHY_TAB_SIDEBAR(m_tab_sidebar))) {
-        adw_overlay_split_view_set_min_sidebar_width(m_tab_split_view, TAB_SIDEBAR_ICON_WIDTH);
-        adw_overlay_split_view_set_max_sidebar_width(m_tab_split_view, TAB_SIDEBAR_ICON_WIDTH);
-    } else {
-        adw_overlay_split_view_set_max_sidebar_width(m_tab_split_view, TAB_SIDEBAR_MAX_WIDTH);
-        adw_overlay_split_view_set_min_sidebar_width(m_tab_split_view, TAB_SIDEBAR_MIN_WIDTH);
+    auto icons_only = ephy_tab_sidebar_get_collapsed(EPHY_TAB_SIDEBAR(m_tab_sidebar));
+    double min_width = icons_only ? TAB_SIDEBAR_ICON_WIDTH : TAB_SIDEBAR_MIN_WIDTH;
+    double max_width = icons_only ? TAB_SIDEBAR_ICON_WIDTH : TAB_SIDEBAR_MAX_WIDTH;
+
+    if (m_tab_sidebar_width_animation) {
+        adw_animation_skip(m_tab_sidebar_width_animation);
+        g_clear_object(&m_tab_sidebar_width_animation);
     }
+
+    // NB: The sidebar grows and shrinks over the time that the settings give, as in the Qt frontend.
+    auto duration = ApplicationCore::settings().config_variable_as_integer<u32>(WebView::ConfigVariableID::VerticalTabsHoverExpandAnimationDuration);
+    auto current_width = static_cast<double>(gtk_widget_get_width(GTK_WIDGET(m_sidebar_toolbar_view)));
+    auto target_width = icons_only ? max_width : min_width;
+    if (duration == 0 || current_width <= 0 || current_width == target_width || !m_tab_sidebar_shown) {
+        set_sidebar_width_range(m_tab_split_view, min_width, max_width);
+        return;
+    }
+
+    auto* target = adw_callback_animation_target_new(+[](double width, gpointer data) {
+        auto* split_view = static_cast<AdwOverlaySplitView*>(data);
+        set_sidebar_width_range(split_view, width, width);
+    },
+        m_tab_split_view, nullptr);
+    m_tab_sidebar_width_animation = adw_timed_animation_new(GTK_WIDGET(m_tab_split_view), current_width, target_width, duration, target);
+    adw_timed_animation_set_easing(ADW_TIMED_ANIMATION(m_tab_sidebar_width_animation), ADW_EASE_OUT_CUBIC);
+    m_tab_sidebar_final_min_width = min_width;
+    m_tab_sidebar_final_max_width = max_width;
+    g_signal_connect_swapped(m_tab_sidebar_width_animation, "done", G_CALLBACK(+[](BrowserWindow* self) {
+        set_sidebar_width_range(self->m_tab_split_view, self->m_tab_sidebar_final_min_width, self->m_tab_sidebar_final_max_width);
+    }),
+        this);
+    adw_animation_play(m_tab_sidebar_width_animation);
 }
 
 // The overlaid sidebar comes and goes with F9, as GNOME Web's does.
@@ -1346,8 +1590,56 @@ void BrowserWindow::toggle_tab_sidebar()
     m_tab_sidebar_revealed_at_edge = false;
 }
 
+// NB: In a window that fills the screen, the bars hide while the pointer is away from them, and come back when it reaches
+//     the top edge, as GNOME Web's EphyFullscreenBox does.
+static constexpr unsigned fullscreen_hide_delay_ms = 300;
+static constexpr double show_header_bar_distance = 5;
+
+void BrowserWindow::sync_fullscreen_autohide()
+{
+    g_clear_handle_id(&m_fullscreen_hide_timeout, g_source_remove);
+    m_fullscreen_autohide = gtk_window_is_fullscreen(GTK_WINDOW(m_window)) && !m_fullscreen_tab;
+    if (!m_fullscreen_autohide) {
+        if (!m_fullscreen_tab)
+            adw_toolbar_view_set_reveal_top_bars(m_toolbar_view, TRUE);
+        return;
+    }
+    m_fullscreen_hide_timeout = g_timeout_add_once(fullscreen_hide_delay_ms, [](gpointer data) {
+        auto* self = static_cast<BrowserWindow*>(data);
+        self->m_fullscreen_hide_timeout = 0;
+        self->hide_fullscreen_bars();
+    },
+        this);
+}
+
+void BrowserWindow::hide_fullscreen_bars()
+{
+    g_clear_handle_id(&m_fullscreen_hide_timeout, g_source_remove);
+    if (!m_fullscreen_autohide)
+        return;
+    // NB: The bars stay while the user is in them, for example typing an address.
+    auto* focus = gtk_root_get_focus(GTK_ROOT(m_window));
+    if (focus && m_header_bar && (focus == m_header_bar || gtk_widget_is_ancestor(focus, m_header_bar)))
+        return;
+    adw_toolbar_view_set_reveal_top_bars(m_toolbar_view, FALSE);
+}
+
+void BrowserWindow::fullscreen_pointer_moved(double y)
+{
+    if (!m_fullscreen_autohide)
+        return;
+    auto titlebar_area_height = max(static_cast<double>(adw_toolbar_view_get_top_bar_height(m_toolbar_view)), show_header_bar_distance);
+    if (y <= titlebar_area_height) {
+        g_clear_handle_id(&m_fullscreen_hide_timeout, g_source_remove);
+        adw_toolbar_view_set_reveal_top_bars(m_toolbar_view, TRUE);
+        return;
+    }
+    hide_fullscreen_bars();
+}
+
 void BrowserWindow::window_fullscreen_state_changed()
 {
+    sync_fullscreen_autohide();
     if (!m_fullscreen_tab)
         return;
 
@@ -1509,7 +1801,7 @@ void BrowserWindow::update_find_result_label()
     gtk_label_set_text(m_find_result_label, text.characters());
 }
 
-void BrowserWindow::build_extensions_button(GtkWidget* header_bar)
+void BrowserWindow::build_extensions_button()
 {
     m_extensions_list = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(m_extensions_list), GTK_SELECTION_NONE);
@@ -1571,7 +1863,7 @@ void BrowserWindow::build_extensions_button(GtkWidget* header_bar)
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(m_extensions_button), "application-x-addon-symbolic");
     gtk_widget_set_tooltip_text(m_extensions_button, "Extensions");
     gtk_menu_button_set_popover(GTK_MENU_BUTTON(m_extensions_button), popover);
-    adw_header_bar_pack_end(ADW_HEADER_BAR(header_bar), m_extensions_button);
+    gtk_box_prepend(GTK_BOX(m_wide_end_box), m_extensions_button);
     update_extensions_button();
 }
 
@@ -1734,6 +2026,180 @@ void BrowserWindow::move_tab_to(Tab& tab, int index)
     adw_tab_view_reorder_page(m_tab_view, tab.page(), clamp(index, 0, max(count - 1, 0)));
 }
 
+// NB: The menu of a tab has what GNOME Web's does, for the tab it was opened on.
+void BrowserWindow::build_tab_menu()
+{
+    auto* menu = g_menu_new();
+    auto* reload_section = g_menu_new();
+    g_menu_append(reload_section, "R_eload", "win.tab-reload");
+    g_menu_append(reload_section, "Reload _All Tabs", "win.tab-reload-all");
+    g_menu_append(reload_section, "_Duplicate", "win.tab-duplicate");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(reload_section));
+    g_object_unref(reload_section);
+
+    auto* state_section = g_menu_new();
+    auto add_hidden_when_disabled = [&](char const* label, char const* action) {
+        auto* item = g_menu_item_new(label, action);
+        g_menu_item_set_attribute(item, "hidden-when", "s", "action-disabled");
+        g_menu_append_item(state_section, item);
+        g_object_unref(item);
+    };
+    add_hidden_when_disabled("P_in Tab", "win.tab-pin");
+    add_hidden_when_disabled("Unp_in Tab", "win.tab-unpin");
+    add_hidden_when_disabled("_Mute Tab", "win.tab-mute");
+    add_hidden_when_disabled("Un_mute Tab", "win.tab-unmute");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(state_section));
+    g_object_unref(state_section);
+
+    auto* close_section = g_menu_new();
+    g_menu_append(close_section, "Close Tabs to the _Left", "win.tab-close-left");
+    g_menu_append(close_section, "Close Tabs to the _Right", "win.tab-close-right");
+    g_menu_append(close_section, "Close _Other Tabs", "win.tab-close-others");
+    g_menu_append(close_section, "_Close", "win.tab-close");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(close_section));
+    g_object_unref(close_section);
+
+    adw_tab_view_set_menu_model(m_tab_view, G_MENU_MODEL(menu));
+    g_object_unref(menu);
+
+    g_signal_connect_swapped(m_tab_view, "indicator-activated", G_CALLBACK(+[](BrowserWindow* self, AdwTabPage* page) {
+        if (auto* tab = self->tab_for_page(page))
+            tab->view().toggle_page_mute_state();
+    }),
+        this);
+    g_signal_connect_swapped(m_tab_view, "setup-menu", G_CALLBACK(+[](BrowserWindow* self, AdwTabPage* page) {
+        self->m_menu_page = page;
+        if (page)
+            self->update_tab_menu_actions(page);
+    }),
+        this);
+}
+
+void BrowserWindow::update_tab_menu_actions(AdwTabPage* page)
+{
+    if (!m_actions)
+        return;
+    auto set_enabled = [&](char const* name, bool enabled) {
+        if (auto* action = g_action_map_lookup_action(G_ACTION_MAP(m_actions), name))
+            g_simple_action_set_enabled(G_SIMPLE_ACTION(action), enabled);
+    };
+    auto* tab = tab_for_page(page);
+    auto pinned = adw_tab_page_get_pinned(page) != FALSE;
+    auto muted = tab && tab->view().page_mute_state() == Web::HTML::MuteState::Muted;
+    auto position = adw_tab_view_get_page_position(m_tab_view, page);
+    auto count = adw_tab_view_get_n_pages(m_tab_view);
+    set_enabled("tab-pin", !pinned);
+    set_enabled("tab-unpin", pinned);
+    set_enabled("tab-mute", tab && !muted);
+    set_enabled("tab-unmute", tab && muted);
+    set_enabled("tab-close-left", position > adw_tab_view_get_n_pinned_pages(m_tab_view));
+    set_enabled("tab-close-right", position < count - 1);
+    set_enabled("tab-close-others", count > 1);
+}
+
+// NB: The site menu is GNOME Web's: the zoom of the page, then what can be done with it.
+void BrowserWindow::build_site_menu()
+{
+    auto* menu = g_menu_new();
+    auto* zoom_section = g_menu_new();
+    auto* zoom_item = g_menu_item_new(nullptr, nullptr);
+    g_menu_item_set_attribute(zoom_item, "custom", "s", "zoom_level");
+    g_menu_append_item(zoom_section, zoom_item);
+    g_object_unref(zoom_item);
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(zoom_section));
+    g_object_unref(zoom_section);
+
+    auto* items_section = g_menu_new();
+    g_menu_append(items_section, "_Find…", "win.find");
+    struct HiddenItem {
+        char const* label;
+        char const* action;
+    };
+    for (auto const& entry : { HiddenItem { "_Mute Tab", "win.tab-mute" }, HiddenItem { "Un_mute Tab", "win.tab-unmute" } }) {
+        auto* item = g_menu_item_new(entry.label, entry.action);
+        g_menu_item_set_attribute(item, "hidden-when", "s", "action-disabled");
+        g_menu_append_item(items_section, item);
+        g_object_unref(item);
+    }
+    g_menu_append(items_section, "Edit _Bookmark…", "win.bookmark-page");
+    g_menu_append(items_section, "_Security & Permissions", "win.site-settings");
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(items_section));
+    g_object_unref(items_section);
+
+    m_site_menu = gtk_popover_menu_new_from_model(G_MENU_MODEL(menu));
+    g_object_unref(menu);
+    gtk_popover_set_position(GTK_POPOVER(m_site_menu), GTK_POS_BOTTOM);
+    gtk_widget_set_halign(m_site_menu, GTK_ALIGN_START);
+    gtk_widget_set_parent(m_site_menu, GTK_WIDGET(m_location_entry));
+    // NB: A popover is not a child that the entry lets go of by itself, so it is let go of when the entry goes.
+    g_signal_connect(m_location_entry, "destroy", G_CALLBACK(+[](GtkWidget*, GtkWidget* popover) { gtk_widget_unparent(popover); }), m_site_menu);
+
+    auto* zoom_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_set_homogeneous(GTK_BOX(zoom_box), TRUE);
+    gtk_widget_add_css_class(zoom_box, "linked");
+    gtk_widget_add_css_class(zoom_box, "page-menu-zoom-box");
+    auto* zoom_out = gtk_button_new_from_icon_name("zoom-out-symbolic");
+    gtk_widget_set_tooltip_text(zoom_out, "Zoom Out");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(zoom_out), "win.zoom-out");
+    m_site_menu_zoom_level = gtk_label_new(nullptr);
+    gtk_label_set_width_chars(GTK_LABEL(m_site_menu_zoom_level), 5);
+    auto* zoom_reset = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(zoom_reset), m_site_menu_zoom_level);
+    gtk_widget_set_tooltip_text(zoom_reset, "Restore Zoom");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(zoom_reset), "win.zoom-reset");
+    auto* zoom_in = gtk_button_new_from_icon_name("zoom-in-symbolic");
+    gtk_widget_set_tooltip_text(zoom_in, "Zoom In");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(zoom_in), "win.zoom-in");
+    gtk_box_append(GTK_BOX(zoom_box), zoom_out);
+    gtk_box_append(GTK_BOX(zoom_box), zoom_reset);
+    gtk_box_append(GTK_BOX(zoom_box), zoom_in);
+    gtk_popover_menu_add_child(GTK_POPOVER_MENU(m_site_menu), zoom_box, "zoom_level");
+
+    // NB: The icon is GNOME Web's animated one, shown in the state of the plain menu.
+    auto* icon = gtk_svg_new_from_resource("/org/ladybird/Ladybird/Epiphany/ephy-site-menu-button-symbolic.gpa");
+    gtk_svg_set_state(icon, 0);
+    gtk_entry_set_icon_from_paintable(m_location_entry, GTK_ENTRY_ICON_PRIMARY, GDK_PAINTABLE(icon));
+    gtk_entry_set_icon_tooltip_text(m_location_entry, GTK_ENTRY_ICON_PRIMARY, "Site Menu");
+    g_object_unref(icon);
+}
+
+void BrowserWindow::update_site_menu_zoom_level()
+{
+    if (!m_site_menu_zoom_level)
+        return;
+    auto* tab = current_tab();
+    auto percent = tab ? static_cast<int>(tab->view().zoom_level() * 100 + 0.5) : 100;
+    gtk_label_set_text(GTK_LABEL(m_site_menu_zoom_level), ByteString::formatted("{}%", percent).characters());
+}
+
+void BrowserWindow::show_site_menu()
+{
+    if (auto* page = adw_tab_view_get_selected_page(m_tab_view))
+        update_tab_menu_actions(page);
+    update_site_menu_zoom_level();
+    GdkRectangle area;
+    gtk_entry_get_icon_area(m_location_entry, GTK_ENTRY_ICON_PRIMARY, &area);
+    gtk_popover_set_pointing_to(GTK_POPOVER(m_site_menu), &area);
+    gtk_popover_popup(GTK_POPOVER(m_site_menu));
+}
+
+Tab* BrowserWindow::tab_for_menu() const
+{
+    if (m_menu_page)
+        return tab_for_page(m_menu_page);
+    return current_tab();
+}
+
+void BrowserWindow::duplicate_tab(Tab& source)
+{
+    auto history = source.view().session_history_snapshot();
+    auto url = source.view().url();
+    auto position = adw_tab_view_get_page_position(m_tab_view, source.page()) + 1;
+    auto& duplicate = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), Web::HTML::ActivateTab::Yes, url, position);
+    if (duplicate.view().restore_session_history_from_snapshot(move(history)).is_error())
+        duplicate.view().load(url);
+}
+
 void BrowserWindow::set_tab_pinned(Tab& tab, bool pinned)
 {
     adw_tab_view_set_page_pinned(m_tab_view, tab.page(), pinned);
@@ -1760,6 +2226,40 @@ void BrowserWindow::end_screenshot_session()
         session->on_finished = nullptr;
         session->cancel();
     }
+}
+
+void BrowserWindow::config_variable_changed(WebView::ConfigVariableID variable)
+{
+    if (variable == WebView::ConfigVariableID::ShowAdvancedDebugMenu)
+        sync_debug_menu();
+    if (variable == WebView::ConfigVariableID::ShowFeedbackButton)
+        sync_appearance();
+    if (variable == WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle) {
+        for (auto& tab : m_tabs)
+            tab->update_page_title();
+    }
+}
+
+void BrowserWindow::sync_debug_menu()
+{
+    if (!m_debug_section)
+        return;
+    auto shows = Application::the().has_debug_menu() && ApplicationCore::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowAdvancedDebugMenu);
+    auto has = g_menu_model_get_n_items(G_MENU_MODEL(m_debug_section)) > 0;
+    if (shows == has)
+        return;
+    g_menu_remove_all(m_debug_section);
+    if (shows) {
+        auto* debug_menu = DebugMenu::create_menu();
+        g_menu_append_submenu(m_debug_section, "De_bug", debug_menu);
+        g_object_unref(debug_menu);
+    }
+}
+
+void BrowserWindow::dismiss_download_start_toast()
+{
+    if (m_download_start_toast)
+        adw_toast_dismiss(m_download_start_toast);
 }
 
 void BrowserWindow::show_toast(AdwToast* toast)
