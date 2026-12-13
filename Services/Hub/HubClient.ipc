@@ -222,6 +222,7 @@ struct Hub::UIInfo {
     bool supports_selection_clipboard;
     bool supports_system_menu_bar;
     bool supports_vertical_tabs;
+    bool supports_color_themes;
     bool supports_private_browsing_windows;
     bool supports_client_side_window_decorations;
     bool reports_scroll_momentum;

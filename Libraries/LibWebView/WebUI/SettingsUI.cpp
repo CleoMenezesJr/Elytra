@@ -241,6 +241,7 @@ void SettingsUI::load_features()
     features.set("menuBar"_string, application.supports_system_menu_bar());
     features.set("primaryPaste"_string, application.supports_clipboard_type(Application::ClipboardType::Selection));
     features.set("verticalTabs"_string, application.supports_vertical_tabs());
+    features.set("colorThemes"_string, application.supports_color_themes());
     features.set("geolocation"_string, Core::GeolocationProvider::is_available());
 
     async_send_message("loadFeatures"sv, move(features));

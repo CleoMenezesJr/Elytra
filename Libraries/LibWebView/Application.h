@@ -187,6 +187,8 @@ public:
 
     virtual bool supports_system_menu_bar() const { return false; }
     virtual bool supports_vertical_tabs() const { return false; }
+    // Whether the browser's own color themes color its interface, which a frontend that follows the system's leaves out.
+    virtual bool supports_color_themes() const { return true; }
     virtual bool supports_private_browsing_windows() const { return false; }
     virtual bool supports_client_side_window_decorations() const { return false; }
     virtual bool supports_picture_in_picture() const;

@@ -133,6 +133,7 @@ function initialize() {
     initialized = true;
 
     document.querySelector("#tab-layout-section").classList.toggle("hidden", !features.verticalTabs);
+    document.querySelector("#color-theme").closest("section").classList.toggle("hidden", features.colorThemes === false);
     updateTabLayout();
     updateColorTheme();
     updateDefaultBrowser();

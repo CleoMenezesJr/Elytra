@@ -25,6 +25,7 @@ let APPEARANCE = {};
 
 const loadFeatures = features => {
     showMenuBarGroup.classList.toggle("hidden", !features?.menuBar);
+    document.querySelector("#color-theme").closest(".card-group").classList.toggle("hidden", features?.colorThemes === false);
 };
 
 const loadSettings = settings => {

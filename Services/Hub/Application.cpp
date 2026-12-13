@@ -773,6 +773,15 @@ bool Application::supports_system_menu_bar() const
     return WebView::Application::supports_system_menu_bar();
 }
 
+bool Application::supports_color_themes() const
+{
+    if (m_host)
+        return m_host->supports_color_themes();
+    if (auto const* info = ui_info())
+        return info->supports_color_themes;
+    return WebView::Application::supports_color_themes();
+}
+
 bool Application::supports_vertical_tabs() const
 {
     if (m_host)
