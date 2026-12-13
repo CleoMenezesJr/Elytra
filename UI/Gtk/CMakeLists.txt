@@ -44,6 +44,7 @@ add_library(ladybird_impl STATIC
     Screenshot.cpp
     Shortcuts.cpp
     SiteSecurityDialog.cpp
+    WebCompatReportDialog.cpp
     Tab.cpp
     WebContentView.cpp
     Widgets/LadybirdWebView.cpp

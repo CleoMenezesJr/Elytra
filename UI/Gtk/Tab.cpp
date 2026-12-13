@@ -12,6 +12,7 @@
 #include <UI/Gtk/Pickers.h>
 #include <LibWebView/URL.h>
 #include <UI/Gtk/Tab.h>
+#include <UI/Gtk/WebCompatReportDialog.h>
 
 namespace Ladybird {
 
@@ -298,6 +299,10 @@ void Tab::set_up_view_callbacks()
     view.on_restore_window = [this] {
         if (m_window.is_current_tab(*this))
             gtk_window_unmaximize(m_window.gtk_window());
+    };
+
+    view.on_request_website_issue_report = [this] {
+        WebCompatReportDialog::present(m_window, *this);
     };
 
     view.on_swipe_progress = [this](double progress) {

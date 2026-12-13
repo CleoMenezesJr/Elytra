@@ -219,7 +219,8 @@ static void build_page_menu(MenuBuilder& menu, WebContentView& view, ContextMenu
     }
     if (is_about_page)
         menu.add_item("_View Page Source"sv, on_view(view_id, [](RemoteView& view) { view.view_source(); }), view.can_view_source());
-    if (view.can_report_website_issue())
+    // NB: As with the feedback button, the settings decide whether the page offers to report its site.
+    if (view.can_report_website_issue() && ApplicationCore::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowFeedbackButton))
         menu.add_item("Report Website _Issue…"sv, on_view(view_id, [](RemoteView& view) { view.report_website_issue(); }));
     add_inspect_element_item(menu, view_id, request);
 }

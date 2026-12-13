@@ -38,6 +38,7 @@ class BrowserWindow final
     : public BookmarkStoreObserver
     , public WebView::SettingsObserver {
 public:
+    void sync_feedback_menu();
     void sync_debug_menu();
     AK_ALLOC_WITH_KMALLOC;
 
@@ -203,7 +204,7 @@ private:
     AdwToolbarView* m_toolbar_view { nullptr };
 
     GtkWidget* m_header_bar { nullptr };
-    GtkWidget* m_feedback_button { nullptr };
+    GMenu* m_feedback_section { nullptr };
     GMenu* m_debug_section { nullptr };
     AdwTabPage* m_menu_page { nullptr };
     GtkWidget* m_site_menu { nullptr };

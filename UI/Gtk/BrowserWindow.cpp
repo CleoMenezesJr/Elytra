@@ -66,6 +66,7 @@ BrowserWindow::~BrowserWindow()
         gtk_window_destroy(GTK_WINDOW(m_window));
     }
     g_clear_object(&m_debug_section);
+    g_clear_object(&m_feedback_section);
     g_clear_object(&m_narrow_bar);
     m_screenshot_session = nullptr;
     // NB: A toast goes when its overlay does, which can be after the window.
@@ -191,6 +192,10 @@ void BrowserWindow::build_ui(AdwApplication* application)
     g_menu_append(app_section, "_Keyboard Shortcuts", "win.shortcuts");
     g_menu_append(app_section, "_About Ladybird", "win.about");
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(app_section));
+    // NB: The ways to tell of problems are a section of the menu, which the settings show, rather than a button of
+    //     their own in the header bar.
+    m_feedback_section = g_menu_new();
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(m_feedback_section));
     m_debug_section = g_menu_new();
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(m_debug_section));
     auto* quit_section = g_menu_new();
@@ -221,17 +226,6 @@ void BrowserWindow::build_ui(AdwApplication* application)
 
     build_extensions_button();
 
-    // NB: Builds that are not final releases have a way to tell of problems, as the Qt frontend does. A bug in the
-    //     browser itself is the fork's, so this has no way to report it to Ladybird.
-    auto* feedback_menu = g_menu_new();
-    g_menu_append(feedback_menu, "Report a Problem With This _Site", "win.report-site-issue");
-    g_menu_append(feedback_menu, "_Crash Reports", "win.crash-reports");
-    m_feedback_button = gtk_menu_button_new();
-    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(m_feedback_button), "dialog-warning-symbolic");
-    gtk_widget_set_tooltip_text(m_feedback_button, "Send Feedback");
-    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(m_feedback_button), G_MENU_MODEL(feedback_menu));
-    g_object_unref(feedback_menu);
-    gtk_box_prepend(GTK_BOX(m_wide_end_box), m_feedback_button);
 
     m_new_tab_button = gtk_button_new_from_icon_name("tab-new-symbolic");
     gtk_widget_set_tooltip_text(m_new_tab_button, "New Tab");
@@ -572,7 +566,7 @@ void BrowserWindow::sync_appearance()
     auto const& appearance = ApplicationCore::settings().appearance();
     gtk_widget_set_visible(m_home_button, appearance.show_home_button);
     m_bookmarks_bar->sync_visibility();
-    gtk_widget_set_visible(m_feedback_button, ApplicationCore::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowFeedbackButton));
+    sync_feedback_menu();
     gtk_widget_set_visible(m_tab_overview_button, appearance.show_all_tabs_button && !m_toolbar_is_in_sidebar);
 
     auto color_scheme = ADW_COLOR_SCHEME_DEFAULT;
@@ -2237,6 +2231,23 @@ void BrowserWindow::config_variable_changed(WebView::ConfigVariableID variable)
     if (variable == WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle) {
         for (auto& tab : m_tabs)
             tab->update_page_title();
+    }
+}
+
+// Builds that are not final releases have a way to tell of problems, as the Qt frontend does. A bug in the browser
+// itself is the fork's, so this has no way to report it to Ladybird.
+void BrowserWindow::sync_feedback_menu()
+{
+    if (!m_feedback_section)
+        return;
+    auto shows = ApplicationCore::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowFeedbackButton);
+    auto has = g_menu_model_get_n_items(G_MENU_MODEL(m_feedback_section)) > 0;
+    if (shows == has)
+        return;
+    g_menu_remove_all(m_feedback_section);
+    if (shows) {
+        g_menu_append(m_feedback_section, "_Report a Problem With This Site…", "win.report-site-issue");
+        g_menu_append(m_feedback_section, "_Crash Reports", "win.crash-reports");
     }
 }
 
