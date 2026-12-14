@@ -53,13 +53,13 @@ jobs:
           sudo apt-get install -y flatpak flatpak-builder
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Generate the manifest
         run: python3 Meta/CMake/flatpak/generate-gtk-manifest.py
 
       - name: Restore the build cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             .flatpak-builder/cache
@@ -79,7 +79,7 @@ jobs:
 
       - name: Save the build cache
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             .flatpak-builder/cache
@@ -115,7 +115,7 @@ jobs:
 
       - name: Upload the site
         if: steps.build.outcome == 'success'
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
@@ -147,4 +147,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
