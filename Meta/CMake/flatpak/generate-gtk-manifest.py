@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 
-# Derives a GNOME-runtime manifest for the Gtk/libadwaita frontend from the upstream Qt manifest, so that the
+# Derives a GNOME-runtime manifest for Elytra, the Gtk/libadwaita frontend, from the upstream Qt manifest, so that the
 # dependency modules stay in step with upstream on every rebase.
 #
-# The app keeps the upstream app-id and is built on its own branch ("gtk"), so that its desktop file and icons
-# export as they are, and it can be installed next to the Qt build:
+# The app has an ID and a name of its own, so that it is not taken for Ladybird, and installs next to it:
 #
-#   flatpak run org.ladybird.Ladybird//gtk
+#   flatpak run io.github.cleomenezesjr.Elytra
 
 import argparse
 import json
@@ -15,6 +14,8 @@ import pathlib
 HERE = pathlib.Path(__file__).resolve().parent
 
 GNOME_VERSION = "51"
+APP_ID = "io.github.cleomenezesjr.Elytra"
+BROWSER_NAME = "Elytra"
 
 # Settings for building on a machine with little memory and disk: no LTO and no separate symbol files.
 REPLACED_CONFIG_OPTS = {
@@ -33,7 +34,7 @@ def main():
     manifest["runtime"] = "org.gnome.Platform"
     manifest["runtime-version"] = GNOME_VERSION
     manifest["sdk"] = "org.gnome.Sdk"
-    manifest["branch"] = "gtk"
+    manifest["app-id"] = APP_ID
 
     ladybird = manifest["modules"][-1]
     if ladybird.get("name") != "Ladybird":
@@ -45,12 +46,16 @@ def main():
             opt = f"-DCMAKE_BUILD_TYPE={args.build_type}"
         opts.append(REPLACED_CONFIG_OPTS.get(opt, opt))
     opts.append("-DLADYBIRD_GUI_FRAMEWORK=Gtk")
+    opts.append(f"-DLADYBIRD_BROWSER_NAME={BROWSER_NAME}")
+    # NB: The frontend installs Elytra's desktop file, icon and metainfo in the place of Ladybird's.
+    opts = [opt for opt in opts if not opt.startswith("-DENABLE_INSTALL_FREEDESKTOP_FILES=")]
+    opts.append("-DENABLE_INSTALL_FREEDESKTOP_FILES=OFF")
     ladybird["config-opts"] = opts
 
     # NB: The helper processes keep FONTCONFIG_FILE, which Ladybird lets through to them.
     manifest["finish-args"].append("--env=FONTCONFIG_FILE=/app/share/ladybird/fonts.conf")
 
-    out = HERE / "org.ladybird.Ladybird.Gtk.json"
+    out = HERE / f"{APP_ID}.json"
     out.write_text(json.dumps(manifest, indent=4) + "\n")
     print(out)
 

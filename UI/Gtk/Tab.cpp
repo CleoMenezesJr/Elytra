@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/BrowserVersion.h>
 #include <LibGfx/Bitmap.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <UI/Gtk/Application.h>
@@ -790,7 +791,7 @@ void Tab::present_permission_prompt()
     gtk_image_set_icon_size(GTK_IMAGE(icon), GTK_ICON_SIZE_LARGE);
     gtk_widget_set_valign(icon, GTK_ALIGN_START);
     gtk_box_append(GTK_BOX(header), icon);
-    auto title = is_notice ? ByteString::formatted("Ladybird Can’t {}", feature) : ByteString::formatted("{} wants to {}", requester_text(request), feature);
+    auto title = is_notice ? ByteString::formatted(BROWSER_NAME " Can’t {}", feature) : ByteString::formatted("{} wants to {}", requester_text(request), feature);
     auto* title_label = gtk_label_new(title.characters());
     gtk_label_set_wrap(GTK_LABEL(title_label), TRUE);
     gtk_label_set_xalign(GTK_LABEL(title_label), 0);
@@ -807,9 +808,9 @@ void Tab::present_permission_prompt()
     };
     // The system asks whether Ladybird may use the feature right after this prompt, where it has not been asked yet.
     if (request.show_os_hint)
-        add_body(ByteString::formatted("Your system will then ask you to let Ladybird {}.", feature));
+        add_body(ByteString::formatted("Your system will then ask you to let " BROWSER_NAME " {}.", feature));
     if (is_notice)
-        add_body(ByteString::formatted("Your system’s privacy settings don’t let Ladybird {}.", feature));
+        add_body(ByteString::formatted("Your system’s privacy settings don’t let " BROWSER_NAME " {}.", feature));
 
     // Where the site leaves the choice of device to the user, the allowing answers are for the one picked here.
     m_permission_device_picker = nullptr;

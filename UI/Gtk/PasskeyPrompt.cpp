@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/BrowserVersion.h>
 #include <AK/ByteBuffer.h>
 #include <UI/Gtk/PasskeyPrompt.h>
 
@@ -141,7 +142,7 @@ void PasskeyPrompt::show_choice(WebView::PasskeyChoiceKind kind, String const& s
 {
     if (options.is_empty()) {
         auto* dialog = begin_step(Step::Choice, PASSKEY_ICON, ByteString::formatted("No Passkey for {}", site),
-            "Passkeys from other browsers are not available in Ladybird. Sign in another way, then create a passkey here.");
+            "Passkeys from other browsers are not available in " BROWSER_NAME ". Sign in another way, then create a passkey here.");
         m_on_choice = move(on_choice);
         adw_alert_dialog_add_response(dialog, "ok", "_OK");
         present();
@@ -153,9 +154,9 @@ void PasskeyPrompt::show_choice(WebView::PasskeyChoiceKind kind, String const& s
     bool is_for_new_passkey = kind == Authenticator || kind == OtherWaysToCreate;
     ByteString body = is_for_new_passkey ? "Choose where to keep the passkey." : "Choose a passkey to sign in with.";
     if (is_other_ways)
-        body = "Ladybird could not confirm that it is you.";
+        body = BROWSER_NAME " could not confirm that it is you.";
     if (kind == PasskeysNotRead)
-        body = "Ladybird could not read your passkeys. The keyring that keeps them can be locked.";
+        body = BROWSER_NAME " could not read your passkeys. The keyring that keeps them can be locked.";
     auto title = is_for_new_passkey ? ByteString::formatted("Create a Passkey for {}", site) : ByteString::formatted("Sign In to {}", site);
 
     auto* dialog = begin_step(Step::Choice, PASSKEY_ICON, title, body);
@@ -252,7 +253,7 @@ void PasskeyPrompt::show_phone_state(WebView::PhonePromptState state)
         status = "Turn on Bluetooth on this computer to use your phone.";
         break;
     case WebView::PhonePromptState::BluetoothIsNotAllowed:
-        status = "Allow Ladybird to use Bluetooth in the settings of this computer to use your phone.";
+        status = "Allow " BROWSER_NAME " to use Bluetooth in the settings of this computer to use your phone.";
         break;
     case WebView::PhonePromptState::NoBluetooth:
         status = "This computer has no Bluetooth, so it cannot use your phone.";
@@ -284,12 +285,12 @@ void PasskeyPrompt::show_pin_prompt(WebView::PinPromptReason reason, String cons
         break;
     case WebView::PinPromptReason::NewBrowserPin:
         title = "Choose a PIN for Your Passkeys";
-        body = ByteString::formatted("Ladybird asks for this PIN each time you use a passkey that it keeps. Use at least {} characters. If you forget the PIN, those passkeys are lost.", WebView::shortest_browser_pin);
+        body = ByteString::formatted(BROWSER_NAME " asks for this PIN each time you use a passkey that it keeps. Use at least {} characters. If you forget the PIN, those passkeys are lost.", WebView::shortest_browser_pin);
         break;
     case WebView::PinPromptReason::BrowserPinRequired:
     case WebView::PinPromptReason::BrowserPinWrong:
         title = "Enter the PIN of Your Passkeys";
-        body = ByteString::formatted("Ladybird needs the PIN of your passkeys for {}.", site);
+        body = ByteString::formatted(BROWSER_NAME " needs the PIN of your passkeys for {}.", site);
         break;
     }
 

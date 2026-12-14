@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="left" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4fd2b4"/>
+      <stop offset="1" stop-color="#1f8a8a"/>
+    </linearGradient>
+    <linearGradient id="right" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62dcc0"/>
+      <stop offset="1" stop-color="#26979a"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c0e4f7" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#99c1f1" stop-opacity="0.6"/>
+    </linearGradient>
+  </defs>
+  <!-- The membrane wings, spread under the wing cases. -->
+  <path d="M60 54 C38 40 12 44 10 62 C9 74 26 80 58 70 Z" fill="url(#wing)"/>
+  <path d="M68 54 C90 40 116 44 118 62 C119 74 102 80 70 70 Z" fill="url(#wing)"/>
+  <!-- The head. -->
+  <ellipse cx="64" cy="30" rx="15" ry="12" fill="#2a2a2e"/>
+  <path d="M57 20 C53 12 48 9 43 9 M71 20 C75 12 80 9 85 9" stroke="#2a2a2e" stroke-width="3" stroke-linecap="round" fill="none"/>
+  <!-- The thickness under the body. -->
+  <path d="M64 38 C38 38 30 62 32 84 C34 104 48 118 64 118 C80 118 94 104 96 84 C98 62 90 38 64 38 Z" fill="#155f62" transform="translate(0 4)"/>
+  <!-- The wing cases, the elytra, parted a little at the back. -->
+  <path d="M62 38 C40 39 31 62 32 84 C33 102 45 115 61 117 L62 117 Z" fill="url(#left)"/>
+  <path d="M66 38 C88 39 97 62 96 84 C95 102 83 115 67 117 L66 117 Z" fill="url(#right)"/>
+  <path d="M44 56 C42 64 42 74 44 82" stroke="#ffffff" stroke-opacity="0.35" stroke-width="4" stroke-linecap="round" fill="none"/>
+</svg>

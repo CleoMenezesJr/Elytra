@@ -1,3 +1,7 @@
+# The fork's own name and ID, Elytra, which the browser name of the build (LADYBIRD_BROWSER_NAME) goes with, so that it
+# is not taken for Ladybird.
+set(ELYTRA_APPLICATION_ID "io.github.cleomenezesjr.Elytra")
+
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.14)
 pkg_check_modules(LIBADWAITA REQUIRED IMPORTED_TARGET libadwaita-1>=1.6)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
@@ -104,9 +108,29 @@ if (GTK4_WAYLAND_FOUND AND WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_FOUND)
     target_compile_definitions(ladybird_impl PRIVATE LADYBIRD_HAS_WAYLAND_POINTER_LOCK)
 endif()
 
+target_compile_definitions(ladybird_impl PRIVATE ELYTRA_APPLICATION_ID="${ELYTRA_APPLICATION_ID}")
+
 add_executable(ladybird main.cpp)
 target_link_libraries(ladybird PRIVATE ladybird_impl)
 create_ladybird_bundle(ladybird)
 
 # The flatpak points FONTCONFIG_FILE here, so that pages get the fonts of GNOME for the generic families.
 install(FILES fonts.conf DESTINATION "${CMAKE_INSTALL_DATADIR}/ladybird" COMPONENT ladybird_Runtime)
+
+# Elytra's desktop integration, in the place of Ladybird's, which the build of the flatpak leaves out with
+# ENABLE_INSTALL_FREEDESKTOP_FILES=OFF.
+set(ELYTRA_FREEDESKTOP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/freedesktop")
+execute_process(
+    COMMAND git rev-parse --short=10 HEAD
+    WORKING_DIRECTORY "${LADYBIRD_SOURCE_DIR}"
+    OUTPUT_VARIABLE ELYTRA_GIT_HASH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+set(ELYTRA_RELEASE_VERSION "${CMAKE_PROJECT_VERSION}-snapshot-${ELYTRA_GIT_HASH}")
+string(TIMESTAMP ELYTRA_RELEASE_DATE "%Y-%m-%d" UTC)
+configure_file("${ELYTRA_FREEDESKTOP_DIR}/${ELYTRA_APPLICATION_ID}.metainfo.xml.in" "${CMAKE_CURRENT_BINARY_DIR}/${ELYTRA_APPLICATION_ID}.metainfo.xml" @ONLY)
+install(FILES "${ELYTRA_FREEDESKTOP_DIR}/${ELYTRA_APPLICATION_ID}.svg" DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps" COMPONENT ladybird_Runtime)
+install(FILES "${ELYTRA_FREEDESKTOP_DIR}/${ELYTRA_APPLICATION_ID}.desktop" DESTINATION "${CMAKE_INSTALL_DATADIR}/applications" COMPONENT ladybird_Runtime)
+install(FILES "${ELYTRA_FREEDESKTOP_DIR}/${ELYTRA_APPLICATION_ID}.service" DESTINATION "${CMAKE_INSTALL_DATADIR}/dbus-1/services" COMPONENT ladybird_Runtime)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${ELYTRA_APPLICATION_ID}.metainfo.xml" DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo" COMPONENT ladybird_Runtime)

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.cleomenezesjr.Elytra</id>
+
+  <name>Elytra</name>
+  <summary>A personal experiment with a libadwaita browser on the Ladybird engine</summary>
+
+  <developer id="io.github.cleomenezesjr">
+    <name>Cleo Menezes Jr.</name>
+  </developer>
+
+  <url type="homepage">https://github.com/cleomenezesjr/Elytra</url>
+  <url type="bugtracker">https://github.com/cleomenezesjr/Elytra/issues</url>
+  <url type="vcs-browser">https://github.com/cleomenezesjr/Elytra</url>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later AND BSD-2-Clause</project_license>
+  <content_rating type="oars-1.1" />
+
+  <description>
+    <p>
+      Elytra is my personal test of what a libadwaita web browser could look like on top of the Ladybird engine. It
+      brings back the GTK frontend that Ladybird once had, and tries to follow the GNOME guidelines, with GNOME Web as
+      the model.
+    </p>
+    <p>
+      It is not made by or affiliated with the Ladybird project. The engine is still young and so is this, so expect
+      rough edges.
+    </p>
+  </description>
+
+  <provides>
+    <mediatype>text/html</mediatype>
+    <mediatype>application/xhtml+xml</mediatype>
+    <mediatype>x-scheme-handler/http</mediatype>
+    <mediatype>x-scheme-handler/https</mediatype>
+  </provides>
+
+  <launchable type="desktop-id">io.github.cleomenezesjr.Elytra.desktop</launchable>
+  <releases>
+    <release version="@ELYTRA_RELEASE_VERSION@" type="snapshot" date="@ELYTRA_RELEASE_DATE@">
+      <description>
+        <p>Development snapshot.</p>
+      </description>
+    </release>
+  </releases>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#8ff0d8</color>
+    <color type="primary" scheme_preference="dark">#155f62</color>
+  </branding>
+</component>

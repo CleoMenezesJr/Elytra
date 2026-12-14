@@ -89,7 +89,7 @@ void BrowserWindow::build_ui(AdwApplication* application)
     gtk_window_set_default_size(GTK_WINDOW(m_window), max(window_settings.size.width(), 360), max(window_settings.size.height(), 294));
     if (window_settings.maximized)
         gtk_window_maximize(GTK_WINDOW(m_window));
-    gtk_window_set_title(GTK_WINDOW(m_window), "Ladybird");
+    gtk_window_set_title(GTK_WINDOW(m_window), BROWSER_NAME);
     if (m_is_private == WebView::IsPrivate::Yes) {
         gtk_widget_add_css_class(GTK_WIDGET(m_window), "private");
         // NB: GNOME Web tints the bars of a private window, with its mark in the header bar.
@@ -191,7 +191,7 @@ void BrowserWindow::build_ui(AdwApplication* application)
     auto* app_section = g_menu_new();
     g_menu_append(app_section, "Pr_eferences", "win.preferences");
     g_menu_append(app_section, "_Keyboard Shortcuts", "win.shortcuts");
-    g_menu_append(app_section, "_About Ladybird", "win.about");
+    g_menu_append(app_section, "_About " BROWSER_NAME, "win.about");
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(app_section));
     // NB: The ways to tell of problems are a section of the menu, which the settings show, rather than a button of
     //     their own in the header bar.
@@ -1117,7 +1117,7 @@ void BrowserWindow::update_navigation_controls()
     gtk_widget_set_tooltip_text(GTK_WIDGET(m_reload_button), is_loading ? "Stop" : "Reload");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(m_reload_button), is_loading ? "win.stop" : "win.reload");
 
-    auto title = tab ? tab->display_title() : ByteString { "Ladybird" };
+    auto title = tab ? tab->display_title() : ByteString { BROWSER_NAME };
     gtk_window_set_title(GTK_WINDOW(m_window), title.characters());
 }
 
@@ -2360,13 +2360,21 @@ void BrowserWindow::show_toast(AdwToast* toast)
 void BrowserWindow::show_about_dialog()
 {
     auto* dialog = adw_about_dialog_new();
-    adw_about_dialog_set_application_name(ADW_ABOUT_DIALOG(dialog), "Ladybird");
-    adw_about_dialog_set_application_icon(ADW_ABOUT_DIALOG(dialog), "org.ladybird.Ladybird");
+    adw_about_dialog_set_application_name(ADW_ABOUT_DIALOG(dialog), BROWSER_NAME);
+    adw_about_dialog_set_application_icon(ADW_ABOUT_DIALOG(dialog), ELYTRA_APPLICATION_ID);
     adw_about_dialog_set_version(ADW_ABOUT_DIALOG(dialog), BROWSER_VERSION);
-    adw_about_dialog_set_developer_name(ADW_ABOUT_DIALOG(dialog), "The Ladybird developers");
-    adw_about_dialog_set_website(ADW_ABOUT_DIALOG(dialog), "https://ladybird.org");
-    adw_about_dialog_set_issue_url(ADW_ABOUT_DIALOG(dialog), "https://github.com/LadybirdBrowser/ladybird/issues");
-    adw_about_dialog_set_license_type(ADW_ABOUT_DIALOG(dialog), GTK_LICENSE_BSD);
+    adw_about_dialog_set_developer_name(ADW_ABOUT_DIALOG(dialog), "Cleo Menezes Jr.");
+    adw_about_dialog_set_comments(ADW_ABOUT_DIALOG(dialog),
+        "A personal test of what a libadwaita web browser could look like on top of the Ladybird engine. "
+        "It is not made by or affiliated with the Ladybird project.");
+    adw_about_dialog_set_website(ADW_ABOUT_DIALOG(dialog), "https://github.com/cleomenezesjr/Elytra");
+    adw_about_dialog_set_issue_url(ADW_ABOUT_DIALOG(dialog), "https://github.com/cleomenezesjr/Elytra/issues");
+    // NB: The parts copied from GNOME Web are under the GPL, which the build as a whole is then under too.
+    adw_about_dialog_set_license_type(ADW_ABOUT_DIALOG(dialog), GTK_LICENSE_GPL_3_0);
+    char const* engine_credits[] = { "The Ladybird developers https://ladybird.org", nullptr };
+    adw_about_dialog_add_credit_section(ADW_ABOUT_DIALOG(dialog), "Web Engine", engine_credits);
+    char const* interface_credits[] = { "The GNOME Web developers https://apps.gnome.org/Epiphany/", nullptr };
+    adw_about_dialog_add_credit_section(ADW_ABOUT_DIALOG(dialog), "Parts of the Interface", interface_credits);
     adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(m_window));
 }
 

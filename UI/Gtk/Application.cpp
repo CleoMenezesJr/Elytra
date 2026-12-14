@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/BrowserVersion.h>
 #include <AK/LexicalPath.h>
 #include <LibCore/EventLoop.h>
 #include <LibWebCommon/WebView/Utilities.h>
@@ -32,7 +33,7 @@ extern "C" void ladybird_epiphany_register_resource(void);
 namespace Ladybird {
 
 // The ID that the desktop knows the browser by, as its desktop file names it.
-static constexpr auto APPLICATION_ID = "org.ladybird.Ladybird"sv;
+static constexpr auto APPLICATION_ID = ELYTRA_APPLICATION_ID ""sv;
 
 ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments)
 {
@@ -85,7 +86,7 @@ void Application::will_create_event_loop(Main::Arguments&)
     //     matches that to the desktop file. Wayland uses the GApplication's ID instead.
     g_set_prgname(ByteString { APPLICATION_ID }.characters());
     adw_init();
-    g_set_application_name("Ladybird");
+    g_set_application_name(BROWSER_NAME);
     gtk_window_set_default_icon_name(ByteString { APPLICATION_ID }.characters());
 
     // NB: The Hub sees to there being one browser per profile, and hands it what another launch was asked to open. So
@@ -117,9 +118,9 @@ void Application::create_platform_services()
 bool Application::user_wants_to_replace_unresponsive_browser()
 {
     // NB: Nothing else of this launch is on the screen yet, so the question is a window of its own.
-    auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new("Ladybird Is Not Responding", nullptr));
-    adw_alert_dialog_format_body(dialog, "%s", "Ladybird is already running with this profile, but it is not responding. To open it, the running Ladybird must be closed first. What its pages have not saved will be lost.");
-    adw_alert_dialog_add_responses(dialog, "cancel", "_Cancel", "close", "_Close Ladybird", nullptr);
+    auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(BROWSER_NAME " Is Not Responding", nullptr));
+    adw_alert_dialog_format_body(dialog, "%s", BROWSER_NAME " is already running with this profile, but it is not responding. To open it, the running " BROWSER_NAME " must be closed first. What its pages have not saved will be lost.");
+    adw_alert_dialog_add_responses(dialog, "cancel", "_Cancel", "close", "_Close " BROWSER_NAME, nullptr);
     adw_alert_dialog_set_response_appearance(dialog, "close", ADW_RESPONSE_DESTRUCTIVE);
     adw_alert_dialog_set_default_response(dialog, "cancel");
     adw_alert_dialog_set_close_response(dialog, "cancel");
@@ -780,7 +781,7 @@ void Application::display_error_dialog(StringView error_message) const
 
 void Application::display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version)
 {
-    display_error_dialog(MUST(String::formatted("Ladybird was built with OpenSSL {}, but its network library uses OpenSSL {}. Secure connections may fail.", linked_openssl_version, curl_openssl_version)));
+    display_error_dialog(MUST(String::formatted(BROWSER_NAME " was built with OpenSSL {}, but its network library uses OpenSSL {}. Secure connections may fail.", linked_openssl_version, curl_openssl_version)));
 }
 
 OwnPtr<WebView::NotificationBackend> Application::create_notification_backend()

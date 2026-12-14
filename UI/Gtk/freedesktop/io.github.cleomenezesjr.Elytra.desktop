@@ -1,0 +1,28 @@
+[Desktop Entry]
+Name=Elytra
+GenericName=Web Browser
+GenericName[pt_BR]=Navegador web
+GenericName[es]=Navegador web
+Comment=Browse the web
+Comment[pt_BR]=Navegue na web
+Comment[es]=Navega por la web
+Exec=ladybird %U
+Icon=io.github.cleomenezesjr.Elytra
+Type=Application
+Categories=Network;WebBrowser;GNOME;GTK;
+Keywords=web;browser;internet;
+StartupNotify=true
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[pt_BR]=Nova janela
+Name[es]=Nueva ventana
+Exec=ladybird --new-window
+
+[Desktop Action new-private-window]
+Name=New Private Window
+Name[pt_BR]=Nova janela privativa
+Name[es]=Nueva ventana privada
+Exec=ladybird --new-window --private

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/BrowserVersion.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Settings.h>
 #include <UI/Gtk/BrowserWindow.h>
@@ -218,7 +219,7 @@ static GtkWidget* create_permissions_page(Context& context)
 static char const* explanation_for_page_without_site(URL::URL const& url)
 {
     if (url.scheme() == "about"sv)
-        return "Ladybird pages have no site settings.";
+        return BROWSER_NAME " pages have no site settings.";
     if (url.scheme() == "file"sv)
         return "Files on this computer have no site settings.";
     // NB: A page from a website can still have no origin of its own to keep settings for, for example when its
