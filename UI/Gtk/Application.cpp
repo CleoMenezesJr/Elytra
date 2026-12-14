@@ -24,6 +24,7 @@
 #include <UI/Qt/VersionPage.h>
 #include <UI/Qt/ExternalURLHandler.h>
 #include <UI/Qt/RemoteDownloads.h>
+#include <UI/Gtk/DevToolsConnection.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/WebUIPage.h>
@@ -711,6 +712,11 @@ void Application::view_state_did_change(RemoteView& view) const
 void Application::did_enable_devtools(u16 port)
 {
     m_devtools_port = port;
+    // NB: The pages' own developer tools turn the server on for themselves, and need no word of it.
+    if (DevToolsConnection::the().is_turning_server_on()) {
+        DevToolsConnection::the().server_did_start(port);
+        return;
+    }
     auto* toast = adw_toast_new_format("Developer tools are listening on port %u", port);
     if (m_active_window)
         m_active_window->show_toast(toast);
@@ -719,6 +725,7 @@ void Application::did_enable_devtools(u16 port)
 void Application::did_disable_devtools()
 {
     m_devtools_port = {};
+    DevToolsConnection::the().server_did_stop();
 }
 
 void Application::ask_user_for_download_path(u64 request_id, ByteString const& file) const

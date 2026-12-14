@@ -41,7 +41,10 @@ Tab::Tab(BrowserWindow& window, DeferredTab deferred_tab, WebView::IsPrivate is_
     m_title = m_deferred_tab->title;
     // As in GNOME Web, the address of a hovered link shows in a bar over the bottom corner of the page.
     m_overlay = gtk_overlay_new();
-    g_object_ref_sink(m_overlay);
+    // NB: The developer tools go under the page, as in GNOME Web, and the page keeps what the user takes from it.
+    m_content = adw_bin_new();
+    g_object_ref_sink(m_content);
+    adw_bin_set_child(ADW_BIN(m_content), m_overlay);
 
     m_link_label = gtk_label_new(nullptr);
     gtk_label_set_ellipsize(GTK_LABEL(m_link_label), PANGO_ELLIPSIZE_MIDDLE);
@@ -112,7 +115,129 @@ Tab::~Tab()
     if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
         WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
     release_view_ui();
+    if (m_inspector)
+        take_out_inspector();
+    m_inspector.clear();
+    g_object_unref(m_content);
+}
+
+Inspector& Tab::open_inspector()
+{
+    if (m_inspector)
+        return *m_inspector;
+    m_inspector = make<Inspector>(view().view_id());
+    m_inspector->on_close = [this] { close_inspector(); };
+    m_inspector->on_dock_changed = [this] {
+        take_out_inspector();
+        place_inspector();
+    };
+    place_inspector();
+    return *m_inspector;
+}
+
+// NB: The tools leave the pane or their window, and the page is the pane's only child again.
+void Tab::take_out_inspector()
+{
+    if (m_inspector_window) {
+        auto* window = m_inspector_window;
+        g_object_remove_weak_pointer(G_OBJECT(window), reinterpret_cast<gpointer*>(&m_inspector_window));
+        m_inspector_window = nullptr;
+        g_signal_handlers_disconnect_by_data(window, this);
+        adw_window_set_content(ADW_WINDOW(window), nullptr);
+        gtk_window_destroy(GTK_WINDOW(window));
+        return;
+    }
+    if (!m_paned)
+        return;
+    g_object_ref(m_overlay);
+    gtk_paned_set_start_child(GTK_PANED(m_paned), nullptr);
+    gtk_paned_set_end_child(GTK_PANED(m_paned), nullptr);
+    m_paned = nullptr;
+    adw_bin_set_child(ADW_BIN(m_content), m_overlay);
     g_object_unref(m_overlay);
+}
+
+void Tab::place_inspector()
+{
+    auto* inspector = m_inspector->widget();
+    auto dock = Inspector::dock();
+    m_inspector->set_dock_layout(dock);
+
+    if (dock == Inspector::Dock::Window) {
+        // NB: The window belongs to the browser's, which it stays over and goes away with. The tools' own header bar
+        //     is its header bar.
+        auto* window = adw_window_new();
+        gtk_window_set_application(GTK_WINDOW(window), gtk_window_get_application(m_window.gtk_window()));
+        gtk_window_set_transient_for(GTK_WINDOW(window), m_window.gtk_window());
+        gtk_window_set_destroy_with_parent(GTK_WINDOW(window), TRUE);
+        gtk_window_set_default_size(GTK_WINDOW(window), 960, 640);
+        gtk_window_set_title(GTK_WINDOW(window), ByteString::formatted("Developer Tools — {}", display_title()).characters());
+        adw_window_set_content(ADW_WINDOW(window), inspector);
+        g_signal_connect_swapped(window, "close-request", G_CALLBACK(+[](Tab* self) -> gboolean {
+            self->close_inspector();
+            return TRUE;
+        }),
+            this);
+        m_inspector_window = window;
+        g_object_add_weak_pointer(G_OBJECT(window), reinterpret_cast<gpointer*>(&m_inspector_window));
+        gtk_window_present(GTK_WINDOW(window));
+        return;
+    }
+
+    bool at_start = dock == Inspector::Dock::Left;
+    auto length = dock == Inspector::Dock::Bottom ? gtk_widget_get_height(m_content) : gtk_widget_get_width(m_content);
+    g_object_ref(m_overlay);
+    adw_bin_set_child(ADW_BIN(m_content), nullptr);
+    m_paned = gtk_paned_new(dock == Inspector::Dock::Bottom ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
+    auto* paned = GTK_PANED(m_paned);
+    gtk_paned_set_wide_handle(paned, TRUE);
+    gtk_paned_set_start_child(paned, at_start ? inspector : m_overlay);
+    gtk_paned_set_end_child(paned, at_start ? m_overlay : inspector);
+    g_object_unref(m_overlay);
+    gtk_paned_set_resize_start_child(paned, !at_start);
+    gtk_paned_set_resize_end_child(paned, at_start);
+    gtk_paned_set_shrink_start_child(paned, at_start);
+    gtk_paned_set_shrink_end_child(paned, !at_start);
+
+    // NB: The tools take about two fifths of the page at first, and keep what the user drags them to after.
+    if (length <= 0)
+        length = dock == Inspector::Dock::Bottom ? 700 : 1200;
+    gtk_paned_set_position(paned, at_start ? length * 2 / 5 : length * 3 / 5);
+    adw_bin_set_child(ADW_BIN(m_content), m_paned);
+}
+
+void Tab::close_inspector()
+{
+    if (!m_inspector)
+        return;
+    take_out_inspector();
+    // NB: The inspector may be what asked to close, so it goes once it has returned.
+    auto inspector = move(m_inspector);
+    g_idle_add_once([](gpointer data) { delete static_cast<Inspector*>(data); }, inspector.leak_ptr());
+    if (m_view)
+        focus_view();
+}
+
+void Tab::toggle_inspector()
+{
+    if (m_inspector)
+        close_inspector();
+    else
+        open_inspector();
+}
+
+void Tab::inspect_context_menu_element()
+{
+    open_inspector().inspect_context_menu_element();
+}
+
+void Tab::inspect_element_at(Gfx::IntPoint device_position)
+{
+    // NB: The page measures in CSS pixels, which the device's scale and the page's zoom both make bigger.
+    auto scale = view().device_pixel_ratio() * view().zoom_level();
+    if (scale <= 0)
+        scale = 1;
+    open_inspector().inspect_element_at(device_position.x() / scale, device_position.y() / scale);
 }
 
 void Tab::ensure_loaded()
@@ -148,7 +273,7 @@ void Tab::discard()
     if (!m_view)
         return;
     if (m_window.is_current_tab(*this) || (m_page && adw_tab_page_get_pinned(m_page)) || m_dialog || m_current_permission_prompt.has_value()
-        || !m_pending_permission_prompts.is_empty() || m_paste_popover || m_passkey_prompt || m_window.tab_is_busy(*this)) {
+        || !m_pending_permission_prompts.is_empty() || m_paste_popover || m_passkey_prompt || m_inspector || m_window.tab_is_busy(*this)) {
         m_view->decline_discard();
         return;
     }

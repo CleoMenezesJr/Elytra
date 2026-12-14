@@ -11,6 +11,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/Utf16String.h>
+#include <UI/Gtk/Inspector.h>
 #include <UI/Gtk/PasskeyPrompt.h>
 #include <UI/Gtk/WebContentView.h>
 
@@ -64,8 +65,19 @@ public:
     void set_session_tab_id(SessionTabId);
     void clear_session_tab_id();
 
-    // The tab's content, which the window puts in a page of its AdwTabView.
-    GtkWidget* widget() const { return m_overlay; }
+    // The tab's content, which the window puts in a page of its AdwTabView: the page, and its developer tools under it
+    // while they are open.
+    GtkWidget* widget() const { return m_content; }
+    // The page, with what shows over it.
+    GtkWidget* overlay() const { return m_overlay; }
+
+    bool inspector_is_open() const { return m_inspector != nullptr; }
+    Inspector& open_inspector();
+    void close_inspector();
+    void toggle_inspector();
+    void inspect_context_menu_element();
+    // The element at a point of the view, in device pixels, as the context menu has it.
+    void inspect_element_at(Gfx::IntPoint device_position);
     BrowserWindow& window() const { return m_window; }
     AdwTabPage* page() const { return m_page; }
     void set_page(AdwTabPage*);
@@ -126,6 +138,14 @@ private:
     BrowserWindow& m_window;
     WebView::IsPrivate m_is_private;
     OwnPtr<WebContentView> m_view;
+    // NB: The content is the page alone, or a pane with the page and its developer tools, which is new for each place
+    //     the tools go, so that it has nothing left over from the last one.
+    GtkWidget* m_content { nullptr };
+    GtkWidget* m_paned { nullptr };
+    OwnPtr<Inspector> m_inspector;
+    GtkWidget* m_inspector_window { nullptr };
+    void place_inspector();
+    void take_out_inspector();
     Optional<DeferredTab> m_deferred_tab;
 
     GtkWidget* m_overlay { nullptr };

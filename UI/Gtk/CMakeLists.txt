@@ -35,6 +35,7 @@ add_library(ladybird_impl STATIC
     BookmarksPage.cpp
     BrowserWindow.cpp
     ContextMenu.cpp
+    DevToolsConnection.cpp
     EventLoopImplementationGtk.cpp
     DebugMenu.cpp
     DownloadsButton.cpp
@@ -45,6 +46,7 @@ add_library(ladybird_impl STATIC
     PasskeyPrompt.cpp
     SuggestionProvider.cpp
     Pickers.cpp
+    Inspector.cpp
     Screenshot.cpp
     Shortcuts.cpp
     SiteSecurityDialog.cpp

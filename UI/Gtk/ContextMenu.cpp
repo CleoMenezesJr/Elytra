@@ -174,14 +174,27 @@ static void add_copy_link_to_highlight_item(MenuBuilder& menu, u64 view_id, Cont
 
 // The element is the one under the pointer when the menu opened, so a page that changes while the menu is open still
 // has the element the user clicked on.
+// NB: The engine only finds the element for a page whose developer tools are open. Otherwise, the tools open and
+//     find the element at the point that the menu opened on.
 static void add_inspect_element_item(MenuBuilder& menu, u64 view_id, ContextMenuRequest const& request)
 {
-    if (!request.can_inspect_element)
-        return;
     menu.add_section();
-    menu.add_item("I_nspect Element"sv, [view_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_view_inspect_context_menu_element(view_id);
+    // NB: The element opens in the page's own developer tools, under it.
+    menu.add_item("I_nspect Element"sv, [view_id, engine_has_element = request.can_inspect_element, position = request.widget_position] {
+        auto* view = RemoteView::find(view_id);
+        if (!view)
+            return;
+        Tab* tab = nullptr;
+        Application::the().for_each_window([&](BrowserWindow& window) {
+            if (!tab)
+                tab = window.tab_for_view(*view);
+        });
+        if (!tab)
+            return;
+        if (engine_has_element)
+            tab->inspect_context_menu_element();
+        else
+            tab->inspect_element_at(position);
     });
 }
 

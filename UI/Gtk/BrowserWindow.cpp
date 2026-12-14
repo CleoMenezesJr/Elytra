@@ -197,6 +197,7 @@ void BrowserWindow::build_ui(AdwApplication* application)
     g_menu_append(pages_section, "_History", "win.history");
     g_menu_append(pages_section, "_Downloads", "win.downloads");
     g_menu_append(pages_section, "_Extensions", "win.extensions");
+    g_menu_append(pages_section, "_Developer Tools", "win.toggle-devtools");
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(pages_section));
     auto* app_section = g_menu_new();
     g_menu_append(app_section, "Pr_eferences", "win.preferences");
@@ -458,6 +459,10 @@ void BrowserWindow::add_actions()
         { "extensions", [](BrowserWindow& self) { self.open_internal_page("about:extensions"sv); } },
         { "crash-reports", [](BrowserWindow& self) { self.open_internal_page("about:crashes"sv); } },
         { "shortcuts", [](BrowserWindow& self) { Shortcuts::present(GTK_WIDGET(self.m_window)); } },
+        // NB: Each page has its own developer tools, under it.
+        { "toggle-devtools", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->toggle_inspector(); } },
+        { "devtools-pick", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->open_inspector().start_picking(); } },
+        { "devtools-console", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->open_inspector().show_view(Inspector::View::Console); } },
         { "site-settings", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) SiteSecurityDialog::present(self, *tab); } },
         // NB: A tab that waits to load loads now, which is what reloading it means.
         { "tab-reload", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) { if (tab->is_loaded()) tab->view().reload(); else tab->ensure_loaded(); } } },
@@ -631,6 +636,10 @@ void BrowserWindow::set_accelerators(AdwApplication* application)
         { "win.downloads", { "<Control><Shift>y", nullptr } },
         { "win.preferences", { "<Control>comma", nullptr } },
         { "win.shortcuts", { "<Control>question", nullptr } },
+        // NB: The keys for the developer tools are those of the other browsers.
+        { "win.toggle-devtools", { "F12", "<Control><Shift>i", nullptr } },
+        { "win.devtools-pick", { "<Control><Shift>c", nullptr } },
+        { "win.devtools-console", { "<Control><Shift>k", "<Control><Shift>j", nullptr } },
         { "win.find-next", { "<Control>g", nullptr } },
         { "win.page-source", { "<Control>u", nullptr } },
         { "win.reopen-closed-tab", { "<Control><Shift>t", nullptr } },

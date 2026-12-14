@@ -209,7 +209,7 @@ void ScreenshotSession::add_overlay()
     gtk_revealer_set_transition_type(GTK_REVEALER(m_overlay), GTK_REVEALER_TRANSITION_TYPE_CROSSFADE);
     gtk_revealer_set_transition_duration(GTK_REVEALER(m_overlay), animate ? FADE_DURATION : 0);
     gtk_revealer_set_child(GTK_REVEALER(m_overlay), overlay);
-    gtk_overlay_add_overlay(GTK_OVERLAY(m_tab.widget()), m_overlay);
+    gtk_overlay_add_overlay(GTK_OVERLAY(m_tab.overlay()), m_overlay);
 }
 
 void ScreenshotSession::add_toolbar()
@@ -244,7 +244,7 @@ void ScreenshotSession::add_toolbar()
     gtk_revealer_set_transition_type(GTK_REVEALER(m_toolbar), GTK_REVEALER_TRANSITION_TYPE_CROSSFADE);
     gtk_revealer_set_transition_duration(GTK_REVEALER(m_toolbar), animate ? FADE_DURATION : 0);
     gtk_revealer_set_child(GTK_REVEALER(m_toolbar), toolbar);
-    gtk_overlay_add_overlay(GTK_OVERLAY(m_tab.widget()), m_toolbar);
+    gtk_overlay_add_overlay(GTK_OVERLAY(m_tab.overlay()), m_toolbar);
 }
 
 graphene_rect_t ScreenshotSession::selection_rect() const
@@ -363,12 +363,12 @@ void ScreenshotSession::teardown_page()
         g_clear_object(&m_hint_toast);
     }
     if (m_overlay) {
-        gtk_overlay_remove_overlay(GTK_OVERLAY(m_tab.widget()), m_overlay);
+        gtk_overlay_remove_overlay(GTK_OVERLAY(m_tab.overlay()), m_overlay);
         m_overlay = nullptr;
         m_selection_area = nullptr;
     }
     if (m_toolbar) {
-        gtk_overlay_remove_overlay(GTK_OVERLAY(m_tab.widget()), m_toolbar);
+        gtk_overlay_remove_overlay(GTK_OVERLAY(m_tab.overlay()), m_toolbar);
         m_toolbar = nullptr;
     }
 }
