@@ -1,0 +1,8 @@
+[Flatpak Repo]
+Title=Elytra
+Comment=A personal experiment with a libadwaita browser on the Ladybird engine
+Url=@URL@/repo/
+Homepage=https://github.com/cleomenezesjr/Elytra
+Icon=@URL@/icon.svg
+DefaultBranch=stable
+GPGKey=@GPG_KEY@

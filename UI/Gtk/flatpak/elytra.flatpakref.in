@@ -1,0 +1,11 @@
+[Flatpak Ref]
+Name=io.github.cleomenezesjr.Elytra
+Branch=stable
+Title=Elytra
+Url=@URL@/repo/
+Homepage=https://github.com/cleomenezesjr/Elytra
+Icon=@URL@/icon.svg
+IsRuntime=false
+GPGKey=@GPG_KEY@
+RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
+SuggestRemoteName=elytra

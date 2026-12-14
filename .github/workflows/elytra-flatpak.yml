@@ -1,0 +1,147 @@
+# Builds Elytra's Flatpak and publishes it as a signed Flatpak repository on GitHub Pages, with a copy on Codeberg Pages.
+#
+# The free runners are small, so a build from scratch may not finish in one run. The modules that flatpak-builder
+# finished, and the compiler cache, are kept between runs whatever happens, so the next run goes on from there.
+#
+# Secrets: ELYTRA_GPG_PRIVATE_KEY, the armored key that signs the repository, and CODEBERG_DEPLOY_KEY, an SSH key that
+# may push to the Codeberg repository. Without the latter, the copy on Codeberg is skipped.
+
+name: Elytra Flatpak
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: elytra-flatpak
+  cancel-in-progress: false
+
+env:
+  APP_ID: io.github.cleomenezesjr.Elytra
+  MANIFEST: Meta/CMake/flatpak/io.github.cleomenezesjr.Elytra.json
+  GITHUB_PAGES_URL: https://cleomenezesjr.github.io/Elytra
+  CODEBERG_PAGES_URL: https://cleomenezesjr.codeberg.page/Elytra
+  CODEBERG_REPOSITORY: ssh://git@codeberg.org/CleoMenezesJr/Elytra.git
+
+jobs:
+  build:
+    if: github.repository == 'CleoMenezesJr/Elytra'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    permissions:
+      contents: read
+    outputs:
+      built: ${{ steps.build.outcome == 'success' }}
+    env:
+      HAS_CODEBERG_DEPLOY_KEY: ${{ secrets.CODEBERG_DEPLOY_KEY != '' }}
+
+    steps:
+      # NB: The runner comes with toolchains this build doesn't use, and the build needs the disk they take.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/local/.ghcup
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install Flatpak
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - uses: actions/checkout@v4
+
+      - name: Generate the manifest
+        run: python3 Meta/CMake/flatpak/generate-gtk-manifest.py
+
+      - name: Restore the build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .flatpak-builder/cache
+            .flatpak-builder/ccache
+            .flatpak-builder/downloads
+            .flatpak-builder/git
+          key: flatpak-builder-${{ github.run_id }}
+          restore-keys: flatpak-builder-
+
+      # NB: The step stops well before the job does, so that the cache is saved even when the build runs out of time.
+      - name: Build
+        id: build
+        timeout-minutes: 320
+        run: |
+          flatpak-builder --user --install-deps-from=flathub --ccache --disable-rofiles-fuse --force-clean \
+            --repo=build-repo --default-branch=stable build-dir "$MANIFEST"
+
+      - name: Save the build cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .flatpak-builder/cache
+            .flatpak-builder/ccache
+            .flatpak-builder/downloads
+            .flatpak-builder/git
+          key: flatpak-builder-${{ github.run_id }}
+
+      - name: Sign and describe the repository
+        if: steps.build.outcome == 'success'
+        env:
+          ELYTRA_GPG_PRIVATE_KEY: ${{ secrets.ELYTRA_GPG_PRIVATE_KEY }}
+        run: |
+          export GNUPGHOME="$(mktemp -d)"
+          echo "$ELYTRA_GPG_PRIVATE_KEY" | gpg --batch --import
+          key_id="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')"
+
+          flatpak build-sign build-repo "$APP_ID" stable --gpg-sign="$key_id"
+          flatpak build-update-repo build-repo --gpg-sign="$key_id" --title="Elytra" --default-branch=stable \
+            --prune --prune-depth=1 --generate-static-deltas
+
+          mkdir -p site
+          mv build-repo site/repo
+          gpg_key="$(base64 --wrap=0 < UI/Gtk/flatpak/elytra.gpg)"
+          for host in github codeberg; do
+            if [ "$host" = github ]; then url="$GITHUB_PAGES_URL"; else url="$CODEBERG_PAGES_URL"; fi
+            sed -e "s|@URL@|$url|g" -e "s|@GPG_KEY@|$gpg_key|g" UI/Gtk/flatpak/elytra.flatpakrepo.in > "site/elytra-$host.flatpakrepo"
+            sed -e "s|@URL@|$url|g" -e "s|@GPG_KEY@|$gpg_key|g" UI/Gtk/flatpak/elytra.flatpakref.in > "site/elytra-$host.flatpakref"
+          done
+          cp UI/Gtk/flatpak/index.html site/
+          cp UI/Gtk/freedesktop/io.github.cleomenezesjr.Elytra.svg site/icon.svg
+          touch site/.nojekyll
+
+      - name: Upload the site
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Copy the site to Codeberg Pages
+        if: steps.build.outcome == 'success' && env.HAS_CODEBERG_DEPLOY_KEY == 'true'
+        env:
+          CODEBERG_DEPLOY_KEY: ${{ secrets.CODEBERG_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$CODEBERG_DEPLOY_KEY" > ~/.ssh/codeberg
+          chmod 600 ~/.ssh/codeberg
+          ssh-keyscan codeberg.org >> ~/.ssh/known_hosts
+          cd site
+          git init --quiet --initial-branch=pages
+          git add --all
+          git -c user.name="Elytra CI" -c user.email="ci@invalid" commit --quiet -m "Publish ${GITHUB_SHA}"
+          # NB: The branch holds only the latest repository, so that it doesn't grow with every build.
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/codeberg" git push --force "$CODEBERG_REPOSITORY" pages
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.built == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Elytra</title>
+    <link rel="icon" href="icon.svg">
+    <style>
+        :root { color-scheme: light dark; font-family: "Adwaita Sans", Cantarell, system-ui, sans-serif; }
+        body { max-width: 40rem; margin: 3rem auto; padding: 0 1.5rem; line-height: 1.5; }
+        h1 { display: flex; align-items: center; gap: 1rem; }
+        code { font-family: "Adwaita Mono", monospace; }
+        pre { padding: 1rem; border-radius: 12px; background: color-mix(in srgb, currentColor 8%, transparent); overflow-x: auto; }
+    </style>
+</head>
+<body>
+    <h1><img src="icon.svg" width="64" height="64" alt="">Elytra</h1>
+    <p>
+        Elytra is my personal test of what a libadwaita web browser could look like on top of the
+        <a href="https://ladybird.org">Ladybird</a> engine. It brings back the GTK frontend that Ladybird once had, and
+        tries to follow the GNOME guidelines, with GNOME Web as the model.
+    </p>
+    <p>
+        It is not made by or affiliated with the Ladybird project. The engine is still young and so is this, so expect
+        rough edges.
+    </p>
+
+    <h2>Install</h2>
+    <p>Open <a id="ref" href="elytra-github.flatpakref">elytra.flatpakref</a> with GNOME Software, or run:</p>
+    <pre><code id="command">flatpak install --user https://cleomenezesjr.github.io/Elytra/elytra-github.flatpakref</code></pre>
+    <p>Updates then come with the others, from GNOME Software or <code>flatpak update</code>.</p>
+
+    <p><a href="https://github.com/cleomenezesjr/Elytra">Source code</a></p>
+
+    <script>
+        // NB: The same page is served from GitHub Pages and Codeberg Pages, and each points at its own copy.
+        if (location.hostname.endsWith("codeberg.page")) {
+            const base = location.href.replace(/[^/]*$/, "");
+            document.getElementById("ref").href = "elytra-codeberg.flatpakref";
+            document.getElementById("command").textContent = `flatpak install --user ${base}elytra-codeberg.flatpakref`;
+        }
+    </script>
+</body>
+</html>
