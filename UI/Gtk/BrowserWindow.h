@@ -182,6 +182,8 @@ private:
 
     // With everything in the sidebar, the header bar goes to the top of the sidebar, and the address under it.
     void set_toolbar_in_sidebar(bool);
+    static void fade_in(GtkWidget*);
+    static constexpr guint toolbar_fade_duration_ms = 200;
 
     void build_extensions_button();
     void dismiss_extension_popup();
@@ -226,6 +228,7 @@ private:
     GtkWidget* m_location_clamp { nullptr };
     AdwToolbarView* m_sidebar_toolbar_view { nullptr };
     GtkWidget* m_sidebar_location_bar { nullptr };
+    GtkWidget* m_sidebar_bottom_bar { nullptr };
     bool m_toolbar_is_in_sidebar { false };
     AdwAnimation* m_tab_sidebar_width_animation { nullptr };
     // The widths that the sidebar keeps between once it has grown or shrunk.
@@ -249,7 +252,7 @@ private:
     u64 m_hub_window_key { 0 };
     bool m_reported_closing_to_hub { false };
     GtkWidget* m_tab_overview_button { nullptr };
-    GSimpleAction* m_vertical_tabs_action { nullptr };
+    GSimpleAction* m_tab_layout_action { nullptr };
     GSimpleAction* m_collapse_tab_sidebar_action { nullptr };
     bool m_tab_sidebar_shown { false };
     bool m_tab_sidebar_overlaid { false };

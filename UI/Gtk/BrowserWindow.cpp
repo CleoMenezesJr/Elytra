@@ -179,9 +179,19 @@ void BrowserWindow::build_ui(AdwApplication* application)
     g_menu_append(window_section, "_New Window", "win.new-window");
     g_menu_append(window_section, "New _Private Window", "win.new-private-window");
     g_menu_append(window_section, "Reopen Closed _Tab", "win.reopen-closed-tab");
-    g_menu_append(window_section, "_Fullscreen", "win.fullscreen");
-    g_menu_append(window_section, "_Vertical Tabs", "win.vertical-tabs");
     g_menu_append_section(menu, nullptr, G_MENU_MODEL(window_section));
+    // NB: The tab layouts are named as in about:settings, which keeps the side of the sidebar a setting of its own. They
+    //     are a choice, so they are a submenu of their own rather than among the menu's actions, as the GNOME HIG asks.
+    auto* view_section = g_menu_new();
+    g_menu_append(view_section, "_Fullscreen", "win.fullscreen");
+    auto* tab_layout_menu = g_menu_new();
+    g_menu_append(tab_layout_menu, "Tabs on _Top", "win.tab-layout::top");
+    g_menu_append(tab_layout_menu, "Tabs on the _Side", "win.tab-layout::side");
+    g_menu_append(tab_layout_menu, "_Everything in the Sidebar", "win.tab-layout::sidebar");
+    g_menu_append_submenu(view_section, "Tab _Layout", G_MENU_MODEL(tab_layout_menu));
+    g_object_unref(tab_layout_menu);
+    g_menu_append_section(menu, nullptr, G_MENU_MODEL(view_section));
+    g_object_unref(view_section);
     auto* pages_section = g_menu_new();
     g_menu_append(pages_section, "_Bookmarks", "win.bookmarks");
     g_menu_append(pages_section, "_History", "win.history");
@@ -532,17 +542,20 @@ void BrowserWindow::add_actions()
     g_object_unref(open_url_action);
     g_object_unref(toggle_tab_sidebar_action);
 
-    // NB: The vertical tabs, and whether their sidebar is a column of icons, are the browser's settings, which every
-    //     window follows.
-    m_vertical_tabs_action = g_simple_action_new_stateful("vertical-tabs", nullptr, g_variant_new_boolean(FALSE));
-    g_signal_connect(m_vertical_tabs_action, "change-state", G_CALLBACK(+[](GSimpleAction*, GVariant* value, gpointer) {
+    // NB: The tab layout, and whether the sidebar is a column of icons, are the browser's settings, which every window
+    //     follows.
+    m_tab_layout_action = g_simple_action_new_stateful("tab-layout", G_VARIANT_TYPE_STRING, g_variant_new_string("top"));
+    g_signal_connect(m_tab_layout_action, "change-state", G_CALLBACK(+[](GSimpleAction*, GVariant* value, gpointer) {
+        auto const* layout_name = g_variant_get_string(value, nullptr);
+        auto layout = StringView(layout_name, strlen(layout_name));
         auto settings = ApplicationCore::settings().tab_settings();
-        settings.vertical_tabs_enabled = g_variant_get_boolean(value);
+        settings.vertical_tabs_enabled = layout != "top"sv;
+        settings.everything_in_sidebar = layout == "sidebar"sv;
         ApplicationCore::settings().set_tab_settings(settings);
     }),
         nullptr);
-    g_action_map_add_action(G_ACTION_MAP(m_actions), G_ACTION(m_vertical_tabs_action));
-    g_object_unref(m_vertical_tabs_action);
+    g_action_map_add_action(G_ACTION_MAP(m_actions), G_ACTION(m_tab_layout_action));
+    g_object_unref(m_tab_layout_action);
 
     m_collapse_tab_sidebar_action = g_simple_action_new_stateful("collapse-tab-sidebar", nullptr, g_variant_new_boolean(FALSE));
     g_signal_connect(m_collapse_tab_sidebar_action, "change-state", G_CALLBACK(+[](GSimpleAction*, GVariant* value, gpointer) {
@@ -1340,6 +1353,18 @@ void BrowserWindow::build_tab_sidebar(GtkWidget* content)
     m_sidebar_toolbar_view = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
     adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_location_bar);
     adw_toolbar_view_set_content(m_sidebar_toolbar_view, m_tab_sidebar);
+    // NB: With everything in the sidebar, the bookmarks bar would be the only bar left above the page. So the bookmarks
+    //     are a menu at the foot of the sidebar instead, as in the Qt frontend.
+    m_sidebar_bottom_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_add_css_class(m_sidebar_bottom_bar, "toolbar");
+    auto* bookmarks_button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(bookmarks_button), "user-bookmarks-symbolic");
+    gtk_widget_set_tooltip_text(bookmarks_button, "Bookmarks");
+    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(bookmarks_button), m_bookmarks_bar->menu());
+    gtk_menu_button_set_direction(GTK_MENU_BUTTON(bookmarks_button), GTK_ARROW_UP);
+    gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), bookmarks_button);
+    gtk_widget_set_visible(m_sidebar_bottom_bar, FALSE);
+    adw_toolbar_view_add_bottom_bar(m_sidebar_toolbar_view, m_sidebar_bottom_bar);
     adw_overlay_split_view_set_sidebar(m_tab_split_view, GTK_WIDGET(m_sidebar_toolbar_view));
     adw_overlay_split_view_set_content(m_tab_split_view, content);
     sync_tab_sidebar_width();
@@ -1394,7 +1419,7 @@ void BrowserWindow::build_tab_sidebar(GtkWidget* content)
 void BrowserWindow::sync_tab_sidebar()
 {
     // Not built yet.
-    if (!m_tab_split_view || !m_vertical_tabs_action)
+    if (!m_tab_split_view || !m_tab_layout_action)
         return;
 
     auto const& settings = ApplicationCore::settings().tab_settings();
@@ -1403,7 +1428,9 @@ void BrowserWindow::sync_tab_sidebar()
     if (!icons_only || !settings.vertical_tabs_expand_on_hover)
         m_tab_sidebar_hover_expanded = false;
 
-    g_simple_action_set_state(m_vertical_tabs_action, g_variant_new_boolean(vertical));
+    auto const* layout = !vertical ? "top" : settings.everything_in_sidebar ? "sidebar"
+                                                                            : "side";
+    g_simple_action_set_state(m_tab_layout_action, g_variant_new_string(layout));
     g_simple_action_set_state(m_collapse_tab_sidebar_action, g_variant_new_boolean(icons_only));
     auto shows_icons_only = icons_only && !m_tab_sidebar_hover_expanded;
     if (ephy_tab_sidebar_get_collapsed(EPHY_TAB_SIDEBAR(m_tab_sidebar)) != shows_icons_only)
@@ -1476,6 +1503,9 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
         move_header_bar_to_bottom(false);
     m_toolbar_is_in_sidebar = in_sidebar;
 
+    gtk_widget_set_visible(m_sidebar_bottom_bar, in_sidebar);
+    gtk_widget_set_visible(m_bookmarks_bar->widget(), !in_sidebar);
+
     g_object_ref(m_header_bar);
     g_object_ref(m_sidebar_location_bar);
     g_object_ref(m_location_clamp);
@@ -1518,6 +1548,20 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
     g_object_unref(m_header_bar);
     if (!in_sidebar && m_is_narrow)
         move_header_bar_to_bottom(true);
+
+    // NB: The bars fade in where they now are, rather than jump there, as the Qt frontend's toolbar does.
+    for (auto* widget : { m_header_bar, m_sidebar_location_bar, m_sidebar_bottom_bar })
+        fade_in(widget);
+}
+
+void BrowserWindow::fade_in(GtkWidget* widget)
+{
+    auto* target = adw_property_animation_target_new(G_OBJECT(widget), "opacity");
+    auto* animation = adw_timed_animation_new(widget, 0, 1, toolbar_fade_duration_ms, target);
+    adw_timed_animation_set_easing(ADW_TIMED_ANIMATION(animation), ADW_EASE_OUT_CUBIC);
+    // NB: The animation keeps itself alive while it plays, and stops with the widget.
+    g_signal_connect(animation, "done", G_CALLBACK(+[](AdwAnimation* animation) { g_object_unref(animation); }), nullptr);
+    adw_animation_play(animation);
 }
 
 // NB: A narrow window, such as on a phone, is GNOME Web's: the header bar goes to the bottom, with only the address and

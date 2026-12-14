@@ -53,6 +53,8 @@ BookmarksBar::BookmarksBar()
     gtk_widget_set_margin_bottom(m_box, 4);
     gtk_widget_set_overflow(m_box, GTK_OVERFLOW_HIDDEN);
 
+    m_menu = g_menu_new();
+
     m_revealer = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(m_revealer), GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
     gtk_revealer_set_child(GTK_REVEALER(m_revealer), m_box);
@@ -72,6 +74,7 @@ BookmarksBar::~BookmarksBar()
     if (m_hide_timeout_id)
         g_source_remove(m_hide_timeout_id);
     g_object_unref(m_revealer);
+    g_object_unref(m_menu);
 }
 
 void BookmarksBar::bookmarks_changed()
@@ -84,6 +87,16 @@ void BookmarksBar::rebuild()
 {
     while (auto* child = gtk_widget_get_first_child(m_box))
         gtk_box_remove(GTK_BOX(m_box), child);
+
+    g_menu_remove_all(m_menu);
+    auto* bookmarks_section = g_menu_new();
+    append_items(bookmarks_section, ApplicationCore::bookmark_store().root_items());
+    g_menu_append_section(m_menu, nullptr, G_MENU_MODEL(bookmarks_section));
+    g_object_unref(bookmarks_section);
+    auto* manage_section = g_menu_new();
+    g_menu_append(manage_section, "_Manage Bookmarks", "win.bookmarks");
+    g_menu_append_section(m_menu, nullptr, G_MENU_MODEL(manage_section));
+    g_object_unref(manage_section);
 
     for (auto const& item : ApplicationCore::bookmark_store().root_items()) {
         auto title = title_of(item);
