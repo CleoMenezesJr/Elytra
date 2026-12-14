@@ -1,6 +1,6 @@
-<img src="../UI/Gtk/freedesktop/io.github.cleomenezesjr.Elytra.svg" width="96" align="right" alt="">
+<p align="center"><img src="../UI/Gtk/freedesktop/io.github.cleomenezesjr.Elytra.svg" width="128" alt=""></p>
 
-# Elytra
+<h1 align="center">Elytra</h1>
 
 Elytra is my personal test of what a libadwaita web browser could look like on top of the
 [Ladybird](https://ladybird.org) engine. It brings back the GTK frontend that Ladybird once had, and tries to follow
