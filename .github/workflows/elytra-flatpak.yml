@@ -11,6 +11,9 @@ name: Elytra Flatpak
 on:
   push:
     branches: [main]
+    # NB: A change to the documentation alone builds nothing.
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
 
 concurrency:
