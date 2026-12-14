@@ -59,7 +59,7 @@ jobs:
         run: python3 Meta/CMake/flatpak/generate-gtk-manifest.py
 
       - name: Restore the build cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             .flatpak-builder/cache
@@ -79,7 +79,7 @@ jobs:
 
       - name: Save the build cache
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             .flatpak-builder/cache
