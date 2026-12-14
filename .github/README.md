@@ -9,6 +9,35 @@ the GNOME guidelines, with GNOME Web as the model.
 It is not made by or affiliated with the Ladybird project. Please don't report Elytra's bugs to them. The engine is
 still young and so is this, so expect rough edges.
 
+## Install
+
+Elytra comes from a Flatpak repository of its own. Its runtime, GNOME 51, comes from Flathub. Add the repository and
+install Elytra from it:
+
+```
+flatpak remote-add --user --if-not-exists elytra https://cleomenezesjr.github.io/Elytra/elytra-github.flatpakrepo
+flatpak install --user elytra io.github.cleomenezesjr.Elytra
+```
+
+Or do both at once by opening
+[elytra-github.flatpakref](https://cleomenezesjr.github.io/Elytra/elytra-github.flatpakref) with GNOME Software, or:
+
+```
+flatpak install --user https://cleomenezesjr.github.io/Elytra/elytra-github.flatpakref
+```
+
+Updates then come with your other apps, from GNOME Software or `flatpak update`.
+
+The same repository is also on Codeberg Pages: use `https://cleomenezesjr.codeberg.page/Elytra/elytra-codeberg.flatpakrepo`
+instead.
+
+To remove it:
+
+```
+flatpak uninstall --user io.github.cleomenezesjr.Elytra
+flatpak remote-delete --user elytra
+```
+
 ## What's here
 
 This repository is Ladybird with one more frontend, in `UI/Gtk`. Everything else comes from upstream, and the branch is
