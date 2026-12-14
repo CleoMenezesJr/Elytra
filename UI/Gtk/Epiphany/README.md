@@ -14,6 +14,9 @@ the GTK frontend is distributed under the GPL-3.0-or-later as a whole.
 | `incognito.css` | The incognito mode rules at the start of `src/resources/style.css` in the same commit |
 | `screenshot.css` | The `.screenshot-toolbar` rules that the `interactive-screenshot` branch (Cleo Menezes Jr.) adds to `src/resources/style.css`, commit `63c1e8204` |
 
+Elytra's application icon, `UI/Gtk/freedesktop/io.github.cleomenezesjr.Elytra.svg`, is GNOME Web's
+`data/icons/hicolor/scalable/apps/org.gnome.Epiphany.svg` from commit `6abc33b634ee`, unchanged but for its name.
+
 `config.h` is ours: it stands in for the one that Epiphany's build generates.
 
 `ephy-tab-sidebar.c` and `tab-sidebar.css` are changed from GNOME Web's in one way, in the parts marked "Ladybird":
