@@ -1,0 +1,116 @@
+# Tells, once a week, what Ladybird has that Elytra has not merged yet, in an issue that it keeps up to date: how far
+# behind Elytra is, whether a merge would conflict and where, the commits that look like security fixes, and the
+# changes to the Qt frontend that may need a port to the GTK one. Once Elytra has merged everything, it closes the issue.
+#
+# NB: It only tries the merge, and builds nothing: a build takes hours, and the Flatpak workflow builds what is merged.
+
+name: Elytra Upstream
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: elytra-upstream
+  cancel-in-progress: true
+
+env:
+  UPSTREAM: https://github.com/LadybirdBrowser/ladybird.git
+  ISSUE_TITLE: Ladybird has changes to merge
+
+jobs:
+  check:
+    if: github.repository == 'CleoMenezesJr/Elytra'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch Ladybird
+        run: |
+          git remote add upstream "$UPSTREAM"
+          git fetch --quiet upstream master
+
+      - name: Write the report
+        id: report
+        run: |
+          behind=$(git rev-list --count HEAD..upstream/master)
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          [ "$behind" -eq 0 ] && exit 0
+
+          # NB: A list that long would not fit in an issue, so each is cut short, and the rest is a command away.
+          limit=150
+          {
+            echo "Elytra is **$behind** commits behind Ladybird's \`master\` (\`$(git rev-parse --short upstream/master)\`)."
+            echo
+
+            if git -c user.name=CI -c user.email=ci@invalid merge --quiet --no-commit --no-ff upstream/master > /dev/null 2>&1; then
+              echo "### Merge"
+              echo
+              echo "Ladybird merges without conflicts. Merge it with:"
+            else
+              echo "### Merge conflicts"
+              echo
+              git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/'
+              echo
+              echo "Merge it, and resolve these, with:"
+            fi
+            git merge --abort > /dev/null 2>&1 || true
+            echo
+            echo '```sh'
+            echo 'git fetch origin && git merge origin/master'
+            echo '```'
+            echo
+
+            # NB: These are found by their words alone, so some are not fixes and some fixes are not among them.
+            security=$(git log --format='- %h %s' --regexp-ignore-case -E \
+              --grep='security|CVE-|use[- ]after[- ]free|UAF|(buffer|integer|stack|heap) overflow|out[- ]of[- ]bounds|OOB|sanitiz|fuzz|crash' \
+              HEAD..upstream/master)
+            echo "### Commits that look like security fixes"
+            echo
+            if [ -n "$security" ]; then
+              echo "$security" | head -n "$limit"
+            else
+              echo "None."
+            fi
+            echo
+
+            qt=$(git log --format='- %h %s' HEAD..upstream/master -- UI/Qt)
+            echo "### Changes to the Qt frontend, which the GTK one may need"
+            echo
+            if [ -n "$qt" ]; then
+              echo "$qt" | head -n "$limit"
+            else
+              echo "None."
+            fi
+            echo
+            echo "_All of them: \`git log --oneline HEAD..origin/master\`._"
+          } > report.md
+
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEHIND: ${{ steps.report.outputs.behind }}
+        run: |
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$ISSUE_TITLE\"" \
+            --json number,title --jq ".[] | select(.title == \"$ISSUE_TITLE\") | .number" | head -n 1)
+
+          if [ "$BEHIND" -eq 0 ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "Elytra has merged everything Ladybird has."
+            fi
+            exit 0
+          fi
+
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --repo "$GITHUB_REPOSITORY" --body-file report.md
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body-file report.md
+          fi
