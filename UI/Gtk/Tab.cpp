@@ -26,13 +26,21 @@ static GdkTexture* texture_from_bitmap(Gfx::Bitmap const& bitmap)
 }
 
 Tab::Tab(BrowserWindow& window, Optional<u64> hub_view_id, WebView::IsPrivate is_private)
-    : m_window(window)
-    , m_view(make<WebContentView>(hub_view_id, is_private))
+    : Tab(window, DeferredTab {}, is_private)
 {
+    m_deferred_tab.clear();
+    create_view(hub_view_id);
+}
+
+Tab::Tab(BrowserWindow& window, DeferredTab deferred_tab, WebView::IsPrivate is_private)
+    : m_window(window)
+    , m_is_private(is_private)
+    , m_deferred_tab(move(deferred_tab))
+{
+    m_title = m_deferred_tab->title;
     // As in GNOME Web, the address of a hovered link shows in a bar over the bottom corner of the page.
     m_overlay = gtk_overlay_new();
     g_object_ref_sink(m_overlay);
-    gtk_overlay_set_child(GTK_OVERLAY(m_overlay), m_view->widget());
 
     m_link_label = gtk_label_new(nullptr);
     gtk_label_set_ellipsize(GTK_LABEL(m_link_label), PANGO_ELLIPSIZE_MIDDLE);
@@ -58,13 +66,20 @@ Tab::Tab(BrowserWindow& window, Optional<u64> hub_view_id, WebView::IsPrivate is
         gtk_overlay_add_overlay(GTK_OVERLAY(m_overlay), indicator);
         (back ? m_swipe_back_indicator : m_swipe_forward_indicator) = indicator;
     }
+}
 
+void Tab::create_view(Optional<u64> hub_view_id)
+{
+    m_view = make<WebContentView>(hub_view_id, m_is_private);
+    gtk_overlay_set_child(GTK_OVERLAY(m_overlay), m_view->widget());
     set_up_view_callbacks();
     update_crash_overlay();
 }
 
-Tab::~Tab()
+void Tab::release_view_ui()
 {
+    if (!m_view)
+        return;
     // A tab that goes away leaves its site's requests unanswered, which the site hears of as ignored.
     ignore_permission_prompts();
     if (m_paste_popover)
@@ -82,17 +97,215 @@ Tab::~Tab()
     if (m_dialog) {
         g_signal_handlers_disconnect_by_data(m_dialog, this);
         adw_dialog_force_close(ADW_DIALOG(m_dialog));
+        m_dialog = nullptr;
+        m_prompt_entry = nullptr;
     }
+}
+
+Tab::~Tab()
+{
+    if (m_page)
+        g_signal_handlers_disconnect_by_data(m_page, this);
+    g_signal_handlers_disconnect_by_data(adw_style_manager_get_default(), this);
+    // NB: The Hub keeps the state of a discarded tab until it loads again, so a tab that goes before then lets it go.
+    if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
+        WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
+    release_view_ui();
     g_object_unref(m_overlay);
+}
+
+void Tab::ensure_loaded()
+{
+    if (m_view)
+        return;
+    auto deferred_tab = m_deferred_tab.release_value();
+    create_view({});
+    if (deferred_tab.discarded_tab_state_id.has_value())
+        m_view->restore_state_of_discarded_tab(*deferred_tab.discarded_tab_state_id);
+    if (deferred_tab.session_tab_id.has_value())
+        m_view->set_session_tab_id(*deferred_tab.session_tab_id);
+    m_view->set_pinned(m_page && adw_tab_page_get_pinned(m_page));
+
+    auto history = move(deferred_tab.history);
+    if (!history.has_value() && deferred_tab.session_tab_id.has_value())
+        history = m_window.session().load_tab_history(*deferred_tab.session_tab_id);
+    if (!history.has_value() || m_view->restore_session_history_from_snapshot(history.release_value()).is_error())
+        m_view->load(deferred_tab.url);
+
+    if (m_page) {
+        adw_tab_page_set_loading(m_page, m_view->is_loading());
+        update_audio_indicator();
+    }
+    // NB: Extensions hear of the tab's view now that it has one.
+    m_window.report_window_to_hub();
+}
+
+void Tab::discard()
+{
+    // NB: The Hub decides which tabs to discard. The user may have selected or pinned the tab while the request was on
+    //     its way, and a tab that asks the user something would lose the question.
+    if (!m_view)
+        return;
+    if (m_window.is_current_tab(*this) || (m_page && adw_tab_page_get_pinned(m_page)) || m_dialog || m_current_permission_prompt.has_value()
+        || !m_pending_permission_prompts.is_empty() || m_paste_popover || m_passkey_prompt || m_window.tab_is_busy(*this)) {
+        m_view->decline_discard();
+        return;
+    }
+    if (!m_view->session_tab_id().has_value()) {
+        dbgln("Unable to discard tab {}", m_view->url());
+        m_view->decline_discard();
+        return;
+    }
+
+    // NB: The Hub has the final say, as the tab may have started to do something the user would miss since it asked.
+    auto discarded_tab_state_id = m_view->keep_state_for_discarding();
+    if (!discarded_tab_state_id.has_value())
+        return;
+
+    m_deferred_tab = DeferredTab {
+        .session_tab_id = m_view->session_tab_id(),
+        .url = m_view->url(),
+        .title = m_title,
+        .favicon_image = {},
+        .history = m_view->session_history_snapshot(),
+        .discarded_tab_state_id = discarded_tab_state_id,
+    };
+    release_view_ui();
+    set_hovered_link({});
+    gtk_overlay_set_child(GTK_OVERLAY(m_overlay), nullptr);
+    if (m_crash_overlay)
+        gtk_widget_set_visible(GTK_WIDGET(m_crash_overlay), FALSE);
+    m_find_result = {};
+    // NB: The tab keeps its title and favicon, and shows that it does nothing until it loads again.
+    m_view = nullptr;
+    if (m_page) {
+        adw_tab_page_set_loading(m_page, FALSE);
+        update_audio_indicator();
+    }
+    m_window.report_window_to_hub();
+}
+
+URL::URL Tab::url() const
+{
+    if (m_view)
+        return m_view->url();
+    return m_deferred_tab->url;
+}
+
+Optional<SessionTabId> Tab::session_tab_id() const
+{
+    if (m_view)
+        return m_view->session_tab_id();
+    return m_deferred_tab->session_tab_id;
+}
+
+void Tab::set_session_tab_id(SessionTabId session_tab_id)
+{
+    if (m_view)
+        m_view->set_session_tab_id(session_tab_id);
+    else
+        m_deferred_tab->session_tab_id = session_tab_id;
+}
+
+void Tab::clear_session_tab_id()
+{
+    if (m_view)
+        m_view->clear_session_tab_id();
+    else
+        m_deferred_tab->session_tab_id = {};
+}
+
+// The browser's icons have their colors for a dark style in a media query, which GTK doesn't evaluate. With a dark
+// style, the query's rules apply without it, and win over those before them.
+static ByteString svg_for_style(StringView svg, bool dark)
+{
+    static constexpr auto dark_query = "@media (prefers-color-scheme: dark)"sv;
+    auto query = svg.find(dark_query);
+    if (!dark || !query.has_value())
+        return svg;
+    auto open = svg.find('{', *query);
+    if (!open.has_value())
+        return svg;
+    size_t depth = 0;
+    for (size_t i = *open; i < svg.length(); ++i) {
+        if (svg[i] == '{') {
+            ++depth;
+        } else if (svg[i] == '}' && --depth == 0) {
+            return ByteString::formatted("{}{}{}", svg.substring_view(0, *query), svg.substring_view(*open + 1, i - *open - 1), svg.substring_view(i + 1));
+        }
+    }
+    return svg;
+}
+
+// NB: GTK draws an SVG itself, which GdkTexture would have a loader process decode, and that process may not run in the
+//     sandbox. The icon is drawn at twice the size of a tab's icon, for screens that scale by two.
+static GdkTexture* texture_from_svg(GBytes* bytes, GtkWidget* widget)
+{
+    static constexpr int size = 32;
+    auto* svg = gtk_svg_new_from_bytes(bytes);
+    auto* snapshot = gtk_snapshot_new();
+    gdk_paintable_snapshot(GDK_PAINTABLE(svg), snapshot, size, size);
+    auto* node = gtk_snapshot_free_to_node(snapshot);
+    g_object_unref(svg);
+    if (!node)
+        return nullptr;
+    auto* renderer = gsk_cairo_renderer_new();
+    GdkTexture* texture = nullptr;
+    if (gsk_renderer_realize_for_display(renderer, gtk_widget_get_display(widget), nullptr)) {
+        auto bounds = GRAPHENE_RECT_INIT(0, 0, size, size);
+        texture = gsk_renderer_render_texture(renderer, node, &bounds);
+        gsk_renderer_unrealize(renderer);
+    }
+    g_object_unref(renderer);
+    gsk_render_node_unref(node);
+    return texture;
+}
+
+void Tab::apply_favicon_image(ByteBuffer const& image)
+{
+    if (!m_page)
+        return;
+    auto text = StringView { image.bytes() }.trim_whitespace();
+    auto is_svg = text.starts_with("<svg"sv) || (text.starts_with("<?xml"sv) && text.contains("<svg"sv));
+    GBytes* bytes = nullptr;
+    if (is_svg) {
+        auto svg = svg_for_style(StringView { image.bytes() }, adw_style_manager_get_dark(adw_style_manager_get_default()));
+        bytes = g_bytes_new(svg.characters(), svg.length());
+    } else {
+        bytes = g_bytes_new(image.data(), image.size());
+    }
+    auto* texture = is_svg ? texture_from_svg(bytes, m_overlay) : gdk_texture_new_from_bytes(bytes, nullptr);
+    if (texture) {
+        adw_tab_page_set_icon(m_page, G_ICON(texture));
+        g_object_unref(texture);
+    }
+    g_bytes_unref(bytes);
 }
 
 void Tab::set_page(AdwTabPage* page)
 {
     m_page = page;
+    // NB: The Hub discards no pinned tab, so it hears which tabs are pinned.
+    g_signal_connect_swapped(m_page, "notify::pinned", G_CALLBACK(+[](Tab* self, GParamSpec*) {
+        if (self->m_view && self->m_page)
+            self->m_view->set_pinned(adw_tab_page_get_pinned(self->m_page));
+    }),
+        this);
+    if (m_view)
+        m_view->set_pinned(adw_tab_page_get_pinned(m_page));
     update_page_title();
-    adw_tab_page_set_loading(m_page, m_view->is_loading());
+    adw_tab_page_set_loading(m_page, m_view && m_view->is_loading());
     adw_tab_page_set_indicator_activatable(m_page, TRUE);
     update_audio_indicator();
+    if (m_deferred_tab.has_value() && m_deferred_tab->favicon_image.has_value()) {
+        apply_favicon_image(*m_deferred_tab->favicon_image);
+        // NB: The icon follows the style of the system, as the page's own would, until the tab loads.
+        g_signal_connect_swapped(adw_style_manager_get_default(), "notify::dark", G_CALLBACK(+[](Tab* self, GParamSpec*) {
+            if (self->m_deferred_tab.has_value() && self->m_deferred_tab->favicon_image.has_value())
+                self->apply_favicon_image(*self->m_deferred_tab->favicon_image);
+        }),
+            this);
+    }
 }
 
 // NB: As in GNOME Web, a tab playing sound, or muted, says so with an icon that mutes or unmutes it when clicked. A muted
@@ -101,6 +314,10 @@ void Tab::update_audio_indicator()
 {
     if (!m_page)
         return;
+    if (!m_view) {
+        adw_tab_page_set_indicator_icon(m_page, nullptr);
+        return;
+    }
     auto muted = m_view->page_mute_state() == Web::HTML::MuteState::Muted;
     auto playing = m_view->tab_indicator_visible(WebView::TabIndicator::PlayingAudio);
     if (!muted && !playing) {
@@ -117,7 +334,7 @@ ByteString Tab::display_title() const
 {
     if (!m_title.is_empty())
         return m_title.to_utf8().to_byte_string();
-    auto url = m_view->url();
+    auto url = this->url();
     if (url.serialize().is_empty() || url == URL::about_blank())
         return "New Tab";
     return url.to_byte_string();
@@ -129,7 +346,7 @@ void Tab::update_page_title()
         return;
     auto title = display_title();
     // NB: For debugging, the title may tell which process the page runs in, as in the Qt frontend.
-    if (ApplicationCore::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle) && m_view->web_content_pid() > 0)
+    if (ApplicationCore::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle) && m_view && m_view->web_content_pid() > 0)
         title = ByteString::formatted("{} [{}]", title, m_view->web_content_pid());
     adw_tab_page_set_title(m_page, title.characters());
     adw_tab_page_set_tooltip(m_page, title.characters());
@@ -137,7 +354,7 @@ void Tab::update_page_title()
 
 void Tab::focus_view()
 {
-    gtk_widget_grab_focus(m_view->widget());
+    gtk_widget_grab_focus(view().widget());
 }
 
 void Tab::set_hovered_link(Optional<URL::URL const&> url)
@@ -307,6 +524,15 @@ void Tab::set_up_view_callbacks()
 
     view.on_swipe_progress = [this](double progress) {
         update_swipe_indicator(progress);
+    };
+
+    view.on_discard = [this] {
+        // NB: The view goes with the discard, so it goes once the view has told of the request.
+        //     The tab owns its view, so while the view is there, so is the tab.
+        Core::deferred_invoke([this, view_id = m_view->view_id()] {
+            if (RemoteView::find(view_id))
+                discard();
+        });
     };
 
     view.on_crash_overlay_state_change = [this](bool) {
@@ -780,7 +1006,7 @@ void Tab::update_swipe_indicator(double progress)
 
 void Tab::update_crash_overlay()
 {
-    if (!m_view->crash_overlay_active()) {
+    if (!m_view || !m_view->crash_overlay_active()) {
         if (m_crash_overlay) {
             auto had_focus = gtk_widget_has_focus(GTK_WIDGET(m_crash_overlay)) || gtk_widget_get_focus_child(GTK_WIDGET(m_crash_overlay));
             gtk_widget_set_visible(GTK_WIDGET(m_crash_overlay), FALSE);

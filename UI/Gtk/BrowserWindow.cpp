@@ -7,6 +7,7 @@
 
 #include <LibCore/BrowserVersion.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Resource.h>
 #include <LibURL/Parser.h>
 #include <UI/Gtk/Application.h>
 #include <UI/Gtk/Bookmarks.h>
@@ -311,7 +312,8 @@ void BrowserWindow::build_ui(AdwApplication* application)
     g_signal_connect_swapped(m_tab_view, "page-reordered", G_CALLBACK(+[](BrowserWindow* self, AdwTabPage* page, int) {
         self->sync_session_tab_order();
         auto* tab = self->tab_for_page(page);
-        self->report_window_to_hub(tab ? Optional<u64> { tab->view().view_id() } : Optional<u64> {});
+        auto* view = tab ? tab->loaded_view() : nullptr;
+        self->report_window_to_hub(view ? Optional<u64> { view->view_id() } : Optional<u64> {});
     }),
         this);
     // NB: Extensions hear of the tabs that open and close, the tab on display, and the state of the window.
@@ -447,13 +449,14 @@ void BrowserWindow::add_actions()
         { "crash-reports", [](BrowserWindow& self) { self.open_internal_page("about:crashes"sv); } },
         { "shortcuts", [](BrowserWindow& self) { Shortcuts::present(GTK_WIDGET(self.m_window)); } },
         { "site-settings", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) SiteSecurityDialog::present(self, *tab); } },
-        { "tab-reload", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) tab->view().reload(); } },
-        { "tab-reload-all", [](BrowserWindow& self) { for (auto& tab : self.m_tabs) tab->view().reload(); } },
+        // NB: A tab that waits to load loads now, which is what reloading it means.
+        { "tab-reload", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) { if (tab->is_loaded()) tab->view().reload(); else tab->ensure_loaded(); } } },
+        { "tab-reload-all", [](BrowserWindow& self) { for (auto& tab : self.m_tabs) { if (auto* view = tab->loaded_view()) view->reload(); } } },
         { "tab-duplicate", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) self.duplicate_tab(*tab); } },
         { "tab-pin", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) self.set_tab_pinned(*tab, true); } },
         { "tab-unpin", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) self.set_tab_pinned(*tab, false); } },
-        { "tab-mute", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) tab->view().toggle_page_mute_state(); } },
-        { "tab-unmute", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) tab->view().toggle_page_mute_state(); } },
+        { "tab-mute", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu(); tab && tab->is_loaded()) tab->view().toggle_page_mute_state(); } },
+        { "tab-unmute", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu(); tab && tab->is_loaded()) tab->view().toggle_page_mute_state(); } },
         { "tab-close-left", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) adw_tab_view_close_pages_before(self.m_tab_view, tab->page()); } },
         { "tab-close-right", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) adw_tab_view_close_pages_after(self.m_tab_view, tab->page()); } },
         { "tab-close-others", [](BrowserWindow& self) { if (auto* tab = self.tab_for_menu()) adw_tab_view_close_other_pages(self.m_tab_view, tab->page()); } },
@@ -674,8 +677,7 @@ Tab& BrowserWindow::add_tab(NonnullOwnPtr<Tab> tab, Web::HTML::ActivateTab activ
         adw_tab_view_set_selected_page(m_tab_view, page);
 
     // NB: A tab that the last run left open has its row in the session store already.
-    auto& view = tab_ref.view();
-    if (m_session_window_id.has_value() && !view.session_tab_id().has_value()) {
+    if (m_session_window_id.has_value() && !tab_ref.session_tab_id().has_value()) {
         SessionStore::TabOpened opened {
             .window_id = m_session_window_id,
             // NB: A tab that hasn't loaded reports no history, so the session store knows its page only from here.
@@ -687,7 +689,7 @@ Tab& BrowserWindow::add_tab(NonnullOwnPtr<Tab> tab, Web::HTML::ActivateTab activ
         if (auto tab_id = session().tab_opened(move(opened), move(reopened)); tab_id.is_error())
             dbgln("Unable to register the new tab with the session store: {}", tab_id.error());
         else
-            view.set_session_tab_id(tab_id.value());
+            tab_ref.set_session_tab_id(tab_id.value());
     }
     return tab_ref;
 }
@@ -705,7 +707,7 @@ void BrowserWindow::sync_session_tab_order()
     auto page_count = adw_tab_view_get_n_pages(m_tab_view);
     for (int i = 0; i < page_count; ++i) {
         auto* tab = tab_for_page(adw_tab_view_get_nth_page(m_tab_view, i));
-        if (auto tab_id = tab ? tab->view().session_tab_id() : OptionalNone {}; tab_id.has_value())
+        if (auto tab_id = tab ? tab->session_tab_id() : OptionalNone {}; tab_id.has_value())
             changed.ordered_tabs.append(*tab_id);
     }
     session().tab_order_changed(move(changed));
@@ -776,24 +778,80 @@ void BrowserWindow::save_page_as()
     tab->view().download_url(url, RemoteView::PromptForPath::Yes);
 }
 
+// The browser's own pages are in no history, so a tab of one that waits to load shows the icon that the page names.
+static Optional<ByteBuffer> favicon_of_internal_page(URL::URL const& url)
+{
+    // NB: An about: URL has an opaque path, which is the page's name, such as "history".
+    if (url.scheme() != "about"sv || url.serialize_path().is_empty() || url.serialize_path().contains('/'))
+        return {};
+    auto page = Core::Resource::load_from_uri(ByteString::formatted("resource://ladybird/about-pages/{}.html", url.serialize_path()));
+    if (page.is_error())
+        return {};
+    auto html = StringView { page.value()->data() };
+    auto link = html.find("rel=\"icon\""sv);
+    if (!link.has_value())
+        return {};
+    auto tag_start = html.substring_view(0, *link).find_last('<');
+    auto tag_end = html.find('>', *link);
+    if (!tag_start.has_value() || !tag_end.has_value())
+        return {};
+    auto tag = html.substring_view(*tag_start, *tag_end - *tag_start);
+    auto href = tag.find("href=\""sv);
+    if (!href.has_value())
+        return {};
+    auto value = tag.substring_view(*href + 6);
+    auto value_end = value.find('"');
+    if (!value_end.has_value())
+        return {};
+    auto icon = Core::Resource::load_from_uri(value.substring_view(0, *value_end));
+    if (icon.is_error())
+        return {};
+    auto bytes = ByteBuffer::copy(icon.value()->data());
+    if (bytes.is_error())
+        return {};
+    return bytes.release_value();
+}
+
 void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 active_tab_index)
 {
     if (tabs.is_empty())
         return;
     auto active_index = static_cast<size_t>(clamp<i64>(active_tab_index, 0, static_cast<i64>(tabs.size()) - 1));
-    for (size_t i = 0; i < tabs.size(); ++i) {
+    // NB: The tab that was on display comes first, so that it is selected as the others are added around it.
+    auto add_restored_tab = [&](size_t i) {
         auto const& restored = tabs[i];
-        auto tab = make<Tab>(*this, Optional<u64> {}, m_is_private);
-        // NB: The tab has its row already, so add_tab() doesn't register a new one.
-        tab->view().set_session_tab_id(restored.tab_id);
-        auto& tab_ref = add_tab(move(tab), i == active_index ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, {}, static_cast<int>(i));
+        // Only the tab on display and the pinned ones load now, as in the Qt frontend. The others wait until the user
+        // selects them, and show what browsing history knows of their page until then.
+        Optional<WebView::HistoryEntry> entry;
+        if (m_is_private == WebView::IsPrivate::No)
+            entry = ApplicationCore::history_store().entry_for_url(restored.url);
+        auto favicon_image = entry.has_value() ? entry->favicon_png : Optional<ByteBuffer> {};
+        if (!favicon_image.has_value() && m_is_private == WebView::IsPrivate::No)
+            favicon_image = ApplicationCore::history_store().favicon_for_origin(restored.url);
+        if (!favicon_image.has_value())
+            favicon_image = favicon_of_internal_page(restored.url);
+        DeferredTab deferred_tab {
+            // NB: The tab has its row already, so add_tab() doesn't register a new one.
+            .session_tab_id = restored.tab_id,
+            .url = restored.url,
+            .title = entry.has_value() && entry->title.has_value() ? Utf16String::from_utf8(*entry->title) : Utf16String {},
+            .favicon_image = move(favicon_image),
+            .history = {},
+            .discarded_tab_state_id = {},
+        };
+        // NB: Every tab before this one is in place by now, the one on display included, so this one goes at its own
+        //     place. The one on display goes at the end, as there are none yet.
+        auto& tab = add_tab(make<Tab>(*this, move(deferred_tab), m_is_private), i == active_index ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, {}, static_cast<int>(i));
         // NB: A pinned page stays at the start of the tab bar, where the pinned tabs were.
         if (restored.pinned)
-            adw_tab_view_set_page_pinned(m_tab_view, tab_ref.page(), TRUE);
-
-        auto history = session().load_tab_history(restored.tab_id);
-        if (!history.has_value() || tab_ref.view().restore_session_history_from_snapshot(history.release_value()).is_error())
-            tab_ref.view().load(restored.url);
+            adw_tab_view_set_page_pinned(m_tab_view, tab.page(), TRUE);
+        if (i == active_index || restored.pinned)
+            tab.ensure_loaded();
+    };
+    add_restored_tab(active_index);
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        if (i != active_index)
+            add_restored_tab(i);
     }
 }
 
@@ -832,9 +890,12 @@ void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_com
         on_complete(true);
         return;
     }
+    // NB: A tab that waits to load has no page to ask.
     Vector<u64> view_ids;
-    for (auto& tab : m_tabs)
-        view_ids.append(tab->view().view_id());
+    for (auto& tab : m_tabs) {
+        if (auto* view = tab->loaded_view())
+            view_ids.append(view->view_id());
+    }
     ask_views_to_close(GTK_WINDOW(g_object_ref(m_window)), move(view_ids), 0, move(on_complete));
 }
 
@@ -872,7 +933,7 @@ void BrowserWindow::record_closing()
         dbgln("Unable to record the closing window in the session store: {}", result.error());
     // NB: The views may still report their history until they are deleted, which is no longer the window's.
     for (auto& tab : m_tabs)
-        tab->view().clear_session_tab_id();
+        tab->clear_session_tab_id();
 }
 
 Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
@@ -910,7 +971,8 @@ void BrowserWindow::page_wants_to_close(AdwTabPage* page)
         Application::the().quit();
         return;
     }
-    if (!tab || m_tabs_closing_without_prompt.remove(tab)) {
+    // NB: A tab that waits to load has no page to ask.
+    if (!tab || m_tabs_closing_without_prompt.remove(tab) || !tab->is_loaded()) {
         adw_tab_view_close_page_finish(m_tab_view, page, TRUE);
         return;
     }
@@ -940,7 +1002,7 @@ void BrowserWindow::page_was_detached(AdwTabPage* page)
     if (m_fullscreen_tab == tab)
         exit_page_fullscreen(FullscreenExitInitiatedBy::User);
     // The user can reopen a tab that they closed. One that closes with its window goes with the window instead.
-    if (auto tab_id = tab->view().session_tab_id(); tab_id.has_value()) {
+    if (auto tab_id = tab->session_tab_id(); tab_id.has_value()) {
         SessionStore::TabClosed closed {
             .tab_id = *tab_id,
             .closed_at = UnixDateTime::now(),
@@ -948,7 +1010,7 @@ void BrowserWindow::page_was_detached(AdwTabPage* page)
         };
         if (auto result = session().tab_closed(move(closed)); result.is_error())
             dbgln("Unable to record the closed tab in the session store: {}", result.error());
-        tab->view().clear_session_tab_id();
+        tab->clear_session_tab_id();
     }
     // NB: The tab view still runs the signal that removed the tab's widget, so the tab goes once it returns.
     for (size_t i = 0; i < m_tabs.size(); ++i) {
@@ -982,10 +1044,15 @@ Tab* BrowserWindow::tab_for_page(AdwTabPage* page) const
 Tab* BrowserWindow::tab_for_view(RemoteView const& view) const
 {
     for (auto& tab : m_tabs) {
-        if (&tab->view() == &view)
+        if (tab->loaded_view() == &view)
             return tab.ptr();
     }
     return nullptr;
+}
+
+bool BrowserWindow::tab_is_busy(Tab const& tab) const
+{
+    return m_find_tab == &tab || m_fullscreen_tab == &tab || (m_screenshot_session && &m_screenshot_session->tab() == &tab);
 }
 
 void BrowserWindow::activate_tab(Tab& tab)
@@ -996,6 +1063,9 @@ void BrowserWindow::activate_tab(Tab& tab)
 
 void BrowserWindow::current_tab_changed()
 {
+    // A tab that waits to load loads once the user selects it.
+    if (auto* tab = current_tab())
+        tab->ensure_loaded();
     // NB: The find bar searches the tab it was opened in, so another tab starts without it. And the page that filled the
     //     screen leaves it, as its tab is no longer on display.
     hide_find_bar();
@@ -1005,11 +1075,12 @@ void BrowserWindow::current_tab_changed()
         exit_page_fullscreen(FullscreenExitInitiatedBy::User);
     for (auto& tab : m_tabs) {
         auto is_current = tab.ptr() == current_tab();
-        tab->view().set_current_tab_of_window(is_current);
+        if (auto* view = tab->loaded_view())
+            view->set_current_tab_of_window(is_current);
         tab->did_become_current(is_current);
     }
     if (auto* tab = current_tab(); tab && !m_closing_was_recorded) {
-        if (auto tab_id = tab->view().session_tab_id(); tab_id.has_value())
+        if (auto tab_id = tab->session_tab_id(); tab_id.has_value())
             session().active_tab_changed(*tab_id);
     }
     update_navigation_controls();
@@ -1095,7 +1166,7 @@ void BrowserWindow::open_internal_page(StringView address)
     VERIFY(url.has_value());
 
     for (auto const& tab : m_tabs) {
-        if (tab->view().url().equals(*url, URL::ExcludeFragment::Yes)) {
+        if (tab->url().equals(*url, URL::ExcludeFragment::Yes)) {
             activate_tab(*tab);
             return;
         }
@@ -1997,7 +2068,8 @@ void BrowserWindow::report_window_to_hub(Optional<u64> moved_view_id)
     report.view_ids.ensure_capacity(count);
     for (size_t i = 0; i < count; ++i) {
         auto* tab = tab_for_page(adw_tab_view_get_nth_page(m_tab_view, static_cast<int>(i)));
-        auto view_id = tab ? tab->view().view_id() : 0;
+        auto* view = tab ? tab->loaded_view() : nullptr;
+        auto view_id = view ? view->view_id() : 0;
         report.view_ids.unchecked_append(view_id != 0 ? Optional<u64> { view_id } : Optional<u64> {});
     }
     if (auto* selected = adw_tab_view_get_selected_page(m_tab_view)) {
@@ -2057,7 +2129,7 @@ void BrowserWindow::build_tab_menu()
     g_object_unref(menu);
 
     g_signal_connect_swapped(m_tab_view, "indicator-activated", G_CALLBACK(+[](BrowserWindow* self, AdwTabPage* page) {
-        if (auto* tab = self->tab_for_page(page))
+        if (auto* tab = self->tab_for_page(page); tab && tab->is_loaded())
             tab->view().toggle_page_mute_state();
     }),
         this);
@@ -2079,13 +2151,15 @@ void BrowserWindow::update_tab_menu_actions(AdwTabPage* page)
     };
     auto* tab = tab_for_page(page);
     auto pinned = adw_tab_page_get_pinned(page) != FALSE;
-    auto muted = tab && tab->view().page_mute_state() == Web::HTML::MuteState::Muted;
+    // NB: A tab that waits to load plays nothing, so there is nothing to mute.
+    auto* view = tab ? tab->loaded_view() : nullptr;
+    auto muted = view && view->page_mute_state() == Web::HTML::MuteState::Muted;
     auto position = adw_tab_view_get_page_position(m_tab_view, page);
     auto count = adw_tab_view_get_n_pages(m_tab_view);
     set_enabled("tab-pin", !pinned);
     set_enabled("tab-unpin", pinned);
-    set_enabled("tab-mute", tab && !muted);
-    set_enabled("tab-unmute", tab && muted);
+    set_enabled("tab-mute", view && !muted);
+    set_enabled("tab-unmute", view && muted);
     set_enabled("tab-close-left", position > adw_tab_view_get_n_pinned_pages(m_tab_view));
     set_enabled("tab-close-right", position < count - 1);
     set_enabled("tab-close-others", count > 1);
@@ -2186,11 +2260,16 @@ Tab* BrowserWindow::tab_for_menu() const
 
 void BrowserWindow::duplicate_tab(Tab& source)
 {
-    auto history = source.view().session_history_snapshot();
-    auto url = source.view().url();
+    // NB: A tab that waits to load has its history in the session store, and stays as it is.
+    Optional<WebView::SessionHistorySnapshot> history;
+    if (auto* view = source.loaded_view())
+        history = view->session_history_snapshot();
+    else if (auto tab_id = source.session_tab_id(); tab_id.has_value())
+        history = session().load_tab_history(*tab_id);
+    auto url = source.url();
     auto position = adw_tab_view_get_page_position(m_tab_view, source.page()) + 1;
     auto& duplicate = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), Web::HTML::ActivateTab::Yes, url, position);
-    if (duplicate.view().restore_session_history_from_snapshot(move(history)).is_error())
+    if (!history.has_value() || duplicate.view().restore_session_history_from_snapshot(history.release_value()).is_error())
         duplicate.view().load(url);
 }
 

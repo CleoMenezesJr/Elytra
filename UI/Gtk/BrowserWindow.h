@@ -118,6 +118,9 @@ public:
     // The tab's search found these matches, which the find bar shows while the tab is the current one.
     void find_in_page_result_changed(Tab&);
     bool is_current_tab(Tab const& tab) const { return current_tab() == &tab; }
+    // Whether the window does something with the tab, such as searching it or showing it full screen, which the tab
+    // would stop doing if it were discarded.
+    bool tab_is_busy(Tab const&) const;
 
     // A page asks to fill the screen, or to stop. Only the tab on display may.
     void enter_page_fullscreen(Tab&);

@@ -9,6 +9,7 @@
 
 #include <AK/kmalloc.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/OwnPtr.h>
 #include <AK/Utf16String.h>
 #include <UI/Gtk/PasskeyPrompt.h>
 #include <UI/Gtk/WebContentView.h>
@@ -19,6 +20,19 @@ namespace Ladybird {
 
 class BrowserWindow;
 
+// A tab that waits to load: one that the last run left open, or one that the Hub discarded to free memory. It has no
+// view, and so no WebContent process, until the user selects it, as in the Qt frontend.
+struct DeferredTab {
+    Optional<SessionTabId> session_tab_id;
+    URL::URL url;
+    Utf16String title;
+    // The page's favicon, as an image file such as a PNG or SVG, which the tab shows until it loads.
+    Optional<ByteBuffer> favicon_image;
+    // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
+    Optional<WebView::SessionHistorySnapshot> history;
+    Optional<u64> discarded_tab_state_id;
+};
+
 // A tab of a window: the page of the window's AdwTabView that shows one view, with the bar that tells where a hovered
 // link goes, and the dialogs the page asks the user about.
 class Tab {
@@ -26,10 +40,29 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     Tab(BrowserWindow&, Optional<u64> hub_view_id, WebView::IsPrivate);
+    Tab(BrowserWindow&, DeferredTab, WebView::IsPrivate);
     ~Tab();
 
-    WebContentView& view() { return *m_view; }
-    WebContentView const& view() const { return *m_view; }
+    // The tab's view, which a tab that waits to load gets now. Code that goes over every tab asks for the view only of
+    // a tab that has loaded, as it would otherwise load them all.
+    WebContentView& view()
+    {
+        ensure_loaded();
+        return *m_view;
+    }
+    WebContentView const& view() const { return const_cast<Tab&>(*this).view(); }
+    WebContentView* loaded_view() const { return m_view.ptr(); }
+    bool is_loaded() const { return m_view != nullptr; }
+    void ensure_loaded();
+
+    // The Hub asks to discard a tab that the user hasn't looked at in a while, or when memory runs low. The tab then
+    // lets its view go, and waits to load again. It stays if the user would lose something, which is up to the Hub too.
+    void discard();
+
+    URL::URL url() const;
+    Optional<SessionTabId> session_tab_id() const;
+    void set_session_tab_id(SessionTabId);
+    void clear_session_tab_id();
 
     // The tab's content, which the window puts in a page of its AdwTabView.
     GtkWidget* widget() const { return m_overlay; }
@@ -57,7 +90,12 @@ public:
     void clear_find_result() { m_find_result = {}; }
 
 private:
+    void create_view(Optional<u64> hub_view_id);
     void set_up_view_callbacks();
+    void apply_favicon_image(ByteBuffer const&);
+    // Lets go of what the view holds on the tab's side, the prompts and popovers that the view's widget parents, as the
+    // view goes, for good or because the tab is discarded.
+    void release_view_ui();
     void set_hovered_link(Optional<URL::URL const&>);
 
     void present_dialog(AdwAlertDialog*);
@@ -86,7 +124,9 @@ private:
     void close_paste_confirmation(bool answer);
 
     BrowserWindow& m_window;
-    NonnullOwnPtr<WebContentView> m_view;
+    WebView::IsPrivate m_is_private;
+    OwnPtr<WebContentView> m_view;
+    Optional<DeferredTab> m_deferred_tab;
 
     GtkWidget* m_overlay { nullptr };
     GtkWidget* m_link_label { nullptr };
