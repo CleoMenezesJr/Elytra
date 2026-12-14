@@ -10,6 +10,7 @@
 #include <LibWebView/GeolocationProviderPortal.h>
 #include <UI/Gtk/Application.h>
 #include <UI/Gtk/BrowserWindow.h>
+#include <UI/Gtk/Extensions.h>
 #include <UI/Qt/HubConnection.h>
 
 #include <unistd.h>
@@ -34,7 +35,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         return *exit_status;
 
     // NB: A request for a regular tab can arrive while a private window is active.
-    app->on_new_tab = [&](auto const& urls) {
+    app->on_new_tab = [&](auto const& requested_urls) {
+        // NB: An extension package opened with the browser is installed, not shown, and a request for nothing else
+        //     opens no tab.
+        auto urls = Ladybird::Extensions::take_out_packages(requested_urls);
+        Ladybird::Extensions::install_taken_out_packages();
+        if (urls.is_empty() && !requested_urls.is_empty()) {
+            if (auto* window = app->active_window())
+                window->present();
+            return;
+        }
         auto* window = app->non_private_window();
         if (!window) {
             app->new_window(urls);
@@ -45,32 +55,37 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         window->present();
     };
 
-    app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private) {
+    app->on_new_window = [&](auto const& requested_urls, WebView::IsPrivate is_private) {
+        auto urls = Ladybird::Extensions::take_out_packages(requested_urls);
+        Ladybird::Extensions::install_taken_out_packages();
         app->new_window(urls, is_private);
     };
 
     auto const& browser_options = Ladybird::Application::browser_options();
+    auto startup_urls = Ladybird::Extensions::take_out_packages(browser_options.urls);
+    auto asked_for_pages = !startup_urls.is_empty();
     // FIXME: On a private launch, bring back the regular session once the user opens a regular window.
     auto* restored_window = app->restore_previous_session();
 
     if (browser_options.new_window == WebView::NewWindow::Private) {
-        app->new_window(browser_options.urls, WebView::IsPrivate::Yes);
+        app->new_window(startup_urls, WebView::IsPrivate::Yes);
     } else if (restored_window) {
         // A whole restored session replaces the usual startup tab, so only the URLs the user passed open with it.
         // With only pinned tabs restored, the usual startup tabs open after them. A restart passes on the URLs that the
         // browser was started with, which are among the restored tabs already.
         auto follows_restart = Ladybird::Application::session_store(WebView::IsPrivate::No).follows_restart();
         auto restored_everything = app->launch_restore_policy() == Ladybird::SessionLaunchPolicy::Everything;
-        if (!follows_restart && (!restored_everything || !browser_options.raw_urls.is_empty()))
-            app->open_startup_tabs(*restored_window, browser_options.urls);
+        if (!follows_restart && (!restored_everything || asked_for_pages))
+            app->open_startup_tabs(*restored_window, startup_urls);
     } else {
-        app->new_window(browser_options.urls);
+        app->new_window(startup_urls);
     }
     // FIXME: After a crash, offer to restore the tabs that it closed, as the Qt frontend does.
 
     // NB: Messages to the Hub arrive in order, so this comes after whatever these windows have asked to show.
     if (auto* hub = Ladybird::HubConnection::the_if_connected())
         hub->async_ui_did_start();
+    Ladybird::Extensions::install_taken_out_packages();
 
     auto exit_status = TRY(app->execute());
     app = nullptr;

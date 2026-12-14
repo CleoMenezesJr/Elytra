@@ -163,6 +163,34 @@ void show_install_prompt(Hub::ExtensionInstallPrompt const& prompt, GtkWidget* p
         reinterpret_cast<gpointer>(static_cast<uintptr_t>(prompt.request_id)));
 }
 
+static Vector<ByteString> s_packages_to_install;
+
+Vector<URL::URL> take_out_packages(Vector<URL::URL> const& urls)
+{
+    Vector<URL::URL> rest;
+    for (auto const& url : urls) {
+        if (url.scheme() == "file"sv) {
+            auto path = URL::percent_decode(url.serialize_path());
+            if (path.ends_with(".xpi"sv, CaseSensitivity::CaseInsensitive)) {
+                s_packages_to_install.append(path);
+                continue;
+            }
+        }
+        rest.append(url);
+    }
+    return rest;
+}
+
+void install_taken_out_packages()
+{
+    auto* hub = HubConnection::the_if_connected();
+    for (auto& path : s_packages_to_install) {
+        if (hub)
+            hub->async_install_extension_from_file(path);
+    }
+    s_packages_to_install.clear();
+}
+
 void choose_file_to_install(GtkWindow* parent)
 {
     auto* dialog = gtk_file_dialog_new();

@@ -12,7 +12,7 @@ Type=Application
 Categories=Network;WebBrowser;GNOME;GTK;
 Keywords=web;browser;internet;
 StartupNotify=true
-MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;application/x-xpinstall;
 Actions=new-window;new-private-window;
 
 [Desktop Action new-window]
