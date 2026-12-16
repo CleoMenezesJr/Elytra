@@ -118,7 +118,9 @@ WebContentView::WebContentView(Optional<u64> hub_view_id, WebView::IsPrivate is_
         show_validation_message(position, message);
     };
 
-    on_request_select_dropdown = [this](u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) {
+    // NB: The options show in a menu of the system's, in the system's font, as the GNOME HIG has menus. The font size
+    //     of the select is the page's look, which the Qt frontend copies into its own menu.
+    on_request_select_dropdown = [this](u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, float, Vector<Web::HTML::SelectItem> items) {
         show_select_dropdown(request_id, content_position, minimum_width, items);
     };
 
