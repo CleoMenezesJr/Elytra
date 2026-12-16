@@ -39,6 +39,7 @@ private:
     virtual void bookmarks_changed() override;
 
     void rebuild();
+    static void open_in_new_tab_on_middle_click(GtkWidget* button);
 
     GtkWidget* m_revealer { nullptr };
     GtkWidget* m_box { nullptr };

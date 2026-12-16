@@ -547,6 +547,20 @@ void BrowserWindow::add_actions()
         this);
     g_action_map_add_action(G_ACTION_MAP(m_actions), G_ACTION(open_url_action));
     g_object_unref(open_url_action);
+
+    for (auto activate_tab : { Web::HTML::ActivateTab::Yes, Web::HTML::ActivateTab::No }) {
+        auto* action = g_simple_action_new(activate_tab == Web::HTML::ActivateTab::Yes ? "open-url-in-new-tab" : "open-url-in-background-tab", G_VARIANT_TYPE_STRING);
+        g_signal_connect(action, "activate", G_CALLBACK(+[](GSimpleAction* action, GVariant* parameter, gpointer data) {
+            auto* self = static_cast<BrowserWindow*>(data);
+            auto const* text = g_variant_get_string(parameter, nullptr);
+            auto in_background = !strcmp(g_action_get_name(G_ACTION(action)), "open-url-in-background-tab");
+            if (auto url = URL::Parser::basic_parse(StringView { text, strlen(text) }); url.has_value())
+                self->new_tab_from_url(*url, in_background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes);
+        }),
+            this);
+        g_action_map_add_action(G_ACTION_MAP(m_actions), G_ACTION(action));
+        g_object_unref(action);
+    }
     g_object_unref(toggle_tab_sidebar_action);
 
     // NB: The tab layout, and whether the sidebar is a column of icons, are the browser's settings, which every window

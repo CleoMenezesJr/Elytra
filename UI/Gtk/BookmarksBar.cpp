@@ -122,10 +122,35 @@ void BookmarksBar::rebuild()
             gtk_actionable_set_action_name(GTK_ACTIONABLE(button), "win.open-url");
             gtk_actionable_set_action_target_value(GTK_ACTIONABLE(button), g_variant_new_string(item.bookmark().url.to_byte_string().characters()));
             gtk_widget_set_tooltip_text(button, item.bookmark().url.to_byte_string().characters());
+            open_in_new_tab_on_middle_click(button);
         }
         gtk_widget_add_css_class(button, "flat");
         gtk_box_append(GTK_BOX(m_box), button);
     }
+}
+
+// NB: A middle click, or a click with Ctrl, opens the bookmark in a new tab of the window whose bar it is, as in other
+//     browsers, and Shift leaves the tab behind the current one. The window is the bar's, which a middle click may
+//     reach without making it the active window.
+void BookmarksBar::open_in_new_tab_on_middle_click(GtkWidget* button)
+{
+    auto* gesture = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), 0);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(gesture), GTK_PHASE_CAPTURE);
+    g_signal_connect(gesture, "pressed", G_CALLBACK(+[](GtkGestureClick* gesture, int, double, double, gpointer) {
+        auto mouse_button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
+        auto modifiers = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
+        auto with_control = (modifiers & GDK_CONTROL_MASK) != 0;
+        if (mouse_button != GDK_BUTTON_MIDDLE && !(mouse_button == GDK_BUTTON_PRIMARY && with_control))
+            return;
+        gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+        auto* button = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+        auto* target = gtk_actionable_get_action_target_value(GTK_ACTIONABLE(button));
+        auto in_background = (modifiers & GDK_SHIFT_MASK) != 0;
+        gtk_widget_activate_action_variant(button, in_background ? "win.open-url-in-background-tab" : "win.open-url-in-new-tab", target);
+    }),
+        nullptr);
+    gtk_widget_add_controller(button, GTK_EVENT_CONTROLLER(gesture));
 }
 
 void BookmarksBar::set_shows_new_tab_page(bool shows_new_tab_page)
