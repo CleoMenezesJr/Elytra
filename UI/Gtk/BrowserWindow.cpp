@@ -1376,6 +1376,12 @@ void BrowserWindow::build_tab_sidebar(GtkWidget* content)
     gtk_widget_set_margin_bottom(m_sidebar_location_bar, 6);
     gtk_widget_set_visible(m_sidebar_location_bar, FALSE);
     m_sidebar_toolbar_view = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
+    // NB: A sidebar at the end of the window takes the window's buttons there from the page's header bar, as in a split
+    //     view of libadwaita, so it has a header bar of its own to show them.
+    m_sidebar_header_bar = adw_header_bar_new();
+    adw_header_bar_set_show_title(ADW_HEADER_BAR(m_sidebar_header_bar), FALSE);
+    gtk_widget_set_visible(m_sidebar_header_bar, FALSE);
+    adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_header_bar);
     adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_location_bar);
     adw_toolbar_view_set_content(m_sidebar_toolbar_view, m_tab_sidebar);
     // NB: With everything in the sidebar, the bookmarks bar would be the only bar left above the page. So the bookmarks
@@ -1511,7 +1517,10 @@ void BrowserWindow::sync_tab_sidebar()
     // NB: The settings may leave out the button that collapses the sidebar, which F9 and the menu still do.
     gtk_widget_set_visible(m_collapse_sidebar_button, shown && ApplicationCore::settings().appearance().show_sidebar_button);
     // NB: A sidebar of icons leaves the header bar across the top of the window, as in the Qt frontend.
-    set_toolbar_in_sidebar(shown && !overlaid && settings.everything_in_sidebar && !icons_only);
+    auto toolbar_in_sidebar = shown && !overlaid && settings.everything_in_sidebar && !icons_only;
+    set_toolbar_in_sidebar(toolbar_in_sidebar);
+    auto sidebar_at_end = adw_overlay_split_view_get_sidebar_position(m_tab_split_view) == GTK_PACK_END;
+    gtk_widget_set_visible(m_sidebar_header_bar, shown && !overlaid && !toolbar_in_sidebar && sidebar_at_end);
     // NB: The sidebar has its own button for a new tab.
     gtk_widget_set_visible(m_new_tab_button, !shown);
 }

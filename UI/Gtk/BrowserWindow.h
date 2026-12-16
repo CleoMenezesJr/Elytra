@@ -230,6 +230,7 @@ private:
     AdwToolbarView* m_sidebar_toolbar_view { nullptr };
     GtkWidget* m_sidebar_location_bar { nullptr };
     GtkWidget* m_sidebar_bottom_bar { nullptr };
+    GtkWidget* m_sidebar_header_bar { nullptr };
     bool m_toolbar_is_in_sidebar { false };
     AdwAnimation* m_tab_sidebar_width_animation { nullptr };
     // The widths that the sidebar keeps between once it has grown or shrunk.
