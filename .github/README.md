@@ -40,8 +40,8 @@ flatpak remote-delete --user elytra
 
 ## What's here
 
-This repository is Ladybird with one more frontend, in `UI/Gtk`. Everything else comes from upstream, and the branch is
-rebased on it often. The parts of the interface copied from GNOME Web are listed in `UI/Gtk/Epiphany/README.md`.
+This repository is Ladybird with one more frontend, in `UI/Gtk`. Everything else comes from upstream, and the branch
+merges it often. The parts of the interface copied from GNOME Web are listed in `UI/Gtk/Epiphany/README.md`.
 
 ## Building
 
