@@ -79,6 +79,7 @@ Hub::UIInfo ApplicationCore::current_ui_info() const
     info.supports_system_menu_bar = supports_system_menu_bar();
     info.supports_vertical_tabs = supports_vertical_tabs();
     info.supports_color_themes = supports_color_themes();
+    info.supports_horizontal_tab_min_width = supports_horizontal_tab_min_width();
     info.supports_private_browsing_windows = supports_private_browsing_windows();
     info.supports_client_side_window_decorations = supports_client_side_window_decorations();
     info.reports_scroll_momentum = platform_reports_scroll_momentum();

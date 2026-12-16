@@ -87,6 +87,8 @@ private:
     virtual bool supports_vertical_tabs() const override { return true; }
     // NB: GNOME's accent color colors the interface and the pages, so the browser's own themes have no place.
     virtual bool supports_color_themes() const override { return false; }
+    // NB: AdwTabBar sizes its tabs itself, and lets them shrink only so far before it scrolls them.
+    virtual bool supports_horizontal_tab_min_width() const override { return false; }
     virtual bool supports_private_browsing_windows() const override { return true; }
     // NB: libadwaita always draws the window's own decorations, so there is nothing for the user to choose.
     virtual bool supports_client_side_window_decorations() const override { return false; }

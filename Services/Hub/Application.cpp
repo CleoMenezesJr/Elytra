@@ -783,6 +783,15 @@ bool Application::supports_color_themes() const
     return WebView::Application::supports_color_themes();
 }
 
+bool Application::supports_horizontal_tab_min_width() const
+{
+    if (m_host)
+        return m_host->supports_horizontal_tab_min_width();
+    if (auto const* info = ui_info())
+        return info->supports_horizontal_tab_min_width;
+    return WebView::Application::supports_horizontal_tab_min_width();
+}
+
 bool Application::supports_vertical_tabs() const
 {
     if (m_host)

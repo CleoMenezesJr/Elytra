@@ -9,10 +9,14 @@ const discardHiddenTabsAfter = document.querySelector("#discard-hidden-tabs-afte
 const tabProcesses = document.querySelector("#tab-processes");
 
 let TAB_SETTINGS = {};
+let SUPPORTS_HORIZONTAL_TAB_MIN_WIDTH = true;
 
 const updateVerticalTabsDependentSettings = () => {
     const verticalTabsEnabled = !!TAB_SETTINGS.verticalTabsEnabled && !tabLayoutGroup.classList.contains("hidden");
-    horizontalTabMinWidthPreset.parentElement.classList.toggle("hidden", verticalTabsEnabled);
+    horizontalTabMinWidthPreset.parentElement.classList.toggle(
+        "hidden",
+        verticalTabsEnabled || !SUPPORTS_HORIZONTAL_TAB_MIN_WIDTH
+    );
     verticalTabsExpandOnHover.parentElement.classList.toggle("hidden", !verticalTabsEnabled);
     showSidebarButtonGroup.classList.toggle("hidden", !verticalTabsEnabled);
     // With everything in the sidebar, the sidebar is always on the left.
@@ -29,6 +33,7 @@ const updateVerticalTabsDependentSettings = () => {
 const loadFeatures = features => {
     // Without vertical tabs, there is no choice of tab layout to make.
     tabLayoutGroup.classList.toggle("hidden", !features?.verticalTabs);
+    SUPPORTS_HORIZONTAL_TAB_MIN_WIDTH = features?.horizontalTabMinWidth !== false;
     updateVerticalTabsDependentSettings();
 };
 

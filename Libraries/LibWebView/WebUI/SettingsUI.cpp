@@ -250,6 +250,7 @@ void SettingsUI::load_features()
     features.set("primaryPaste"_string, application.supports_clipboard_type(Application::ClipboardType::Selection));
     features.set("verticalTabs"_string, application.supports_vertical_tabs());
     features.set("colorThemes"_string, application.supports_color_themes());
+    features.set("horizontalTabMinWidth"_string, application.supports_horizontal_tab_min_width());
     features.set("geolocation"_string, Core::GeolocationProvider::is_available());
 
     async_send_message("loadFeatures"sv, move(features));
