@@ -13,6 +13,8 @@
 #include <UI/Gtk/Bookmarks.h>
 #include <LibURL/Parser.h>
 #include <UI/Gtk/BrowserWindow.h>
+#include <UI/Gtk/ContextMenu.h>
+#include <UI/Gtk/MenuBuilder.h>
 #include <UI/Gtk/Shortcuts.h>
 #include <UI/Gtk/SiteSecurityDialog.h>
 #include <UI/Gtk/DebugMenu.h>
@@ -2026,16 +2028,72 @@ void BrowserWindow::update_extensions_button()
             gtk_widget_add_css_class(badge, "numeric");
             gtk_box_append(GTK_BOX(box), badge);
         }
+        gtk_box_append(GTK_BOX(box), build_extension_menu_button(action.extension_id));
 
         auto* row = gtk_list_box_row_new();
         gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
+        // NB: A disabled action still offers its menu, with the options page and the page that manages extensions, so
+        //     only the row's activation is off, and its content shows as dimmed.
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), state.enabled);
-        gtk_widget_set_sensitive(row, state.enabled);
+        if (!state.enabled) {
+            gtk_widget_add_css_class(image, "dim-label");
+            gtk_widget_add_css_class(title, "dim-label");
+        }
         if (!state.title.is_empty())
             gtk_widget_set_tooltip_text(row, state.title.to_byte_string().characters());
         g_object_set_data_full(G_OBJECT(row), "extension-id", g_strdup(action.extension_id.to_byte_string().characters()), g_free);
         gtk_list_box_append(GTK_LIST_BOX(m_extensions_list), row);
     }
+}
+
+// NB: Each extension has a menu of its own, behind a button at the end of its row, as the GNOME HIG has a row show
+//     what more it offers: the options page of the extension, the page that manages extensions, and the items that the
+//     extension made for the menu of its button, which come last as in other browsers.
+GtkWidget* BrowserWindow::build_extension_menu_button(String const& extension_id)
+{
+    auto* button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), "view-more-symbolic");
+    gtk_widget_set_tooltip_text(button, "More Options");
+    gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(button, "flat");
+    g_object_set_data_full(G_OBJECT(button), "extension-id", g_strdup(extension_id.to_byte_string().characters()), g_free);
+    gtk_menu_button_set_create_popup_func(GTK_MENU_BUTTON(button), [](GtkMenuButton* button, gpointer data) {
+        auto* self = static_cast<BrowserWindow*>(data);
+        auto const* id = static_cast<char const*>(g_object_get_data(G_OBJECT(button), "extension-id"));
+        auto extension_id = MUST(String::from_utf8(StringView { id, strlen(id) }));
+        auto* tab = self->current_tab();
+        auto view_id = tab && tab->is_loaded() ? Optional<u64> { tab->view().view_id() } : Optional<u64> {};
+
+        auto close_menus = [self] { gtk_menu_button_popdown(GTK_MENU_BUTTON(self->m_extensions_button)); };
+        MenuBuilder menu { "extension"sv };
+        auto action = Extensions::action_for(extension_id);
+        if (action.has_value() && action->has_options_page && view_id.has_value()) {
+            menu.add_item("_Options"sv, [view_id = *view_id, extension_id, close_menus] {
+                close_menus();
+                if (auto* hub = HubConnection::the_if_connected())
+                    hub->async_open_extension_options_page(view_id, extension_id);
+            });
+        }
+        menu.add_item("_Manage Extensions"sv, [self, close_menus] {
+            close_menus();
+            self->open_internal_page("about:extensions"sv);
+        });
+        if (view_id.has_value()) {
+            if (auto* hub = HubConnection::the_if_connected()) {
+                auto extension_menus = hub->extension_button_menu_items(*view_id, extension_id);
+                add_extension_menu_items(menu, *view_id, extension_menus);
+            }
+        }
+
+        auto* model = menu.take_menu();
+        auto* actions = menu.take_actions();
+        gtk_menu_button_set_menu_model(button, model);
+        gtk_widget_insert_action_group(GTK_WIDGET(button), "extension", actions);
+        g_object_unref(model);
+        g_object_unref(actions);
+    },
+        this, nullptr);
+    return button;
 }
 
 static int popup_dimension(int size, int maximum)

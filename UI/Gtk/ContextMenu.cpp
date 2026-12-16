@@ -369,9 +369,9 @@ static void build_menu_for_request(MenuBuilder& menu, WebContentView& view, Cont
 
 // NB: The items of extensions come last, each extension's in a section of its own, named for it once it has more than
 //     one. A GtkPopoverMenu that runs actions has no submenus, so the items of a submenu come in order in the section.
-static void add_extension_items(MenuBuilder& menu, u64 view_id, ContextMenuRequest const& request)
+void add_extension_menu_items(MenuBuilder& menu, u64 view_id, Vector<WebView::ExtensionMenu> const& extension_menus)
 {
-    for (auto const& extension_menu : request.extension_menus) {
+    for (auto const& extension_menu : extension_menus) {
         auto const& items = extension_menu.items;
         size_t top_level_count = 0;
         for (auto const& item : items)
@@ -387,10 +387,12 @@ static void add_extension_items(MenuBuilder& menu, u64 view_id, ContextMenuReque
                 if (auto* hub = HubConnection::the_if_connected())
                     hub->async_view_click_extension_menu_item(view_id, item_id);
             };
+            // NB: The titles are the extension's text, in which an underscore must not become a mnemonic.
+            auto title = item.title.to_byte_string().replace("_"sv, "__"sv, ReplaceMode::All);
             if (item.type.is_one_of("checkbox"sv, "radio"sv))
-                menu.add_check_item(item.title, item.checked, move(click), item.enabled);
+                menu.add_check_item(title, item.checked, move(click), item.enabled);
             else
-                menu.add_item(item.title, move(click), item.enabled);
+                menu.add_item(title, move(click), item.enabled);
         }
     }
 }
@@ -398,7 +400,7 @@ static void add_extension_items(MenuBuilder& menu, u64 view_id, ContextMenuReque
 void build_context_menu(MenuBuilder& menu, WebContentView& view, ContextMenuRequest const& request)
 {
     build_menu_for_request(menu, view, request);
-    add_extension_items(menu, view.view_id(), request);
+    add_extension_menu_items(menu, view.view_id(), request.extension_menus);
 }
 
 }

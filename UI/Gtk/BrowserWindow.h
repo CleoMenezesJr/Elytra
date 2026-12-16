@@ -186,6 +186,7 @@ private:
     static constexpr guint toolbar_fade_duration_ms = 200;
 
     void build_extensions_button();
+    GtkWidget* build_extension_menu_button(String const& extension_id);
     void dismiss_extension_popup();
 
     void build_find_bar(GtkWidget* toolbar_view);

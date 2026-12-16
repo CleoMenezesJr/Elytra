@@ -17,4 +17,8 @@ class WebContentView;
 // some media.
 void build_context_menu(MenuBuilder&, WebContentView&, WebView::ContextMenuRequest const&);
 
+// Adds the items that extensions made for a menu, each extension's in a section of its own, as the page's context menu
+// and the menu of an extension in the extensions menu show them.
+void add_extension_menu_items(MenuBuilder&, u64 view_id, Vector<WebView::ExtensionMenu> const&);
+
 }
