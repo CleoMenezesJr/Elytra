@@ -345,12 +345,32 @@ impl ArrayPrototype {
             if spreadable {
                 assert!(arg.is_object());
                 let obj = arg.as_object();
-                let mut k: u64 = 0;
                 let length = length_of_array_like(vm, &obj)?;
 
                 if (n + length) as f64 > MAX_ARRAY_LIKE_INDEX {
                     return vm.throw_completion(ErrorKind::TypeError, ErrorType::ArrayMaxSize, &[]);
                 }
+
+                // Even when another argument needs the general path, a packed Array has only own data
+                // properties to copy. Recheck the result here, after any spreadability and length getters:
+                // a species constructor can expose it to those getters, or return an input itself.
+                if n + length <= u64::from(u32::MAX)
+                    && let Some(source) = obj.downcast::<Array>()
+                    && source.is_simple_packed_array()
+                    && let Some(result) = fast_array_species_result(new_array)
+                    && result != source
+                    && u64::from(result.indexed_array_like_size()) == n
+                    && matches!(
+                        result.indexed_storage_kind(),
+                        IndexedStorageKind::None | IndexedStorageKind::Packed
+                    )
+                {
+                    result.indexed_append_packed_elements_of(&source);
+                    n += length;
+                    return Ok(());
+                }
+
+                let mut k: u64 = 0;
                 while k < length {
                     let k_exists = obj.has_property(vm, &property_key(k))?;
                     if k_exists {
@@ -1097,6 +1117,19 @@ impl ArrayPrototype {
 
         // 6. Let itemCount be the number of elements in sortedList.
         let item_count = sorted_list.len() as u64;
+
+        // A comparator can change the receiver, so check the current storage before
+        // writing back. Every target must still be a writable own data property.
+        if item_count == length
+            && let Some(array) = object.downcast::<Array>()
+            && array.is_simple_packed_array()
+            && u64::from(array.indexed_packed_elements_span_size()) == length
+        {
+            for (index, value) in sorted_list.values().iter().enumerate() {
+                array.set_packed_indexed_element(index as u32, *value);
+            }
+            return Ok(Value::from_object(object));
+        }
 
         // 7. Let j be 0.
         let mut j: u64 = 0;
@@ -1926,6 +1959,7 @@ fn can_use_holey_shift_fast_path(array: &Array) -> bool {
 fn fast_array_species_result(object: Gc<Object>) -> Option<Gc<Array>> {
     let array = object.downcast::<Array>()?;
     if array.is_proxy_target()
+        || array.may_interfere_with_indexed_property_access()
         || array.indexed_storage_kind() == IndexedStorageKind::Dictionary
         || !array.default_prototype_chain_intact()
         || !array.extensible()
@@ -2003,66 +2037,80 @@ pub fn array_merge_sort(
     compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
     arr_to_sort: &MarkedVec<'_, Value>,
 ) -> ThrowCompletionOr<()> {
-    // FIXME: it would probably be better to switch to insertion sort for small arrays for
-    // better performance
     let size = arr_to_sort.len();
-    if size <= 1 {
+    if size < 2 {
         return Ok(());
     }
 
-    let left = MarkedVec::with_capacity(vm, size / 2);
-    let right = MarkedVec::with_capacity(vm, size / 2 + (size & 1));
-
-    for i in 0..size {
-        let value = arr_to_sort.get(i).expect("i is below the size");
-        if i < size / 2 {
-            left.push(value);
-        } else {
-            right.push(value);
+    // A sorted collection often gets sorted again after an insertion. Find the first run
+    // before allocating scratch space. Only reverse a strictly descending run, so elements
+    // that compare equal stay in their original order.
+    let mut sorted_prefix = 2;
+    {
+        let values = arr_to_sort.values();
+        let descending = compare_func(values[1], values[0])? < 0.0;
+        while sorted_prefix < size {
+            let less = compare_func(values[sorted_prefix], values[sorted_prefix - 1])? < 0.0;
+            if less != descending {
+                break;
+            }
+            sorted_prefix += 1;
+        }
+        drop(values);
+        if descending {
+            arr_to_sort.values_mut()[..sorted_prefix].reverse();
         }
     }
+    if sorted_prefix == size {
+        return Ok(());
+    }
 
-    array_merge_sort(vm, compare_func, &left)?;
-    array_merge_sort(vm, compare_func, &right)?;
+    // Both buffers start with the same values, so single-element runs are already in place in either one.
+    // Keep both rooted since comparison can run arbitrary JavaScript and collect garbage.
+    let scratch = MarkedVec::new(vm);
+    scratch.extend_from_slice(&arr_to_sort.values());
+    merge_sort_range(&scratch, arr_to_sort, 0, size, sorted_prefix, compare_func)
+}
 
-    // NB: Every element is written back in order, so this overwrites arr_to_sort in place; a throwing comparison leaves
-    //     it half merged.
-    let mut sorted_count = 0;
-    let mut append = |value: Value| {
-        arr_to_sort.set(sorted_count, value);
-        sorted_count += 1;
+fn merge_sort_range(
+    source: &MarkedVec<'_, Value>,
+    destination: &MarkedVec<'_, Value>,
+    start: usize,
+    end: usize,
+    sorted_prefix: usize,
+    compare: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
+) -> ThrowCompletionOr<()> {
+    // Swap the buffers at each level so the sorted halves are ready to merge without copying them back.
+    let middle = start + (end - start) / 2;
+    if middle - start > 1 && middle > sorted_prefix {
+        merge_sort_range(destination, source, start, middle, sorted_prefix, compare)?;
+    }
+    if end - middle > 1 {
+        merge_sort_range(destination, source, middle, end, sorted_prefix, compare)?;
+    }
+
+    let values = source.values();
+    let mut left = start;
+    let mut right = middle;
+    let mut out = start;
+    while left < middle && right < end {
+        // INTEROP: Pass the later element first and keep the earlier one first unless it compares below it.
+        //          Server-rendered pages depend on comparators such as () => 1 preserving the original order.
+        if compare(values[right], values[left])? < 0.0 {
+            destination.set(out, values[right]);
+            right += 1;
+        } else {
+            destination.set(out, values[left]);
+            left += 1;
+        }
+        out += 1;
+    }
+
+    let rest = if left < middle {
+        &values[left..middle]
+    } else {
+        &values[right..end]
     };
-
-    let mut left_index = 0;
-    let mut right_index = 0;
-
-    while left_index < left.len() && right_index < right.len() {
-        let x = left.get(left_index).expect("the index is below the size");
-        let y = right.get(right_index).expect("the index is below the size");
-
-        // INTEROP: The later element is passed as the first argument, and the earlier one stays first unless it compares
-        //          below it. Most other engines do the same, and server rendered pages depend on it when they sort with
-        //          an inconsistent comparator such as `() => 1`, which then has to leave the order unchanged.
-        let comparison_result = compare_func(y, x)?;
-
-        if comparison_result < 0.0 {
-            append(y);
-            right_index += 1;
-        } else {
-            append(x);
-            left_index += 1;
-        }
-    }
-
-    while left_index < left.len() {
-        append(left.get(left_index).expect("the index is below the size"));
-        left_index += 1;
-    }
-
-    while right_index < right.len() {
-        append(right.get(right_index).expect("the index is below the size"));
-        right_index += 1;
-    }
-
+    destination.values_mut()[out..end].copy_from_slice(rest);
     Ok(())
 }

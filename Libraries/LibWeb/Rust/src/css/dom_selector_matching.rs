@@ -28,16 +28,19 @@ use crate::dom::child_index::child_index;
 use crate::dom::child_index::child_index_from_end;
 use crate::dom::element::Element;
 use crate::dom::element_core::Attribute;
+use crate::dom::language;
 use crate::dom::node::Node;
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodeType;
+use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::FlyStringField;
+use crate::dom::strings::StringField;
+use crate::html::custom_states;
 use crate::stage::MainThread;
 
 use smallvec::SmallVec;
 
 use super::css_tokenizer::TokenizerInput;
-use super::ffi_support::FfiUtf16View;
 use super::selector::RustSelector;
 use super::selector::SimpleSelector;
 use super::style::fast_hash::FastMap as HashMap;
@@ -61,16 +64,10 @@ pub struct FfiDomSelectorCallbacks {
     pub synchronize_style_attribute: unsafe extern "C" fn(element: &NodeCell),
     /// The bit of the DOM's filter of the attribute names and classes in a subtree for a name.
     pub name_filter_bit: unsafe extern "C" fn(local_name: usize) -> u64,
-    /// Whether the element is in a state, by the state's `StateFact` value.
-    pub matches_state: unsafe extern "C" fn(element: &NodeCell, state: u8) -> bool,
-    /// The element's resolved language tag, or an empty view when it has none. Only valid until the next callback, which
-    /// the caller ensures, as no Rust lifetime names that.
-    pub language: unsafe extern "C" fn(element: &NodeCell) -> FfiUtf16View<'static>,
     /// The interned identity of the element's directionality: `ltr` or `rtl`.
     pub directionality: unsafe extern "C" fn(element: &NodeCell) -> usize,
     /// The element's heading level, or zero when it is not a heading.
     pub heading_level: unsafe extern "C" fn(element: &NodeCell) -> u32,
-    pub has_custom_state: unsafe extern "C" fn(element: &NodeCell, state: usize) -> bool,
 }
 
 /// A node or null that a query names, which C++ sees as an opaque pointer: the GC plugin rejects a raw cell pointer
@@ -220,6 +217,8 @@ pub struct DomSelectorProgram {
     required_attribute_names: Box<[usize]>,
     /// The raw identity of every attribute local name the selectors compare, sorted.
     attribute_names: Box<[usize]>,
+    /// Whether the local name and first class tests cover the entire query.
+    covered_by_walk: bool,
     /// Whether matching one element can ask the same question twice, which is only worth remembering answers for.
     lone_match_repeats_questions: bool,
     /// The `:has()` argument lists whose every selector starts with a descendant combinator, which match under no
@@ -324,6 +323,28 @@ struct SubjectRequirements {
     local_name: usize,
     classes: Vec<usize>,
     attribute_names: Vec<usize>,
+}
+
+impl SubjectRequirements {
+    /// Whether next_element_in_subtree() already checks every simple selector,
+    /// provided it can compare classes case sensitively. Selector queries have
+    /// no default namespace.
+    fn covers(&self, selector: crate::css::selector::Selector<'_>) -> bool {
+        use crate::css::selector::NamespaceType;
+
+        let any_namespace = |namespace| matches!(namespace, NamespaceType::Default | NamespaceType::Any);
+        selector.left().is_none()
+            && selector
+                .first_compound()
+                .simple_selectors
+                .iter()
+                .all(|simple| match simple {
+                    SimpleSelector::Class(name) => self.classes.first() == Some(&raw_of(name.name)),
+                    SimpleSelector::TagName(name) => self.local_name != 0 && any_namespace(name.namespace_type),
+                    SimpleSelector::Universal(name) => any_namespace(name.namespace_type),
+                    _ => false,
+                })
+    }
 }
 
 /// Whether `attribute` names an attribute every element carrying it carries under that name, as the filter of names in
@@ -471,9 +492,12 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         .map(|selector| names_in_the_tree_of(selector.view()))
         .collect();
     // NB: Of several selectors, each could find its matches by another id, which the walk does better than lookups.
-    let id_lookup = match selectors.as_slice() {
-        [selector] => FfiDomIdLookup::of(selector.view(), raw_of),
-        _ => FfiDomIdLookup::NONE,
+    let (id_lookup, covered_by_walk) = match selectors.as_slice() {
+        [selector] => (
+            FfiDomIdLookup::of(selector.view(), raw_of),
+            subject.covers(selector.view()),
+        ),
+        _ => (FfiDomIdLookup::NONE, false),
     };
     // SAFETY: The caller passes zero or the raw identity of a live fly string.
     let html_namespace = (html_namespace != 0).then(|| unsafe {
@@ -497,6 +521,7 @@ pub unsafe extern "C" fn rust_dom_selector_program_create(
         lone_match_repeats_questions,
         descendant_lists: descendant_lists.into_boxed_slice(),
         id_lookup,
+        covered_by_walk,
         sources: selectors.into_boxed_slice(),
         html_namespace,
     }))
@@ -672,6 +697,7 @@ impl<'q> SelectorTree for DomTree<'q> {
 /// The live DOM as a subject of one query.
 struct DomSubject<'q> {
     dom: &'q FfiDomSelectorCallbacks,
+    main_thread: &'q MainThread<'static>,
     query: &'q DomSelectorProgram,
     ids_and_classes_ignore_case: bool,
     /// Whether the query remembers answers, which a query matching one element does only if it can ask a question
@@ -946,12 +972,18 @@ impl<'q> SelectorSubject for DomSubject<'q> {
 
     #[inline]
     fn has_state(&self, element: Element<'q>, fact: StateFact) -> bool {
-        unsafe { (self.dom.matches_state)(element.node().cell(), fact as u8) }
+        super::element_states::element_matches_state(self.main_thread, NodeRef::from(element.node()), fact)
     }
 
     #[inline]
     fn language_tag(&self, element: Element<'q>) -> TokenizerInput<'_> {
-        unsafe { (self.dom.language)(element.node().cell()).units() }.unwrap_or_default()
+        match language::language(self.main_thread, NodeRef::from(element.node())).map(StringField::units) {
+            Some(ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units)) => {
+                TokenizerInput::Latin1(units)
+            }
+            Some(ak::Utf16StringUnits::Utf16(units)) => TokenizerInput::Utf16(units),
+            None => TokenizerInput::default(),
+        }
     }
 
     #[inline]
@@ -963,7 +995,7 @@ impl<'q> SelectorSubject for DomSubject<'q> {
     #[inline]
     fn has_custom_state(&self, element: Element<'q>, state: StyleAtomID) -> bool {
         let state = self.raw(state);
-        state != 0 && unsafe { (self.dom.has_custom_state)(element.node().cell(), state) }
+        state != 0 && custom_states::has_custom_state(NodeRef::from(element.node()), state)
     }
 
     #[inline]
@@ -1203,6 +1235,7 @@ impl<'q> DomQuery<'q> {
             evaluator: SelectorEvaluator {
                 subject: DomSubject {
                     dom: unsafe { &*query.callbacks },
+                    main_thread,
                     query: program,
                     ids_and_classes_ignore_case: query.ids_and_classes_ignore_case,
                     remembers_answers: !matches_one_element || program.lone_match_repeats_questions,
@@ -1392,6 +1425,8 @@ unsafe fn query_subtree(
         true => 0,
         false => query_run.query.subject_classes.first().copied().unwrap_or(0),
     };
+    let walk_proves_match =
+        query_run.query.covered_by_walk && (!ignore_case || query_run.query.subject_classes.is_empty());
     let names = query_run.query.required_name_bits(dom, ignore_case);
     let next = |node| next_element_in_subtree(node, root, local_name, class_name, names);
     let mut candidate = match from {
@@ -1400,7 +1435,12 @@ unsafe fn query_subtree(
         None => next(root),
     };
     while let Some(element) = candidate {
-        match query_run.matches(element.node()) {
+        let matches = if walk_proves_match {
+            Ok(true)
+        } else {
+            query_run.matches(element.node())
+        };
+        match matches {
             Ok(true) => {
                 if unsafe { found(context, element.node().cell()) } {
                     return Ok(());

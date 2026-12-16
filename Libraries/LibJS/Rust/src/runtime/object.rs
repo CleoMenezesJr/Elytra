@@ -13,8 +13,7 @@ use libgc_api::Trace;
 use libjs_abi::{Builtin, PutKind};
 
 use crate::bytecode::executable::PropertyLookupCache;
-use crate::bytecode::property_access::{Strict, put_by_property_key};
-use crate::embedding::abi_types::JSRealm;
+use crate::bytecode::property_access::{Strict, get_with_property_lookup_cache, put_by_property_key};
 use crate::gc::class::{Class, Extends, GcCell, cast_ref, class_at, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::heap::{Heap, RuntimeClassAllocator, SizeClassAllocator};
@@ -24,7 +23,6 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellKind, CellState, Gc};
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::function_object::{EcmascriptFunctionObject, FunctionObject, SharedFunctionInstanceData};
-use crate::layout::host_class::JSValue;
 use crate::layout::member::Member;
 pub use crate::layout::object::{INDEXED_ELEMENTS_HEADER_SIZE, IndexedStorageKind, Object, object_flag};
 use crate::layout::value::Value;
@@ -102,6 +100,7 @@ pub struct CacheableGetPropertyMetadata {
     pub property_offset: Option<u32>,
     pub prototype: Option<Gc<Object>>,
     pub property_absence_is_cacheable: bool,
+    pub allow_cached_accessors: bool,
 }
 
 impl Default for CacheableGetPropertyMetadata {
@@ -111,6 +110,7 @@ impl Default for CacheableGetPropertyMetadata {
             property_offset: None,
             prototype: None,
             property_absence_is_cacheable: true,
+            allow_cached_accessors: true,
         }
     }
 }
@@ -172,6 +172,38 @@ pub enum MayInterfereWithIndexedPropertyAccess {
 pub enum PropertyLookupPhase {
     OwnProperty,
     PrototypeChain,
+}
+
+/// Keep visited objects rooted so that running a getter or proxy trap cannot recycle their addresses.
+pub(crate) struct SeenObjects<'vm> {
+    objects: MarkedVec<'vm, Gc<Object>>,
+    addresses: HashSet<usize>,
+}
+
+impl<'vm> SeenObjects<'vm> {
+    pub(crate) fn new(vm: &'vm Vm) -> Self {
+        Self {
+            objects: MarkedVec::new(vm),
+            addresses: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, object: Gc<Object>) -> bool {
+        if !self.addresses.insert(object.as_ptr().addr()) {
+            return false;
+        }
+        self.objects.push(object);
+        true
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.addresses.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.addresses.clear();
+        self.objects.clear();
+    }
 }
 
 /// What FunctionObject::get_stack_frame_info reports: the frame a call to the function needs.
@@ -411,31 +443,8 @@ macro_rules! define_object_class {
 
 pub(crate) use define_object_class;
 
-/// Object::IntrinsicAccessor: computes the value of a property defined with define_intrinsic_accessor().
-#[derive(Clone, Copy)]
-pub enum IntrinsicAccessor {
-    Native(NativeIntrinsicAccessor),
-    Host(HostIntrinsicAccessor),
-}
-
+/// Computes the value of a property defined with define_intrinsic_accessor().
 pub type NativeIntrinsicAccessor = fn(&Vm, Gc<Realm>) -> Value;
-
-/// An intrinsic accessor that an embedder defines through the C ABI, which returns the encoded value.
-#[cfg(not(target_os = "windows"))]
-pub type HostIntrinsicAccessor = unsafe extern "C" fn(realm: *mut JSRealm) -> JSValue;
-
-/// An intrinsic accessor that an embedder defines through the C ABI, which returns the encoded value.
-#[cfg(target_os = "windows")]
-pub type HostIntrinsicAccessor = unsafe extern "C" fn(result: *mut JSValue, realm: *mut JSRealm);
-
-impl IntrinsicAccessor {
-    fn compute_value(self, vm: &Vm, realm: Gc<Realm>) -> Value {
-        match self {
-            Self::Native(accessor) => accessor(vm, realm),
-            Self::Host(accessor) => crate::embedding::object::call_host_intrinsic_accessor(accessor, realm),
-        }
-    }
-}
 
 /// The functions of an accessor property that the caller of a [[GetOwnProperty]] reads from the descriptor.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -458,7 +467,7 @@ pub enum KnownOwnProperty {
 }
 
 /// Takes the intrinsic accessor of a property that has not been read yet, which is used at most once.
-fn find_intrinsic_accessor(vm: &Vm, object: &Object, property_key: &PropertyKey) -> Option<IntrinsicAccessor> {
+fn find_intrinsic_accessor(vm: &Vm, object: &Object, property_key: &PropertyKey) -> Option<NativeIntrinsicAccessor> {
     if !property_key.is_string() {
         return None;
     }
@@ -908,7 +917,8 @@ impl Object {
         cache: &PropertyLookupCache,
     ) -> ThrowCompletionOr<Value> {
         // 1. Return ? O.[[Get]](P, O).
-        Value::from_object(self.as_gc()).get_with_cache(vm, property_key, cache)
+        let object = self.as_gc();
+        get_with_property_lookup_cache(vm, object, property_key, Value::from_object(object), cache, 0)
     }
 
     // NOTE: 7.3.3 GetV ( V, P ) is implemented as Value::get().
@@ -2650,6 +2660,9 @@ impl Object {
             );
         };
 
+        let allow_cached_accessors = cacheable_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.allow_cached_accessors);
         let mut update_inline_cache = |property_offset: u32| {
             // Non-standard: If the caller has requested cacheable metadata and the property is an own property, fill it in.
             let Some(cacheable_metadata) = cacheable_metadata.as_deref_mut() else {
@@ -2727,6 +2740,9 @@ impl Object {
                     && let Some(cache_object) = cache_object
                     && let Some(cached_value) = cache_object.get_engine_private_property(cached_value_key)
                 {
+                    if !allow_cached_accessors {
+                        return Ok(cached_value.value);
+                    }
                     // NB: An inherited receiver cache keeps the accessor's offset in the prototype lookup cache.
                     update_inline_cache(if cache_object == self.as_gc() {
                         cached_value
@@ -2739,7 +2755,9 @@ impl Object {
                 }
             }
 
-            update_inline_cache(property_offset);
+            if allow_cached_accessors || accessor.is_none_or(|accessor| accessor.cached_value_key().is_none()) {
+                update_inline_cache(property_offset);
+            }
         }
 
         // 7. Return ? Call(getter, Receiver).
@@ -3135,7 +3153,7 @@ impl Object {
             // NB: The slot of a property that waits for its value holds undefined or a function placeholder.
             if value.is_undefined() {
                 if let Some(accessor) = find_intrinsic_accessor(vm, self, property_key) {
-                    value = accessor.compute_value(vm, self.shape().realm());
+                    value = accessor(vm, self.shape().realm());
                     self.initialize_direct(metadata.offset, value);
                 }
             } else if value.is_accessor() && value.as_accessor().is_function_placeholder() {
@@ -3499,31 +3517,6 @@ impl Object {
         property_key: &PropertyKey,
         attributes: PropertyAttributes,
         accessor: NativeIntrinsicAccessor,
-    ) {
-        self.define_intrinsic_accessor_of_either_kind(
-            vm,
-            property_key,
-            attributes,
-            IntrinsicAccessor::Native(accessor),
-        );
-    }
-
-    pub fn define_host_intrinsic_accessor(
-        &self,
-        vm: &Vm,
-        property_key: &PropertyKey,
-        attributes: PropertyAttributes,
-        accessor: HostIntrinsicAccessor,
-    ) {
-        self.define_intrinsic_accessor_of_either_kind(vm, property_key, attributes, IntrinsicAccessor::Host(accessor));
-    }
-
-    fn define_intrinsic_accessor_of_either_kind(
-        &self,
-        vm: &Vm,
-        property_key: &PropertyKey,
-        attributes: PropertyAttributes,
-        accessor: IntrinsicAccessor,
     ) {
         assert!(property_key.is_string());
 
@@ -4910,11 +4903,11 @@ impl Object {
     }
 
     pub fn set_indexed_property_elements(&self, values: &[Value]) {
-        self.set_indexed_literal_elements(values.iter().copied());
+        self.set_indexed_property_elements_from(values.iter().copied());
     }
 
     /// Initialize consecutive indexed properties. An empty value in an array literal represents a hole.
-    pub fn set_indexed_literal_elements(&self, values: impl ExactSizeIterator<Item = Value>) {
+    pub fn set_indexed_property_elements_from(&self, values: impl ExactSizeIterator<Item = Value>) {
         self.free_indexed_elements();
         let size = u32::try_from(values.len()).expect("an array-like size fits in u32");
         if size == 0 {

@@ -137,38 +137,12 @@ fn spread_over_phis(graph: &Graph, phis: &ZoneBitSet, marked: &mut ZoneBitSet) {
     }
 }
 
-/// The phis of `phis` whose values the code checks with `Unboxed::check_op`
-/// somewhere, and the phis connected to them, through which the same values
-/// flow. Their tagged inputs are worth checking where they enter (see
-/// `checkable_inputs()`): the values already have to pass the check, so
-/// checking them once where they enter, rather than wherever they are used
-/// (like loop invariant values carried around loops entered at their header
-/// and at an on-stack replacement entry), at worst exits before the check
-/// would, once.
-fn checked_phis<'w>(graph: &Graph, unboxed: &Unboxed, phis: &ZoneBitSet, work: &'w Zone) -> ZoneBitSet<'w> {
-    let mut checked = ZoneBitSet::new_in(graph.nodes.len(), work);
-    let Some(check) = &unboxed.check_op else {
-        return checked;
-    };
-    for block in &graph.blocks {
-        for node in &block.body {
-            let data = graph.node(*node);
-            if data.op == *check && is_candidate(phis, data.inputs[0]) {
-                checked.insert(data.inputs[0].index());
-            }
-        }
-    }
-    spread_over_phis(graph, phis, &mut checked);
-    checked
-}
-
-/// For each phi of `graph`, its block, and the frame states that checks at
-/// the end of the predecessors its inputs come from can exit with, where
-/// they can unbox the inputs (see `Unboxed::check_op`): tagged values from
-/// predecessors that only jump to the phi's block, which starts a bytecode
-/// block that the check never exited at before. Exits start that block over.
-/// Only the values of `checked` phis, which the code checks elsewhere, are
-/// checked where they enter.
+/// The block and entering frame states of each phi we can check.
+/// Its tagged inputs can be checked at the end of predecessors that
+/// only jump to its block, if that block starts a bytecode block the
+/// check never exited at before. Exits start that block over.
+/// Only the values of `checked` phis, which the code checks elsewhere,
+/// are checked where they enter.
 fn checkable_inputs<'w>(
     graph: &Graph,
     unboxed: &Unboxed,
@@ -176,29 +150,37 @@ fn checkable_inputs<'w>(
     work: &'w Zone,
 ) -> ZoneMap<'w, NodeId, (BlockId, &'w [Option<edit::EnteringValues<'w>>])> {
     let mut checkable = ZoneMap::new_in(work);
+    if checked.is_empty() {
+        return checkable;
+    }
+    let Some(kind) = unboxed.check_op.as_ref().and_then(Op::exit_kind) else {
+        return checkable;
+    };
     let mut entering = ZoneVec::new_in(work);
     for (index, block) in graph.blocks.iter().enumerate() {
-        let block_id = BlockId::from_index(index);
-        let gated = match (unboxed.check_op.as_ref(), block.start_frame_state) {
-            (Some(check), Some(state)) => {
-                let state = graph.frame_state(state);
-                check
-                    .exit_kind()
-                    .is_none_or(|kind| graph.exit_sites.contains(&(state.executable, state.pc, kind)))
-            }
-            _ => true,
+        if block.phis.is_empty() {
+            continue;
+        }
+        let Some(state) = block.start_frame_state else {
+            continue;
         };
+        let state = graph.frame_state(state);
+        if graph.exit_sites.contains(&(state.executable, state.pc, kind)) {
+            continue;
+        }
+        let block_id = BlockId::from_index(index);
         // OPTIMIZATION: The frame state entering the block from a predecessor is the same for every phi, and blocks of
         //               large functions can have hundreds of phis with as many values in that frame state.
         entering.clear();
         entering.resize(block.predecessors.len(), None);
         for phi in &block.phis {
+            if !checked.contains(phi.index()) {
+                continue;
+            }
             let inputs =
                 work.alloc_slice_from_iter(block.predecessors.iter().zip(&graph.node(*phi).inputs).enumerate().map(
                     |(entry, (predecessor, input))| {
-                        let checkable = !gated
-                            && checked.contains(phi.index())
-                            && graph.node(*input).repr == Some(Repr::Tagged)
+                        let checkable = graph.node(*input).repr == Some(Repr::Tagged)
                             // unboxed_input handles constants we can convert. Checking any other constant always exits.
                             && !matches!(graph.node(*input).op, Op::Constant(_))
                             && graph.control(*predecessor).op == (Op::Jump { target: block_id });
@@ -245,21 +227,33 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
             benefiting.insert(phi);
         }
     }
+    let mut checked = ZoneBitSet::new_in(count, work);
     for block in &graph.blocks {
         for node in block.body.iter().chain(&block.control) {
             let data = graph.node(*node);
-            if (unboxed.wants_unboxed)(&data.op)
-                && let Some(input) = data.inputs.first()
-                && is_candidate(&candidates, *input)
-            {
+            let Some(&input) = data.inputs.first() else {
+                continue;
+            };
+            if !is_candidate(&candidates, input) {
+                continue;
+            }
+            if (unboxed.wants_unboxed)(&data.op) {
                 benefiting.insert(input.index());
+            }
+            if unboxed.check_op.as_ref() == Some(&data.op) {
+                checked.insert(input.index());
             }
         }
     }
     if benefiting.is_empty() {
         return;
     }
-    let checked = checked_phis(graph, unboxed, &candidates, work);
+    // A check of a phi is a reason to check the inputs of all phis
+    // connected to it. Checking them once where they enter can save
+    // checking them each time around a loop.
+    if !checked.is_empty() {
+        spread_over_phis(graph, &candidates, &mut checked);
+    }
     let checkable = checkable_inputs(graph, unboxed, &checked, work);
     // Drop phis with an input that cannot be unboxed until none is left.
     let mut changed = true;
@@ -269,7 +263,7 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
             if candidates.contains(phi.index())
                 && graph.node(*phi).inputs.iter().enumerate().any(|(index, input)| {
                     unboxed_input(graph, unboxed, *input, &candidates).is_none()
-                        && checkable.get(phi).expect("phis are checkable").1[index].is_none()
+                        && checkable.get(phi).is_none_or(|(_, states)| states[index].is_none())
                 })
             {
                 candidates.remove(phi.index());
@@ -297,7 +291,6 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
     let mut inputs = ZoneVec::new_in(work);
     for phi in candidates.iter() {
         let phi_id = NodeId::from_index(phi);
-        let (block, states) = *checkable.get(&phi_id).expect("phis are checkable");
         phi_inputs.assign(&graph.nodes[phi].inputs);
         inputs.clear();
         for (index, input) in phi_inputs.iter().copied().enumerate() {
@@ -314,6 +307,7 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
                         .or_insert_with(|| convert_int32(graph, integer)),
                 },
                 None => {
+                    let (block, states) = *checkable.get(&phi_id).expect("the input can be checked");
                     let predecessor = graph.block(block).predecessors[index];
                     let (template, values) = states[index].expect("candidate phis only have unboxable inputs");
                     *checks

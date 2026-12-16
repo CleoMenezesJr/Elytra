@@ -12,7 +12,7 @@
 //! prototype chains are valid, which values passed which value checks, and
 //! what named properties, bindings, element counts and elements hold. Loop
 //! headers start optimistically with what holds on entry and are revisited
-//! until what the back edges bring agrees with it.
+//! until the facts along the back edges stop changing.
 //!
 //! Branches on the kind of a value tell their targets what it is, and
 //! become jumps where what is known decides them. So do branches on values
@@ -33,6 +33,8 @@
 //! code runs, as long as the compiled code stays valid. The first shape
 //! check that relies on that after other code ran becomes an `AssumeValid`,
 //! and the code depends on the stable shapes known from then on.
+
+use core::ops::ControlFlow;
 
 use super::edit;
 use super::edit::Constants;
@@ -105,6 +107,9 @@ impl Decisions<'_> {
         let mut value = self.replacements.resolve(value);
         loop {
             let unrefined = graph.unrefined(value);
+            if unrefined == value {
+                return value;
+            }
             let replaced = self.replacements.resolve(unrefined);
             if replaced == value {
                 return value;
@@ -258,18 +263,12 @@ struct Round<'a, 'g, 'w> {
     graph: &'a mut Graph<'g>,
     constants: &'a mut Constants<'w>,
     decisions: &'a mut Decisions<'w>,
-    /// Whether each block has predecessors later in the order. Only those can see other facts in another round:
-    /// they decide when the rounds are done.
-    revisited: ZoneVec<'w, bool>,
-    visited: ZoneVec<'w, bool>,
-    skipped: ZoneVec<'w, BlockId>,
-    /// For each block, the edges out of it from its latest visit that no block took the facts of yet.
+    /// Edges out of each block. A successor takes the facts of a forward edge on its visit.
+    /// The facts along a backward edge stay until its source can compare them with this round's.
     edges: ZoneVec<'w, EdgeSlots<'w>>,
-    /// For each block that `revisited` holds for, the slot of its facts at entry from its latest visit, if any.
-    entry_facts: ZoneVec<'w, Option<u32>>,
     /// The slots of the store that are free.
     free: ZoneVec<'w, u32>,
-    /// Whether the facts changed in this round.
+    /// Whether the facts carried into the next round differ from what this one started with.
     changed: bool,
     /// The block to visit next in this round.
     next: usize,
@@ -283,39 +282,15 @@ impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
         work: &'w Zone,
     ) -> Self {
         let block_count = graph.blocks.len();
-        let revisited = ZoneVec::from_iter_in(
-            (0..block_count).map(|block| {
-                graph.blocks[block]
-                    .predecessors
-                    .iter()
-                    .any(|predecessor| predecessor.index() >= block)
-            }),
-            work,
-        );
-        let mut round = Self {
+        Self {
             graph,
             constants,
             decisions,
-            revisited,
-            visited: ZoneVec::from_elem_in(false, block_count, work),
-            skipped: ZoneVec::new_in(work),
             edges: ZoneVec::from_iter_in((0..block_count).map(|_| ZoneVec::new_in(work)), work),
-            entry_facts: ZoneVec::from_elem_in(None, block_count, work),
             free: ZoneVec::new_in(work),
             changed: false,
             next: 0,
-        };
-        round.start();
-        round
-    }
-
-    /// Starts a round.
-    fn start(&mut self) {
-        self.decisions.clear();
-        self.changed = false;
-        self.visited.fill(false);
-        self.skipped.clear();
-        self.next = 0;
+        }
     }
 
     /// Visits blocks until the facts stop changing, and returns true, or until `store` holds more than `limit` bytes
@@ -323,23 +298,12 @@ impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
     fn run(&mut self, store: &mut Store, limit: usize) -> bool {
         loop {
             if self.next == self.graph.blocks.len() {
-                // NB: A block that only back edges lead to (code after an entry that comes later in the order,
-                //     such as an on-stack replacement entry) is skipped until they bring facts, which they did if
-                //     a predecessor visited later has facts along its edge. What can be reached from it then saw
-                //     other facts along the other paths in this round.
-                let edges = &self.edges;
-                let graph = &*self.graph;
-                self.changed |= self.skipped.iter().any(|block| {
-                    graph
-                        .block(*block)
-                        .predecessors
-                        .iter()
-                        .any(|predecessor| edges[predecessor.index()].iter().any(|(target, _)| target == block))
-                });
                 if !self.changed {
                     return true;
                 }
-                self.start();
+                self.decisions.clear();
+                self.changed = false;
+                self.next = 0;
                 continue;
             }
             if store.zone.used() > limit {
@@ -365,32 +329,15 @@ impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
             self.graph,
             block_id,
             (&mut self.edges, store, &mut self.free, &mut incoming),
-            &self.visited,
-            &self.revisited,
             self.decisions,
         );
         store.incoming = incoming;
-        let Some(mut facts) = facts else {
-            // No visited predecessor reaches this block.
+        let Some(facts) = facts else {
+            // If this block became unreachable, its old backward edges disappear too.
+            self.changed |= !self.edges[block].is_empty();
             self.clear_edges(store, block);
-            self.skipped.push(block_id);
             return;
         };
-        self.visited[block] = true;
-        if self.revisited[block] {
-            match self.entry_facts[block] {
-                Some(slot) if *store.get(slot) == facts => {}
-                Some(slot) => {
-                    self.changed = true;
-                    *store.get_mut(slot) = facts.share();
-                }
-                None => {
-                    self.changed = true;
-                    self.entry_facts[block] = Some(store.put(facts.share(), &mut self.free));
-                }
-            }
-        }
-        self.clear_edges(store, block);
         let mut outgoing = store.outgoing.take();
         visit_block(
             self.graph,
@@ -400,6 +347,20 @@ impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
             self.decisions,
             &mut outgoing,
         );
+        // Only backward edges carry facts across rounds. If they bring the same facts,
+        // every block would see the same inputs again. The forward edges from our last
+        // visit have all been taken by now.
+        if !self.changed {
+            let previous = self.edges[block]
+                .iter()
+                .map(|(target, slot)| (*target, store.get(*slot)));
+            let current = outgoing
+                .iter()
+                .filter(|(target, _)| target.index() <= block)
+                .map(|(target, facts)| (*target, facts));
+            self.changed = !previous.eq(current);
+        }
+        self.clear_edges(store, block);
         for (target, facts) in outgoing.drain_all() {
             let slot = store.put(facts, &mut self.free);
             self.edges[block].push((target, slot));
@@ -410,39 +371,59 @@ impl<'a, 'g, 'w> Round<'a, 'g, 'w> {
 
 /// The facts at the start of `block`, which takes them from the edges into
 /// it: what holds on every edge into it from a visited predecessor. Edges
-/// from predecessors not visited yet in this round (loop back edges) are
-/// assumed to agree, and checked when the next round sees what they bring.
+/// from predecessors not visited yet in this round bring what they knew
+/// in the previous round. In the first round we have only forward edges.
 /// Roots start knowing nothing, except that the code is valid: invalidated
 /// code is discarded, so nothing enters it.
 ///
 /// A phi of a block that no back edge leads to is of a kind one of its
 /// inputs is, where it comes from.
 ///
-/// It takes the facts of the edges into the block out of `store`, whose
-/// slots `edges` names, and frees their slots in `free`. `incoming` is a list
+/// Takes the facts of forward edges from `store` and shares those of
+/// backward edges with the source that will check them. `incoming` is a list
 /// for the facts along the edges into the block, which is empty and stays
 /// empty.
 fn facts_at_entry<'f>(
     graph: &Graph,
     block: BlockId,
     (edges, store, free, incoming): (&mut [EdgeSlots], &mut Store<'f>, &mut ZoneVec<u32>, &mut Edges<'f>),
-    visited: &[bool],
-    revisited: &[bool],
     decisions: &Decisions,
 ) -> Option<Facts<'f>> {
     let zone = store.zone;
-    let predecessors = &graph.block(block).predecessors;
+    let data = graph.block(block);
+    let predecessors = &data.predecessors[..];
+    let phis = &data.phis;
     if predecessors.is_empty() {
         let mut facts = Facts::new_in(zone);
         facts.assume_code_valid();
         return Some(facts);
     }
+    // With just one predecessor on a forward edge and no phis, there's nothing to merge.
+    if let [predecessor] = predecessors
+        && predecessor.index() < block.index()
+        && phis.is_empty()
+    {
+        let edges = &mut edges[predecessor.index()];
+        let index = edges.iter().position(|(target, _)| *target == block)?;
+        let (_, slot) = edges.remove(index);
+        return Some(store.take(slot, free));
+    }
+    let mut has_back_edge = false;
     for predecessor in predecessors {
-        let is_back_edge = predecessor.index() >= block.index();
-        if !is_back_edge && !visited[predecessor.index()] {
+        let edges = &mut edges[predecessor.index()];
+        if predecessor.index() >= block.index() {
+            has_back_edge = true;
+            // Each predecessor occurs once per edge. Read all its edges to this block together.
+            if graph.successors(*predecessor).len() > 1 && incoming.iter().any(|(from, _)| from == predecessor) {
+                continue;
+            }
+            for (target, slot) in edges.iter() {
+                if *target == block {
+                    incoming.push((*predecessor, store.get_mut(*slot).share()));
+                }
+            }
             continue;
         }
-        let edges = &mut edges[predecessor.index()];
         let mut index = 0;
         while index < edges.len() {
             if edges[index].0 == block {
@@ -453,14 +434,9 @@ fn facts_at_entry<'f>(
             }
         }
     }
-    let phis = &graph.block(block).phis;
-    // NB: Each predecessor brings the facts along its one edge here.
-    let knows_phi_inputs = !revisited[block.index()]
-        && !phis.is_empty()
-        && incoming.len() == predecessors.len()
-        && predecessors
-            .iter()
-            .all(|predecessor| incoming.iter().filter(|(source, _)| source == predecessor).count() == 1);
+    // A block with phis is the only successor of each of its predecessors (see verify_edges()).
+    // With facts from every predecessor, we have one set per input, in the order of the inputs.
+    let knows_phi_inputs = !has_back_edge && !phis.is_empty() && incoming.len() == predecessors.len();
     if !knows_phi_inputs {
         return match incoming.len() {
             0 => None,
@@ -468,20 +444,15 @@ fn facts_at_entry<'f>(
             _ => Some(Facts::merge(zone, incoming.drain_all().map(|(_, facts)| facts))),
         };
     }
+    debug_assert!(incoming.iter().map(|(from, _)| from).eq(predecessors.iter()));
     let mut facts = Facts::merge(zone, incoming.iter_mut().map(|(_, facts)| facts.share()));
     for phi in phis {
         let inputs = graph
             .node(*phi)
             .inputs
             .iter()
-            .zip(predecessors)
-            .map(|(input, predecessor)| {
-                let (_, facts) = incoming
-                    .iter()
-                    .find(|(source, _)| source == predecessor)
-                    .expect("each predecessor brings facts");
-                (facts, decisions.value(graph, *input))
-            });
+            .zip(incoming.iter())
+            .map(|(input, (_, facts))| (facts, decisions.value(graph, *input)));
         facts.set_phi_kinds(graph, *phi, inputs);
     }
     incoming.clear();
@@ -498,11 +469,13 @@ fn visit_block<'f>(
     decisions: &mut Decisions,
     edges: &mut Edges<'f>,
 ) {
-    // NB: A phi makes another value of the objects it merges, which anything
-    //     may see.
-    for phi in &graph.block(block).phis {
-        for input in &graph.node(*phi).inputs {
-            facts.expose(decisions.value(graph, *input));
+    if facts.has_unexposed_objects() {
+        // NB: A phi makes another value of the objects it merges, which anything
+        //     may see.
+        for phi in &graph.block(block).phis {
+            for input in &graph.node(*phi).inputs {
+                facts.expose(decisions.value(graph, *input));
+            }
         }
     }
     for index in 0..graph.block(block).body.len() {
@@ -628,15 +601,15 @@ fn visit_value_branch<'f>(
     let Some(key) = BranchKey::of(graph, condition, inputs) else {
         return Some(facts);
     };
-    if let Some(holds) = facts.branch_outcome(&key) {
-        let target = if holds { if_true } else { if_false };
-        decisions.controls.push((control, NewControl::Jump { target }));
-        edges.push((target, facts));
-        return None;
-    }
-    let mut passed = facts.share();
-    passed.set_branch_outcome(key, true);
-    facts.set_branch_outcome(key, false);
+    let mut passed = match facts.split_on_branch(key) {
+        ControlFlow::Break(holds) => {
+            let target = if holds { if_true } else { if_false };
+            decisions.controls.push((control, NewControl::Jump { target }));
+            edges.push((target, facts));
+            return None;
+        }
+        ControlFlow::Continue(passed) => passed,
+    };
     // Strings that are the empty value where only the slow path makes
     // them are strings where they are not.
     if let BranchCondition::TaggedEquals { equal } = condition
@@ -700,13 +673,15 @@ fn visit_node_with_inputs(
 ) {
     let node = graph.node(node_id);
     let input = |index: usize| inputs[index];
-    for (index, input) in inputs.iter().enumerate() {
-        if facts.is_unexposed(*input) && !accesses_properties(&node.op, index) {
-            facts.expose(*input);
+    if facts.has_unexposed_objects() {
+        for (index, &input) in inputs.iter().enumerate() {
+            if !accesses_properties(&node.op, index) {
+                facts.expose(input);
+            }
         }
-    }
-    for value in graph.legacy_argument_values_read_by(node_id, |_| true) {
-        facts.expose(decisions.value(graph, value));
+        for value in graph.legacy_argument_values_read_by(node_id, |_| true) {
+            facts.expose(decisions.value(graph, value));
+        }
     }
     // NB: A check known to pass is replaced by what refined its input
     //     before (see `Facts::refinement()`), and stays where nothing did.
