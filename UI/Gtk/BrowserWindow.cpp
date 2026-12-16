@@ -1032,6 +1032,8 @@ void BrowserWindow::page_was_detached(AdwTabPage* page)
     auto* tab = tab_for_page(page);
     if (!tab)
         return;
+    // NB: The page goes once this signal returns, so the tab stops pointing at it while it is still there.
+    tab->detach_page();
     m_tabs_closing_without_prompt.remove(tab);
     if (m_find_tab == tab)
         m_find_tab = nullptr;

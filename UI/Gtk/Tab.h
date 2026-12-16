@@ -81,6 +81,8 @@ public:
     BrowserWindow& window() const { return m_window; }
     AdwTabPage* page() const { return m_page; }
     void set_page(AdwTabPage*);
+    // The page is about to go, so the tab lets it go while it is still there.
+    void detach_page();
 
     Utf16String const& title() const { return m_title; }
     // The title to show: the page's own, or else where it is.

@@ -408,6 +408,14 @@ void Tab::apply_favicon_image(ByteBuffer const& image)
     g_bytes_unref(bytes);
 }
 
+void Tab::detach_page()
+{
+    if (!m_page)
+        return;
+    g_signal_handlers_disconnect_by_data(m_page, this);
+    m_page = nullptr;
+}
+
 void Tab::set_page(AdwTabPage* page)
 {
     m_page = page;
