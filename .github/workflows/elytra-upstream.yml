@@ -1,6 +1,7 @@
 # Tells, once a week, what Ladybird has that Elytra has not merged yet, in an issue that it keeps up to date: how far
-# behind Elytra is, whether a merge would conflict and where, the commits that look like security fixes, and the
-# changes to the Qt frontend that may need a port to the GTK one. Once Elytra has merged everything, it closes the issue.
+# behind Elytra is, whether a merge would conflict and where, the commits that look like security fixes, and what the
+# GTK frontend may need to follow: changes to the Qt frontend, to what the Hub tells the frontends, and to the settings.
+# Once Elytra has merged everything, it closes the issue.
 #
 # NB: It only tries the merge, and builds nothing: a build takes hours, and the Flatpak workflow builds what is merged.
 
@@ -87,6 +88,26 @@ jobs:
             echo
             if [ -n "$qt" ]; then
               echo "$qt" | head -n "$limit"
+            else
+              echo "None."
+            fi
+            echo
+
+            hub=$(git log --format='- %h %s' HEAD..upstream/master -- 'Services/Hub/*.ipc' Libraries/LibWebView/Application.h)
+            echo "### Changes to what the Hub tells the frontends, which the GTK one must handle"
+            echo
+            if [ -n "$hub" ]; then
+              echo "$hub" | head -n "$limit"
+            else
+              echo "None."
+            fi
+            echo
+
+            settings=$(git log --format='- %h %s' HEAD..upstream/master -- 'Base/res/ladybird/about-pages/settings*' 'Libraries/LibWebView/Settings.*')
+            echo "### Changes to the settings, which the GTK frontend must follow or hide"
+            echo
+            if [ -n "$settings" ]; then
+              echo "$settings" | head -n "$limit"
             else
               echo "None."
             fi
