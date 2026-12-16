@@ -1371,9 +1371,13 @@ void BrowserWindow::build_tab_sidebar(GtkWidget* content)
     adw_overlay_split_view_set_enable_hide_gesture(m_tab_split_view, FALSE);
     adw_overlay_split_view_set_sidebar_width_fraction(m_tab_split_view, 0.2);
     m_sidebar_location_bar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_set_margin_start(m_sidebar_location_bar, 6);
-    gtk_widget_set_margin_end(m_sidebar_location_bar, 6);
-    gtk_widget_set_margin_bottom(m_sidebar_location_bar, 6);
+    m_sidebar_location_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_margin_start(m_sidebar_location_box, 6);
+    gtk_widget_set_margin_end(m_sidebar_location_box, 6);
+    gtk_widget_set_margin_bottom(m_sidebar_location_box, 6);
+    gtk_box_append(GTK_BOX(m_sidebar_location_bar), m_sidebar_location_box);
+    // NB: A separator divides the address from the tabs when the whole toolbar is in the sidebar.
+    gtk_box_append(GTK_BOX(m_sidebar_location_bar), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
     gtk_widget_set_visible(m_sidebar_location_bar, FALSE);
     m_sidebar_toolbar_view = ADW_TOOLBAR_VIEW(adw_toolbar_view_new());
     // NB: A sidebar at the end of the window takes the window's buttons there from the page's header bar, as in a split
@@ -1554,13 +1558,13 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
         adw_toolbar_view_remove(m_sidebar_toolbar_view, m_sidebar_location_bar);
         adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_header_bar);
         adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_location_bar);
-        gtk_box_append(GTK_BOX(m_sidebar_location_bar), m_location_clamp);
+        gtk_box_append(GTK_BOX(m_sidebar_location_box), m_location_clamp);
         gtk_widget_set_visible(m_sidebar_location_bar, TRUE);
         // NB: The tabs are in the sidebar, so there is no use for the overview of them.
         gtk_widget_set_visible(m_tab_overview_button, FALSE);
     } else {
         adw_toolbar_view_remove(m_sidebar_toolbar_view, m_header_bar);
-        gtk_box_remove(GTK_BOX(m_sidebar_location_bar), m_location_clamp);
+        gtk_box_remove(GTK_BOX(m_sidebar_location_box), m_location_clamp);
         gtk_widget_set_visible(m_sidebar_location_bar, FALSE);
         adw_header_bar_set_title_widget(ADW_HEADER_BAR(m_header_bar), m_location_clamp);
         adw_header_bar_set_show_title(ADW_HEADER_BAR(m_header_bar), TRUE);

@@ -229,6 +229,7 @@ private:
     GtkWidget* m_location_clamp { nullptr };
     AdwToolbarView* m_sidebar_toolbar_view { nullptr };
     GtkWidget* m_sidebar_location_bar { nullptr };
+    GtkWidget* m_sidebar_location_box { nullptr };
     GtkWidget* m_sidebar_bottom_bar { nullptr };
     GtkWidget* m_sidebar_header_bar { nullptr };
     bool m_toolbar_is_in_sidebar { false };
