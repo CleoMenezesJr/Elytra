@@ -1964,11 +1964,28 @@ void BrowserWindow::build_extensions_button()
     }),
         this);
 
-    m_extensions_list_page = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(m_extensions_list_page), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(m_extensions_list_page), 360);
-    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(m_extensions_list_page), TRUE);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(m_extensions_list_page), m_extensions_list);
+    m_extensions_list_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    auto* list_scroller = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(list_scroller), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(list_scroller), 360);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(list_scroller), TRUE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(list_scroller), m_extensions_list);
+    gtk_box_append(GTK_BOX(m_extensions_list_page), list_scroller);
+
+    // NB: The page that manages extensions is one entry below the list, as in GNOME Web's password popover.
+    m_extensions_separator = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_box_append(GTK_BOX(m_extensions_list_page), m_extensions_separator);
+    auto* manage_button = gtk_button_new();
+    gtk_widget_add_css_class(manage_button, "flat");
+    auto* manage_label = gtk_label_new_with_mnemonic("_Manage Extensions");
+    gtk_label_set_xalign(GTK_LABEL(manage_label), 0);
+    gtk_button_set_child(GTK_BUTTON(manage_button), manage_label);
+    g_signal_connect_swapped(manage_button, "clicked", G_CALLBACK(+[](BrowserWindow* self) {
+        gtk_menu_button_popdown(GTK_MENU_BUTTON(self->m_extensions_button));
+        self->open_internal_page("about:extensions"sv);
+    }),
+        this);
+    gtk_box_append(GTK_BOX(m_extensions_list_page), manage_button);
 
     // NB: As in GNOME Web, the popup of an extension takes the place of the list, with a way back to it.
     auto* back_button = gtk_button_new_from_icon_name("go-previous-symbolic");
@@ -2001,6 +2018,11 @@ void BrowserWindow::build_extensions_button()
     gtk_widget_set_size_request(popover, 250, -1);
     gtk_widget_add_css_class(popover, "menu");
     gtk_popover_set_child(GTK_POPOVER(popover), m_extensions_stack);
+    g_signal_connect_swapped(popover, "show", G_CALLBACK(+[](BrowserWindow* self) {
+        if (gtk_stack_get_visible_child(GTK_STACK(self->m_extensions_stack)) == self->m_extensions_list_page)
+            self->rebuild_extensions_list();
+    }),
+        this);
     g_signal_connect_swapped(popover, "closed", G_CALLBACK(+[](BrowserWindow* self) {
         self->dismiss_extension_popup();
     }),
@@ -2021,6 +2043,13 @@ void BrowserWindow::update_extensions_button()
         return;
     gtk_widget_set_visible(m_extensions_button, m_is_private == WebView::IsPrivate::No && Extensions::has_loaded_extensions());
 
+    auto* popover = GTK_WIDGET(gtk_menu_button_get_popover(GTK_MENU_BUTTON(m_extensions_button)));
+    if (popover && gtk_widget_get_mapped(popover) && gtk_stack_get_visible_child(GTK_STACK(m_extensions_stack)) == m_extensions_list_page)
+        rebuild_extensions_list();
+}
+
+void BrowserWindow::rebuild_extensions_list()
+{
     while (auto* row = gtk_widget_get_first_child(m_extensions_list))
         gtk_list_box_remove(GTK_LIST_BOX(m_extensions_list), row);
 
@@ -2031,6 +2060,15 @@ void BrowserWindow::update_extensions_button()
         // NB: A page action shows only for the tabs that it is for.
         if (action.is_page_action && !state.enabled)
             continue;
+
+        // NB: An extension shows a menu of its own only when it has somewhere to lead: its options page, or the items
+        //     it made for the menu of its toolbar button.
+        bool has_options_page = action.has_options_page && tab_id.has_value();
+        bool has_menu_items = false;
+        if (tab_id.has_value()) {
+            if (auto* hub = HubConnection::the_if_connected())
+                has_menu_items = !hub->extension_button_menu_items(*tab_id, action.extension_id).is_empty();
+        }
 
         auto* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         auto* image = gtk_image_new();
@@ -2055,12 +2093,13 @@ void BrowserWindow::update_extensions_button()
             gtk_widget_add_css_class(badge, "numeric");
             gtk_box_append(GTK_BOX(box), badge);
         }
-        gtk_box_append(GTK_BOX(box), build_extension_menu_button(action.extension_id));
+        if (has_options_page || has_menu_items)
+            gtk_box_append(GTK_BOX(box), build_extension_menu_button(action.extension_id));
 
         auto* row = gtk_list_box_row_new();
         gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
-        // NB: A disabled action still offers its menu, with the options page and the page that manages extensions, so
-        //     only the row's activation is off, and its content shows as dimmed.
+        // NB: A disabled action still offers its menu, so only the row's activation is off, and its icon and title show
+        //     as dimmed.
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), state.enabled);
         if (!state.enabled) {
             gtk_widget_add_css_class(image, "dim-label");
@@ -2071,18 +2110,20 @@ void BrowserWindow::update_extensions_button()
         g_object_set_data_full(G_OBJECT(row), "extension-id", g_strdup(action.extension_id.to_byte_string().characters()), g_free);
         gtk_list_box_append(GTK_LIST_BOX(m_extensions_list), row);
     }
+    gtk_widget_set_visible(m_extensions_separator, gtk_widget_get_first_child(m_extensions_list) != nullptr);
 }
 
-// NB: Each extension has a menu of its own, behind a button at the end of its row, as the GNOME HIG has a row show
-//     what more it offers: the options page of the extension, the page that manages extensions, and the items that the
-//     extension made for the menu of its button, which come last as in other browsers.
+// NB: Each extension that has a menu of its own shows it behind a circular button at the end of its row, like the button
+//     that shows where a finished download went: the options page of the extension, and the items that it made for the
+//     menu of its toolbar button, which come last as in other browsers.
 GtkWidget* BrowserWindow::build_extension_menu_button(String const& extension_id)
 {
     auto* button = gtk_menu_button_new();
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), "view-more-symbolic");
     gtk_widget_set_tooltip_text(button, "More Options");
     gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
-    gtk_widget_add_css_class(button, "flat");
+    gtk_widget_set_receives_default(button, FALSE);
+    gtk_widget_add_css_class(button, "circular");
     g_object_set_data_full(G_OBJECT(button), "extension-id", g_strdup(extension_id.to_byte_string().characters()), g_free);
     gtk_menu_button_set_create_popup_func(GTK_MENU_BUTTON(button), [](GtkMenuButton* button, gpointer data) {
         auto* self = static_cast<BrowserWindow*>(data);
@@ -2101,10 +2142,6 @@ GtkWidget* BrowserWindow::build_extension_menu_button(String const& extension_id
                     hub->async_open_extension_options_page(view_id, extension_id);
             });
         }
-        menu.add_item("_Manage Extensions"sv, [self, close_menus] {
-            close_menus();
-            self->open_internal_page("about:extensions"sv);
-        });
         if (view_id.has_value()) {
             if (auto* hub = HubConnection::the_if_connected()) {
                 auto extension_menus = hub->extension_button_menu_items(*view_id, extension_id);

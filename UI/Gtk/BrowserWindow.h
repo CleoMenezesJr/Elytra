@@ -186,6 +186,7 @@ private:
     static constexpr guint toolbar_fade_duration_ms = 200;
 
     void build_extensions_button();
+    void rebuild_extensions_list();
     GtkWidget* build_extension_menu_button(String const& extension_id);
     void dismiss_extension_popup();
 
@@ -248,6 +249,7 @@ private:
     GtkWidget* m_extensions_stack { nullptr };
     GtkWidget* m_extensions_list_page { nullptr };
     GtkWidget* m_extensions_list { nullptr };
+    GtkWidget* m_extensions_separator { nullptr };
     GtkWidget* m_extension_popup_page { nullptr };
     GtkWidget* m_extension_popup_label { nullptr };
     OwnPtr<WebContentView> m_extension_popup_view;
