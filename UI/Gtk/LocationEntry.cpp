@@ -210,6 +210,7 @@ LocationEntry::LocationEntry(WebView::IsPrivate is_private)
 
 LocationEntry::~LocationEntry()
 {
+    g_clear_handle_id(&m_loading_pulse_source_id, g_source_remove);
     g_signal_handlers_disconnect_by_data(gtk_editable_get_delegate(GTK_EDITABLE(m_entry)), this);
     g_signal_handlers_disconnect_by_data(m_entry, this);
     g_signal_handlers_disconnect_by_data(m_list, this);
@@ -222,6 +223,49 @@ void LocationEntry::set_text(StringView text)
     m_is_setting_text = true;
     gtk_editable_set_text(GTK_EDITABLE(m_entry), ByteString { text }.characters());
     m_is_setting_text = false;
+}
+
+// NB: GtkEntry creates its progress widget only once progress is first used, and leaves it visible even when the
+//     fraction is already zero, so the loading indicator's visibility is managed here too.
+GtkProgressBar* LocationEntry::progress_bar()
+{
+    if (m_progress_bar)
+        return m_progress_bar;
+    gtk_entry_set_progress_pulse_step(m_entry, 0.15);
+    for (auto* child = gtk_widget_get_first_child(GTK_WIDGET(m_entry)); child; child = gtk_widget_get_next_sibling(child)) {
+        if (GTK_IS_PROGRESS_BAR(child)) {
+            m_progress_bar = GTK_PROGRESS_BAR(child);
+            break;
+        }
+    }
+    return m_progress_bar;
+}
+
+void LocationEntry::set_loading(bool is_loading)
+{
+    if (m_is_loading == is_loading)
+        return;
+    m_is_loading = is_loading;
+
+    if (is_loading) {
+        // NB: There is no fraction of a page's load to show, so the entry's activity pulses instead of inventing one.
+        // FIXME: Use gtk_entry_set_progress_fraction() if the engine ever reports how much of a load is done.
+        if (auto* bar = progress_bar())
+            gtk_widget_set_visible(GTK_WIDGET(bar), TRUE);
+        gtk_entry_progress_pulse(m_entry);
+        m_loading_pulse_source_id = g_timeout_add(100, +[](gpointer data) -> gboolean {
+            auto* self = static_cast<LocationEntry*>(data);
+            gtk_entry_progress_pulse(self->m_entry);
+            return G_SOURCE_CONTINUE;
+        },
+            this);
+        return;
+    }
+
+    g_clear_handle_id(&m_loading_pulse_source_id, g_source_remove);
+    gtk_entry_set_progress_fraction(m_entry, 0);
+    if (m_progress_bar)
+        gtk_widget_set_visible(GTK_WIDGET(m_progress_bar), FALSE);
 }
 
 void LocationEntry::set_display(WebView::Omnibox::Display const& display)

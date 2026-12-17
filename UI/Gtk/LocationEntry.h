@@ -33,6 +33,9 @@ public:
     // Shows the text of the page, which the user is not typing over.
     void set_text(StringView);
 
+    // Shows the entry's indeterminate progress while the page loads, as GNOME Web's location bar does.
+    void set_loading(bool);
+
     // The user chose where to go: the text they chose, and the page that it goes to, if it is not a search.
     Function<void(String input, Optional<URL::URL>, WebView::OmniboxDestinationKind)> on_navigation;
     // The user is done with the location bar without going anywhere, as by Escape.
@@ -47,6 +50,7 @@ private:
     void text_changed();
     void cursor_changed();
     bool cursor_is_at_end() const;
+    GtkProgressBar* progress_bar();
 
     GtkEntry* m_entry { nullptr };
     GtkWidget* m_popover { nullptr };
@@ -58,6 +62,10 @@ private:
     bool m_is_setting_text { false };
     // Ctrl+Return adds .com to the text, as in other browsers.
     bool m_control_held_on_return { false };
+
+    bool m_is_loading { false };
+    guint m_loading_pulse_source_id { 0 };
+    GtkProgressBar* m_progress_bar { nullptr };
 };
 
 }

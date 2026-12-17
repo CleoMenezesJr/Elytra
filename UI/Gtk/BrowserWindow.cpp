@@ -1153,6 +1153,7 @@ void BrowserWindow::update_navigation_controls()
 
     // NB: The one button reloads the page, or stops it loading while it does, as in GNOME Web.
     auto is_loading = tab && tab->view().is_loading();
+    m_location->set_loading(is_loading);
     gtk_button_set_icon_name(m_reload_button, is_loading ? "process-stop-symbolic" : "view-refresh-symbolic");
     gtk_widget_set_tooltip_text(GTK_WIDGET(m_reload_button), is_loading ? "Stop" : "Reload");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(m_reload_button), is_loading ? "win.stop" : "win.reload");
