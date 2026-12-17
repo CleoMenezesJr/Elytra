@@ -12,3 +12,16 @@ popover.menu.extension-menu separator {
 popover.menu list > row.extension-row > box {
   min-height: 34px;
 }
+
+/* NB: The swipe arrows sit over the page. On a dark page the dark OSD plate fades into the page, so they turn their
+   colors over there: a light plate keeps the circle apart from the page and a dark arrow contrasts with the plate. */
+button.osd.swipe-indicator.on-dark-page {
+  color: RGB(0 0 0 / 90%);
+  background-color: RGB(255 255 255 / 65%);
+}
+
+@media (prefers-contrast: more) {
+  button.osd.swipe-indicator.on-dark-page {
+    box-shadow: 0 0 0 1px RGB(255 255 255 / 90%);
+  }
+}

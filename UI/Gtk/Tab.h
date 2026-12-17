@@ -156,6 +156,7 @@ private:
     GtkWidget* m_swipe_back_indicator { nullptr };
     GtkWidget* m_swipe_forward_indicator { nullptr };
     void update_swipe_indicator(double progress);
+    void update_swipe_indicator_colors();
     AdwTabPage* m_page { nullptr };
 
     // The page's dialog on display, which the page may also close itself.

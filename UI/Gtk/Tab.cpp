@@ -62,6 +62,7 @@ Tab::Tab(BrowserWindow& window, DeferredTab deferred_tab, WebView::IsPrivate is_
         auto* indicator = gtk_button_new_from_icon_name(back ? "go-previous-symbolic" : "go-next-symbolic");
         gtk_widget_add_css_class(indicator, "osd");
         gtk_widget_add_css_class(indicator, "circular");
+        gtk_widget_add_css_class(indicator, "swipe-indicator");
         gtk_widget_set_halign(indicator, back ? GTK_ALIGN_START : GTK_ALIGN_END);
         gtk_widget_set_valign(indicator, GTK_ALIGN_CENTER);
         gtk_widget_set_can_target(indicator, FALSE);
@@ -505,6 +506,7 @@ void Tab::set_hovered_link(Optional<URL::URL const&> url)
 void Tab::set_up_view_callbacks()
 {
     auto& view = *m_view;
+    update_swipe_indicator_colors();
 
     view.on_title_change = [this](Utf16String const& title) {
         m_title = title;
@@ -524,6 +526,7 @@ void Tab::set_up_view_callbacks()
     };
 
     view.on_state_change = [this](Hub::ViewState const&) {
+        update_swipe_indicator_colors();
         update_audio_indicator();
         m_window.view_state_did_change(*this);
     };
@@ -1117,9 +1120,27 @@ PasskeyPrompt& Tab::passkey_prompt()
     return *m_passkey_prompt;
 }
 
+// NB: WCAG puts the relative luminance where black and white contrast equally with a background at about 0.179, so a
+//     darker page gets the indicator's colors turned over.
+static constexpr double dark_page_luminance_threshold = 0.179;
+
+void Tab::update_swipe_indicator_colors()
+{
+    auto dark_page = m_view && m_view->page_background_color().relative_luminance() < dark_page_luminance_threshold;
+    for (auto* indicator : { m_swipe_back_indicator, m_swipe_forward_indicator }) {
+        if (!indicator || dark_page == gtk_widget_has_css_class(indicator, "on-dark-page"))
+            continue;
+        if (dark_page)
+            gtk_widget_add_css_class(indicator, "on-dark-page");
+        else
+            gtk_widget_remove_css_class(indicator, "on-dark-page");
+    }
+}
+
 // As GNOME Web's, a crashed page gives way to a page that says so, and offers to load it again.
 void Tab::update_swipe_indicator(double progress)
 {
+    update_swipe_indicator_colors();
     // NB: The arrow comes in from the side it goes to, and is whole once the fingers went far enough.
     static constexpr int margin = 12;
     static constexpr int travel = 48;
