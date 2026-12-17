@@ -2099,6 +2099,7 @@ void BrowserWindow::rebuild_extensions_list()
             gtk_box_append(GTK_BOX(box), build_extension_menu_button(action.extension_id));
 
         auto* row = gtk_list_box_row_new();
+        gtk_widget_add_css_class(GTK_WIDGET(row), "extension-row");
         gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
         // NB: A disabled action still offers its menu, so only the row's activation is off, and its icon and title show
         //     as dimmed.
@@ -2115,17 +2116,16 @@ void BrowserWindow::rebuild_extensions_list()
     gtk_widget_set_visible(m_extensions_separator, gtk_widget_get_first_child(m_extensions_list) != nullptr);
 }
 
-// NB: Each extension that has a menu of its own shows it behind a circular button at the end of its row, like the button
-//     that shows where a finished download went: the options page of the extension, and the items that it made for the
-//     menu of its toolbar button, which come last as in other browsers.
+// NB: Each extension that has a menu of its own shows it behind a flat menu button at the end of its row: the options
+//     page of the extension, and the items that it made for the menu of its toolbar button, which come last as in
+//     other browsers.
 GtkWidget* BrowserWindow::build_extension_menu_button(String const& extension_id)
 {
     auto* button = gtk_menu_button_new();
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(button), "view-more-symbolic");
     gtk_widget_set_tooltip_text(button, "More Options");
     gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
-    gtk_widget_set_receives_default(button, FALSE);
-    gtk_widget_add_css_class(button, "circular");
+    gtk_widget_add_css_class(button, "flat");
     g_object_set_data_full(G_OBJECT(button), "extension-id", g_strdup(extension_id.to_byte_string().characters()), g_free);
     gtk_menu_button_set_create_popup_func(GTK_MENU_BUTTON(button), [](GtkMenuButton* button, gpointer data) {
         auto* self = static_cast<BrowserWindow*>(data);
@@ -2154,6 +2154,8 @@ GtkWidget* BrowserWindow::build_extension_menu_button(String const& extension_id
         auto* model = menu.take_menu();
         auto* actions = menu.take_actions();
         gtk_menu_button_set_menu_model(button, model);
+        if (auto* popover = gtk_menu_button_get_popover(button))
+            gtk_widget_add_css_class(GTK_WIDGET(popover), "extension-menu");
         gtk_widget_insert_action_group(GTK_WIDGET(button), "extension", actions);
         g_object_unref(model);
         g_object_unref(actions);

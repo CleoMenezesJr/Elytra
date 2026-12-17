@@ -30,6 +30,7 @@
 #include <UI/Qt/WebUIPage.h>
 
 extern "C" void ladybird_epiphany_register_resource(void);
+extern "C" void ladybird_elytra_register_resource(void);
 
 namespace Ladybird {
 
@@ -147,6 +148,20 @@ void Application::did_spawn_hub(Core::Process process)
     m_hub_process = move(process);
 }
 
+static void load_elytra_resources()
+{
+    static bool loaded = false;
+    if (exchange(loaded, true))
+        return;
+
+    ladybird_elytra_register_resource();
+    auto* display = gdk_display_get_default();
+    auto* provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_resource(provider, "/org/ladybird/Ladybird/elytra.css");
+    gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
+}
+
 // NB: GNOME Web's widgets that the browser uses bring their own style and icons.
 static void load_epiphany_resources()
 {
@@ -205,6 +220,7 @@ void Application::did_connect_to_hub()
         Application::the().send_ui_info();
     };
     load_epiphany_resources();
+    load_elytra_resources();
 
     // NB: The settings that this process changes, such as the vertical tabs, go to the Hub, which keeps them, as in the
     //     Qt frontend.

@@ -1,0 +1,14 @@
+/* Elytra's own additions to the theme, kept apart from the files from GNOME Web under Epiphany/. */
+
+/* NB: A menu that a row of the extensions popover opens is inside that popover's GtkListBox. libadwaita's
+   `popover.menu list separator { margin: 0; }` then reaches it through the outer popover and takes away the breathing
+   room that `popover.menu separator` gives. Give these menus the space back with a class of their own. */
+popover.menu.extension-menu separator {
+  margin: 6px 0;
+}
+
+/* NB: Every row of the extensions list is as tall as the ones that have a menu button, whose 34px height sets the
+   row content height. */
+popover.menu list > row.extension-row > box {
+  min-height: 34px;
+}

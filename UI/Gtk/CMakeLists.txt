@@ -5,6 +5,7 @@ set(ELYTRA_APPLICATION_ID "io.github.cleomenezesjr.Elytra")
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.14)
 pkg_check_modules(LIBADWAITA REQUIRED IMPORTED_TARGET libadwaita-1>=1.6)
 pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
+find_program(GLIB_COMPILE_RESOURCES glib-compile-resources REQUIRED)
 
 # NB: The parts of the Qt frontend that speak to the Hub and keep the profile's stores have no Qt in them, so this
 #     frontend builds them from where they are.
@@ -27,8 +28,20 @@ set(LADYBIRD_SHARED_UI_SOURCES
     ../Qt/WebUIPage.cpp
 )
 
+# NB: Elytra's own style rules, apart from the files from GNOME Web under Epiphany/.
+set(ELYTRA_RESOURCES_C "${CMAKE_CURRENT_BINARY_DIR}/elytra-resources.c")
+add_custom_command(
+    OUTPUT "${ELYTRA_RESOURCES_C}"
+    COMMAND "${GLIB_COMPILE_RESOURCES}" --generate-source --manual-register --c-name ladybird_elytra
+        --sourcedir "${CMAKE_CURRENT_SOURCE_DIR}"
+        --target "${ELYTRA_RESOURCES_C}" "${CMAKE_CURRENT_SOURCE_DIR}/elytra.gresource.xml"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/elytra.gresource.xml" "${CMAKE_CURRENT_SOURCE_DIR}/elytra.css"
+    VERBATIM
+)
+
 add_library(ladybird_impl STATIC
     ${LADYBIRD_SHARED_UI_SOURCES}
+    "${ELYTRA_RESOURCES_C}"
     Application.cpp
     Bookmarks.cpp
     BookmarksBar.cpp
@@ -57,7 +70,6 @@ add_library(ladybird_impl STATIC
 )
 
 # NB: GNOME Web's own widgets, under its license: see Epiphany/README.md.
-find_program(GLIB_COMPILE_RESOURCES glib-compile-resources REQUIRED)
 set(EPIPHANY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Epiphany")
 set(EPIPHANY_RESOURCES_C "${CMAKE_CURRENT_BINARY_DIR}/epiphany-resources.c")
 add_custom_command(
