@@ -489,8 +489,7 @@ void Application::window_was_destroyed(BrowserWindow& window)
         if (!m_active_window && !m_windows.is_empty())
             m_active_window = m_windows.last().ptr();
         // NB: The user's own ways to close the last window ask the pages and about the downloads first. A page that
-        //     closes its own tab asked nobody, as the page itself wanted to go.
-        // FIXME: Ask about active downloads when a page closes the last tab, as the Qt frontend does.
+        //     closes the last tab asked about the downloads as it did, and not itself, as it wanted to go.
         if (m_windows.is_empty())
             m_event_loop->quit(0);
     });

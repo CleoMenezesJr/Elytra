@@ -86,6 +86,7 @@ public:
     int tab_position(Tab const&) const;
     // Closes the tab, once its page lets it go.
     void close_tab(Tab&);
+    void close_tab_without_asking(Tab&);
     // Closes a tab that isn't worth reopening, such as an empty tab that restored tabs took the place of.
     void close_tab_without_keeping_it(Tab&);
     // A toast that stays until the user restores the tabs or dismisses it.

@@ -21,6 +21,7 @@
 #include <UI/Gtk/Extensions.h>
 #include <UI/Gtk/WebContentView.h>
 #include <UI/Gtk/Tab.h>
+#include <UI/Qt/RemoteDownloads.h>
 #include <ephy-tab-sidebar.h>
 
 namespace Ladybird {
@@ -1106,6 +1107,21 @@ Tab& BrowserWindow::new_tab_for_navigation(Web::HTML::PreparedNavigationDescript
 
 void BrowserWindow::close_tab(Tab& tab)
 {
+    // NB: A page that closes the last tab of the last window takes the browser with it, which asks about the downloads
+    //     first, as in the Qt frontend. The tab stays if the user keeps them.
+    if (adw_tab_view_get_n_pages(m_tab_view) == 1 && Application::the().window_count() == 1 && RemoteDownloads::the().has_active_downloads()) {
+        Application::the().confirm_stop_active_downloads([this, tab = tab.make_weak_ptr()](bool may_quit) {
+            // NB: The window owns its tabs, so while the tab is there, so is the window.
+            if (may_quit && tab)
+                close_tab_without_asking(*tab);
+        });
+        return;
+    }
+    close_tab_without_asking(tab);
+}
+
+void BrowserWindow::close_tab_without_asking(Tab& tab)
+{
     // NB: The page let the tab go already, so it is not asked again.
     m_tabs_closing_without_prompt.set(&tab);
     adw_tab_view_close_page(m_tab_view, tab.page());
@@ -1114,7 +1130,7 @@ void BrowserWindow::close_tab(Tab& tab)
 void BrowserWindow::close_tab_without_keeping_it(Tab& tab)
 {
     m_tabs_closing_without_keeping.set(&tab);
-    close_tab(tab);
+    close_tab_without_asking(tab);
 }
 
 void BrowserWindow::offer_to_restore_tabs(String const& title, Function<void(BrowserWindow&)> on_restore)

@@ -63,6 +63,8 @@ public:
     Tab* reopen_recently_closed_tab(BrowserWindow&, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     // After the browser quit unexpectedly, a toast offers to restore the tabs that were open, as in the Qt frontend.
     void offer_to_restore_unexpectedly_closed_tabs();
+    // Downloads that cannot be resumed stop with the browser, which asks the user first. The others pause.
+    void confirm_stop_active_downloads(Function<void(bool)> on_answer);
     // Brings every window's ways to reopen closed tabs up to date. A window calls it as it records a closed tab, which
     // the session store would only tell of once it has written it out.
     void update_reopen_closed_tab_actions() const;
@@ -195,7 +197,6 @@ private:
 
     // Quitting asks the pages of every window, then about the downloads, before anything closes.
     void ask_windows_to_quit(Vector<GtkWindow*>);
-    void confirm_stop_active_downloads(Function<void(bool)> on_answer);
     void finish_quit();
     bool m_quit_is_being_asked { false };
     bool m_quit_is_finishing { false };
