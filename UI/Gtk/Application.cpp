@@ -8,7 +8,9 @@
 #include <LibCore/BrowserVersion.h>
 #include <AK/LexicalPath.h>
 #include <LibCore/EventLoop.h>
+#include <LibWebCommon/MimeSniff/MimeType.h>
 #include <LibWebCommon/WebView/Utilities.h>
+#include <LibWebView/Utilities.h>
 #include <LibWebView/NotificationBackendFreedesktop.h>
 #include <LibWebView/SystemDescription.h>
 #include <UI/Gtk/Application.h>
@@ -790,15 +792,129 @@ void Application::read_clipboard_text(ClipboardType type, Function<void(Utf16Str
         (*callback)(text ? Utf16String::from_utf8(StringView { text, strlen(text) }) : Utf16String {}); }, heap_callback);
 }
 
+// A read of the clipboard for the page, which goes through the clipboard's formats one at a time, as GTK reads each
+// one asynchronously. As in the Qt frontend, copied files go over as files, and otherwise every type the clipboard
+// offers goes over, with its plain text as one text/plain representation.
+struct ClipboardItemRead {
+    AK_ALLOC_WITH_KMALLOC;
+
+    GdkClipboard* clipboard { nullptr };
+    Vector<ByteString> mime_types;
+    size_t next { 0 };
+    Vector<Web::Clipboard::SystemClipboardRepresentation> representations;
+    Function<void(Web::Clipboard::SystemClipboardItem)> callback;
+};
+
+static void read_next_clipboard_format(OwnPtr<ClipboardItemRead>);
+
+static void finish_clipboard_format(OwnPtr<ClipboardItemRead> read)
+{
+    read->next++;
+    read_next_clipboard_format(move(read));
+}
+
+static void read_next_clipboard_format(OwnPtr<ClipboardItemRead> read)
+{
+    if (read->next == read->mime_types.size()) {
+        auto callback = move(read->callback);
+        callback({ move(read->representations) });
+        return;
+    }
+
+    auto const& mime_type = read->mime_types[read->next];
+    auto* clipboard = read->clipboard;
+    if (mime_type == "text/plain"sv) {
+        // NB: GTK reads the text in whichever of its types the app answers, and gives it as UTF-8.
+        gdk_clipboard_read_text_async(clipboard, nullptr, [](GObject* source, GAsyncResult* result, gpointer user_data) {
+            auto read = adopt_own(*static_cast<ClipboardItemRead*>(user_data));
+            g_autofree char* text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), result, nullptr);
+            read->representations.append({ "text/plain"_string, ByteString { text ? StringView { text, strlen(text) } : StringView {} } });
+            finish_clipboard_format(move(read)); }, read.leak_ptr());
+        return;
+    }
+
+    char const* mime_types[] = { mime_type.characters(), nullptr };
+    gdk_clipboard_read_async(clipboard, mime_types, G_PRIORITY_DEFAULT, nullptr, [](GObject* source, GAsyncResult* result, gpointer user_data) {
+        auto* stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result, nullptr, nullptr);
+        if (!stream) {
+            finish_clipboard_format(adopt_own(*static_cast<ClipboardItemRead*>(user_data)));
+            return;
+        }
+        auto* memory = g_memory_output_stream_new_resizable();
+        g_output_stream_splice_async(memory, stream, static_cast<GOutputStreamSpliceFlags>(G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET), G_PRIORITY_DEFAULT, nullptr, [](GObject* target, GAsyncResult* result, gpointer user_data) {
+            auto read = adopt_own(*static_cast<ClipboardItemRead*>(user_data));
+            if (g_output_stream_splice_finish(G_OUTPUT_STREAM(target), result, nullptr) >= 0) {
+                auto* memory = G_MEMORY_OUTPUT_STREAM(target);
+                auto const* data = static_cast<char const*>(g_memory_output_stream_get_data(memory));
+                auto size = g_memory_output_stream_get_data_size(memory);
+                auto name = String::from_byte_string(read->mime_types[read->next]);
+                if (!name.is_error())
+                    read->representations.append({ name.release_value(), ByteString { data ? StringView { data, size } : StringView {} } });
+            }
+            g_object_unref(target);
+            finish_clipboard_format(move(read)); }, user_data);
+        g_object_unref(stream); }, read.leak_ptr());
+}
+
 void Application::read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> callback) const
 {
-    // FIXME: Read every format that the clipboard offers, not only its text.
-    read_clipboard_text(ClipboardType::Text, [callback = move(callback)](Utf16String text) {
-        Web::Clipboard::SystemClipboardItem item;
-        if (!text.is_empty())
-            item.system_clipboard_representations.append({ "text/plain"_string, text.to_utf8().to_byte_string() });
-        callback(move(item));
-    });
+    auto read = make<ClipboardItemRead>();
+    read->clipboard = clipboard_for(ClipboardType::Text);
+    read->callback = move(callback);
+    auto* formats = gdk_clipboard_get_formats(read->clipboard);
+
+    gsize count = 0;
+    auto const* mime_types = gdk_content_formats_get_mime_types(formats, &count);
+    bool has_plain_text = false;
+    for (gsize i = 0; i < count; ++i) {
+        auto mime_type = StringView { mime_types[i], strlen(mime_types[i]) };
+        if (mime_type == "text/uri-list"sv)
+            continue;
+        // NB: Not every target is a type, as with the X11 selection targets such as SAVE_TARGETS, which are not data.
+        auto parsed = Web::MimeSniff::MimeType::parse(mime_type);
+        if (!parsed.has_value())
+            continue;
+        if (parsed->essence() == "text/plain"sv) {
+            if (!exchange(has_plain_text, true))
+                read->mime_types.append("text/plain"sv);
+            continue;
+        }
+        read->mime_types.append(mime_type);
+    }
+
+    // Copied files go over as the files themselves, as a file manager's copy is pasted into a page's file input or
+    // drop zone.
+    if (gdk_content_formats_contain_gtype(formats, GDK_TYPE_FILE_LIST)) {
+        gdk_clipboard_read_value_async(read->clipboard, GDK_TYPE_FILE_LIST, G_PRIORITY_DEFAULT, nullptr, [](GObject* source, GAsyncResult* result, gpointer user_data) {
+            auto read = adopt_own(*static_cast<ClipboardItemRead*>(user_data));
+            if (auto const* value = gdk_clipboard_read_value_finish(GDK_CLIPBOARD(source), result, nullptr)) {
+                for (auto* files = static_cast<GSList*>(g_value_get_boxed(value)); files; files = files->next) {
+                    g_autofree char* path = g_file_get_path(G_FILE(files->data));
+                    if (!path)
+                        continue;
+                    auto file = WebView::create_selected_file(ByteString { path, strlen(path) });
+                    if (file.is_error()) {
+                        warnln("Unable to open clipboard file {}: {}", path, file.error());
+                        continue;
+                    }
+                    g_autofree char* content_type = g_content_type_guess(path, nullptr, 0, nullptr);
+                    g_autofree char* mime_type = content_type ? g_content_type_get_mime_type(content_type) : nullptr;
+                    auto name = String::from_utf8(mime_type ? StringView { mime_type, strlen(mime_type) } : "application/octet-stream"sv);
+                    if (!name.is_error())
+                        read->representations.append({ name.release_value(), file.release_value() });
+                }
+            }
+            if (!read->representations.is_empty()) {
+                auto callback = move(read->callback);
+                callback({ move(read->representations) });
+                return;
+            }
+            // NB: The other types go over when none of the files could be read.
+            read_next_clipboard_format(move(read)); }, read.leak_ptr());
+        return;
+    }
+
+    read_next_clipboard_format(move(read));
 }
 
 void Application::update_tabs_display() const
