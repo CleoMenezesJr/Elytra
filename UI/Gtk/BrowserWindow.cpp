@@ -604,7 +604,7 @@ void BrowserWindow::sync_appearance()
     gtk_widget_set_visible(m_home_button, appearance.show_home_button);
     m_bookmarks_bar->sync_visibility();
     sync_feedback_menu();
-    gtk_widget_set_visible(m_tab_overview_button, appearance.show_all_tabs_button && !m_toolbar_is_in_sidebar);
+    gtk_widget_set_visible(m_tab_overview_button, appearance.show_all_tabs_button && !m_tab_sidebar_shown);
 
     auto color_scheme = ADW_COLOR_SCHEME_DEFAULT;
     if (appearance.interface_theme == WebView::ThemePreference::Light)
@@ -802,6 +802,39 @@ void BrowserWindow::reopen_closed_unit(ClosedSessionUnit unit, bool is_source_wi
 void BrowserWindow::update_reopen_closed_tab_action()
 {
     set_action_enabled("reopen-closed-tab", session().has_closed_units());
+    rebuild_closed_tabs_menu();
+}
+
+void BrowserWindow::rebuild_closed_tabs_menu()
+{
+    if (!m_sidebar_closed_tabs_button)
+        return;
+    // NB: As many as the Qt frontend lists.
+    static constexpr size_t closed_tabs_listed = 5;
+    auto units = session().recently_closed_units(closed_tabs_listed);
+    gtk_widget_set_sensitive(m_sidebar_closed_tabs_button, !units.is_empty());
+
+    MenuBuilder menu { "closed-tabs"sv };
+    for (auto const& unit : units) {
+        String label;
+        if (unit.was_window) {
+            label = unit.tab_count == 1 ? "Window with 1 tab"_string : MUST(String::formatted("Window with {} tabs", unit.tab_count));
+        } else {
+            Optional<WebView::HistoryEntry> entry;
+            if (m_is_private == WebView::IsPrivate::No)
+                entry = ApplicationCore::history_store().entry_for_url(unit.active_url);
+            label = entry.has_value() && entry->title.has_value() && !entry->title->is_empty() ? *entry->title : unit.active_url.serialize();
+        }
+        // NB: An underscore in a title is shown, not taken for a mnemonic.
+        label = MUST(label.replace("_"sv, "__"sv, ReplaceMode::All));
+        menu.add_item(label, [this, id = unit.id] { Application::the().reopen_recently_closed_tab(*this, id); });
+    }
+    auto* model = menu.take_menu();
+    auto* actions = menu.take_actions();
+    gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(m_sidebar_closed_tabs_button), model);
+    gtk_widget_insert_action_group(m_sidebar_closed_tabs_button, "closed-tabs", actions);
+    g_object_unref(model);
+    g_object_unref(actions);
 }
 
 void BrowserWindow::save_page_as()
@@ -1395,11 +1428,26 @@ void BrowserWindow::build_tab_sidebar(GtkWidget* content)
     adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_header_bar);
     adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_location_bar);
     adw_toolbar_view_set_content(m_sidebar_toolbar_view, m_tab_sidebar);
-    // NB: With everything in the sidebar, the bookmarks bar would be the only bar left above the page. So the bookmarks
-    //     are a menu at the foot of the sidebar instead, as in the Qt frontend.
+    // NB: The foot of the sidebar holds what is done with the tabs as a whole, the ones closed last and the overview of
+    //     all of them, and the bookmarks as a menu, as the Qt frontend has them with everything in the sidebar.
     m_sidebar_bottom_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_add_css_class(m_sidebar_bottom_bar, "toolbar");
+    m_sidebar_closed_tabs_button = gtk_menu_button_new();
+    gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(m_sidebar_closed_tabs_button), "document-open-recent-symbolic");
+    gtk_widget_set_tooltip_text(m_sidebar_closed_tabs_button, "Recently Closed Tabs");
+    gtk_menu_button_set_direction(GTK_MENU_BUTTON(m_sidebar_closed_tabs_button), GTK_ARROW_UP);
+    gtk_widget_set_sensitive(m_sidebar_closed_tabs_button, FALSE);
+    gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), m_sidebar_closed_tabs_button);
+    m_sidebar_overview_button = gtk_button_new_from_icon_name("view-grid-symbolic");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(m_sidebar_overview_button), "win.tab-overview");
+    gtk_widget_set_tooltip_text(m_sidebar_overview_button, "View Open Tabs");
+    gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), m_sidebar_overview_button);
+    auto* footer_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(footer_spacer, TRUE);
+    gtk_widget_set_vexpand(footer_spacer, TRUE);
+    gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), footer_spacer);
     auto* bookmarks_button = gtk_menu_button_new();
+    m_sidebar_bookmarks_button = bookmarks_button;
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(bookmarks_button), "user-bookmarks-symbolic");
     gtk_widget_set_tooltip_text(bookmarks_button, "Bookmarks");
     gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(bookmarks_button), m_bookmarks_bar->menu());
@@ -1532,6 +1580,13 @@ void BrowserWindow::sync_tab_sidebar()
     set_toolbar_in_sidebar(toolbar_in_sidebar);
     auto sidebar_at_end = adw_overlay_split_view_get_sidebar_position(m_tab_split_view) == GTK_PACK_END;
     gtk_widget_set_visible(m_sidebar_header_bar, shown && !overlaid && !toolbar_in_sidebar && sidebar_at_end);
+    // NB: The foot of the sidebar is there whenever the sidebar is, and has the overview of the tabs in place of the
+    //     header bar's button. A sidebar of icons stacks its buttons.
+    gtk_widget_set_visible(m_sidebar_bottom_bar, shown);
+    gtk_orientable_set_orientation(GTK_ORIENTABLE(m_sidebar_bottom_bar), shows_icons_only ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
+    auto show_all_tabs_button = ApplicationCore::settings().appearance().show_all_tabs_button;
+    gtk_widget_set_visible(m_sidebar_overview_button, show_all_tabs_button);
+    gtk_widget_set_visible(m_tab_overview_button, show_all_tabs_button && !shown);
     // NB: The sidebar has its own button for a new tab.
     gtk_widget_set_visible(m_new_tab_button, !shown);
 }
@@ -1548,7 +1603,6 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
         move_header_bar_to_bottom(false);
     m_toolbar_is_in_sidebar = in_sidebar;
 
-    gtk_widget_set_visible(m_sidebar_bottom_bar, in_sidebar);
     gtk_widget_set_visible(m_bookmarks_bar->widget(), !in_sidebar);
 
     g_object_ref(m_header_bar);
@@ -1567,8 +1621,6 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
         adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_location_bar);
         gtk_box_append(GTK_BOX(m_sidebar_location_box), m_location_clamp);
         gtk_widget_set_visible(m_sidebar_location_bar, TRUE);
-        // NB: The tabs are in the sidebar, so there is no use for the overview of them.
-        gtk_widget_set_visible(m_tab_overview_button, FALSE);
     } else {
         adw_toolbar_view_remove(m_sidebar_toolbar_view, m_header_bar);
         gtk_box_remove(GTK_BOX(m_sidebar_location_box), m_location_clamp);
@@ -1583,7 +1635,6 @@ void BrowserWindow::set_toolbar_in_sidebar(bool in_sidebar)
         adw_toolbar_view_add_top_bar(m_toolbar_view, GTK_WIDGET(m_tab_bar));
         adw_toolbar_view_add_top_bar(m_toolbar_view, m_bookmarks_bar->widget());
         adw_toolbar_view_add_top_bar(m_toolbar_view, GTK_WIDGET(m_find_bar));
-        gtk_widget_set_visible(m_tab_overview_button, ApplicationCore::settings().appearance().show_all_tabs_button);
     }
 
     g_object_unref(m_find_bar);

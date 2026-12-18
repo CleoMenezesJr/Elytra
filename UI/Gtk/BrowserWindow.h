@@ -53,6 +53,8 @@ public:
     // The store of the window's session, the private one for a private window.
     SessionStore& session() const;
     void update_reopen_closed_tab_action();
+    // The menu of the sidebar's footer lists the tabs and windows closed last, which a click opens again.
+    void rebuild_closed_tabs_menu();
     // The window closes, which the session store keeps for reopening, or as an open one while the browser quits. The
     // tabs that close with it are not closed one by one.
     void record_closing();
@@ -234,6 +236,9 @@ private:
     GtkWidget* m_sidebar_location_bar { nullptr };
     GtkWidget* m_sidebar_location_box { nullptr };
     GtkWidget* m_sidebar_bottom_bar { nullptr };
+    GtkWidget* m_sidebar_closed_tabs_button { nullptr };
+    GtkWidget* m_sidebar_overview_button { nullptr };
+    GtkWidget* m_sidebar_bookmarks_button { nullptr };
     GtkWidget* m_sidebar_header_bar { nullptr };
     bool m_toolbar_is_in_sidebar { false };
     AdwAnimation* m_tab_sidebar_width_animation { nullptr };
