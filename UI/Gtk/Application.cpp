@@ -19,6 +19,7 @@
 #include <UI/Gtk/DebugMenu.h>
 #include <UI/Gtk/EventLoopImplementationGtk.h>
 #include <UI/Gtk/Extensions.h>
+#include <UI/Gtk/MprisPlayer.h>
 #include <UI/Gtk/Tab.h>
 #include <UI/Qt/DefaultBrowserLinux.h>
 #include <UI/Qt/DownloadsPage.h>
@@ -1013,6 +1014,23 @@ void Application::display_error_dialog(StringView error_message) const
 void Application::display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version)
 {
     display_error_dialog(MUST(String::formatted(BROWSER_NAME " was built with OpenSSL {}, but its network library uses OpenSSL {}. Secure connections may fail.", linked_openssl_version, curl_openssl_version)));
+}
+
+WebView::MediaSessionPlatformBackend* Application::media_session_platform_backend()
+{
+    if (browser_options().headless_mode.has_value())
+        return nullptr;
+    if (!m_media_session_platform_backend && !m_media_session_platform_backend_is_unavailable) {
+        m_media_session_platform_backend = MprisPlayer::create();
+        m_media_session_platform_backend_is_unavailable = !m_media_session_platform_backend;
+        if (m_media_session_platform_backend) {
+            m_media_session_platform_backend->on_action = [](Web::Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek) {
+                if (auto* hub = HubConnection::the_if_connected())
+                    hub->async_media_session_action(action, seek_offset, seek_time, fast_seek);
+            };
+        }
+    }
+    return m_media_session_platform_backend.ptr();
 }
 
 OwnPtr<WebView::NotificationBackend> Application::create_notification_backend()

@@ -163,8 +163,8 @@ private:
     virtual void set_picture_in_picture_video_size(u64, Gfx::IntSize) override { }
     virtual void close_picture_in_picture_window(u64) override { }
 
-    // FIXME: MPRIS, so that the desktop's media controls reach the page.
-    virtual WebView::MediaSessionPlatformBackend* media_session_platform_backend() override { return nullptr; }
+    // The desktop's media controls reach the page's media session over MPRIS.
+    virtual WebView::MediaSessionPlatformBackend* media_session_platform_backend() override;
     virtual OwnPtr<WebView::NotificationBackend> create_notification_backend() override;
     virtual void focus_view_from_notification(u64 view_id) override;
     virtual void open_url_in_new_tab_from_notification(URL::URL const&, Optional<u64> view_id, WebView::IsPrivate) override;
@@ -205,6 +205,8 @@ private:
     BackgroundTabLoader m_background_tab_loader;
     Vector<NonnullOwnPtr<BrowserWindow>> m_windows;
     BrowserWindow* m_active_window { nullptr };
+    OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
+    bool m_media_session_platform_backend_is_unavailable { false };
     bool m_has_debug_actions { false };
 };
 

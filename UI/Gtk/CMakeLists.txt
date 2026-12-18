@@ -43,6 +43,7 @@ add_library(ladybird_impl STATIC
     ${LADYBIRD_SHARED_UI_SOURCES}
     "${ELYTRA_RESOURCES_C}"
     Application.cpp
+    MprisPlayer.cpp
     Bookmarks.cpp
     BookmarksBar.cpp
     BookmarksPage.cpp
