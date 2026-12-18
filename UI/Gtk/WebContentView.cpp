@@ -211,7 +211,8 @@ Hub::View::InitialState WebContentView::initial_state_for(GtkWidget*, WebView::I
     return {
         .is_private = is_private,
         .device_pixel_ratio = 1.0,
-        // FIXME: Tell the Hub of the display, its refresh rate and its HDR headroom, which GDK knows of the monitor.
+        // NB: The view tells the Hub of its monitor once it is shown, as it does of its scale. GDK does not tell a
+        //     monitor's HDR headroom, so the page learns of none, as in the Qt frontend away from macOS.
         .display_id = {},
         .high_dynamic_range_headroom = {},
         .system_theme = system_theme(),
@@ -288,6 +289,45 @@ void WebContentView::did_change_scale_factor()
 {
     did_allocate(gtk_widget_get_width(widget()), gtk_widget_get_height(widget()));
     update_screen_rects();
+    update_display();
+}
+
+// Pages animate at the refresh rate of the monitor that the window is on, as in the Qt frontend.
+void WebContentView::update_display()
+{
+    auto* native = gtk_widget_get_native(widget());
+    auto* surface = native ? gtk_native_get_surface(native) : nullptr;
+    if (!surface)
+        return;
+
+    // NB: The window learns of its monitor after it is shown, and of another one when it moves there.
+    if (!g_object_get_data(G_OBJECT(surface), "ladybird-watches-monitor")) {
+        g_object_set_data(G_OBJECT(surface), "ladybird-watches-monitor", GINT_TO_POINTER(1));
+        g_signal_connect_object(surface, "enter-monitor", G_CALLBACK(+[](GdkSurface*, GdkMonitor*, GtkWidget* widget) {
+            if (auto* view = ladybird_web_view_get_impl(LADYBIRD_WEB_VIEW(widget)))
+                view->update_display();
+        }),
+            widget(), G_CONNECT_DEFAULT);
+    }
+
+    auto* monitor = gdk_display_get_monitor_at_surface(gdk_surface_get_display(surface), surface);
+    if (!monitor)
+        return;
+
+    // NB: GDK has no identifier of a monitor that outlives it, and the compositor only groups the views of one display by
+    //     it, as in the Qt frontend away from macOS and Windows.
+    static u64 next_display_id = 1;
+    static HashMap<GdkMonitor*, u64> display_ids;
+    auto display_id = display_ids.ensure(monitor, [] { return next_display_id++; });
+    auto refresh_rate = gdk_monitor_get_refresh_rate(monitor) / 1000.0;
+    if (refresh_rate <= 0)
+        refresh_rate = 60;
+
+    if (m_monitor_display_id == display_id && m_monitor_refresh_rate == refresh_rate)
+        return;
+    m_monitor_display_id = display_id;
+    m_monitor_refresh_rate = refresh_rate;
+    set_display_metadata(display_id, refresh_rate, {});
 }
 
 void WebContentView::did_change_mapped(bool mapped)

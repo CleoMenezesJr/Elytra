@@ -299,3 +299,8 @@ void ladybird_web_view_set_impl(LadybirdWebView* self, Ladybird::WebContentView*
 {
     self->impl = impl;
 }
+
+Ladybird::WebContentView* ladybird_web_view_get_impl(LadybirdWebView* self)
+{
+    return self->impl;
+}

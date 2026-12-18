@@ -24,3 +24,4 @@ struct LadybirdWebView;
 GType ladybird_web_view_get_type(void);
 LadybirdWebView* ladybird_web_view_new(void);
 void ladybird_web_view_set_impl(LadybirdWebView*, Ladybird::WebContentView*);
+Ladybird::WebContentView* ladybird_web_view_get_impl(LadybirdWebView*);

@@ -34,6 +34,7 @@ public:
     void snapshot(GtkSnapshot*);
     void did_allocate(int width, int height);
     void did_change_scale_factor();
+    void update_display();
     void did_change_focus(bool has_focus);
     void did_move_pointer_to(double x, double y)
     {
@@ -108,6 +109,9 @@ private:
 
     LadybirdWebView* m_widget { nullptr };
     Web::DevicePixelSize m_viewport_size;
+    // The monitor the view last told the Hub of, and its refresh rate.
+    Optional<u64> m_monitor_display_id;
+    double m_monitor_refresh_rate { 0 };
     double m_last_pointer_x { 0 };
     double m_last_pointer_y { 0 };
 
