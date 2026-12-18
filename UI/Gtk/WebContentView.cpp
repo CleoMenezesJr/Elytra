@@ -121,9 +121,8 @@ WebContentView::WebContentView(Optional<u64> hub_view_id, WebView::IsPrivate is_
     // NB: The options show in a menu of the system's, in the system's font, as the GNOME HIG has menus. The font size
     //     of the select is the page's look, which the Qt frontend copies into its own menu.
     on_request_select_dropdown = [this](u64 request_id, Gfx::IntRect select_rect, float, Vector<Web::HTML::SelectItem> items) {
-        // FIXME: Offer the suggestions of a datalist as the user types, in a popover that leaves the focus in the input.
         if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
-            select_dropdown_closed(request_id, {});
+            show_data_list_suggestions(request_id, select_rect, items);
             return;
         }
         show_select_dropdown(request_id, select_rect, items);
@@ -133,6 +132,7 @@ WebContentView::WebContentView(Optional<u64> hub_view_id, WebView::IsPrivate is_
     on_close_select_dropdown = [this] {
         m_select_dropdown_request_id = {};
         close_popover_menu(m_select_dropdown);
+        hide_data_list_suggestions();
     };
 
     setup_drop_target();
@@ -192,7 +192,7 @@ WebContentView::~WebContentView()
     gtk_im_context_set_client_widget(m_im_context, nullptr);
     g_object_unref(m_im_context);
     // NB: The widget goes along with the view, so its popovers leave it now, while nothing is left to pick in them.
-    for (auto* popover : { m_context_menu, m_select_dropdown }) {
+    for (auto* popover : { m_context_menu, m_select_dropdown, m_data_list_popover }) {
         if (!popover)
             continue;
         g_signal_handlers_disconnect_by_data(popover, this);
@@ -402,8 +402,10 @@ void WebContentView::did_change_focus(bool has_focus)
     } else {
         gtk_im_context_focus_out(m_im_context);
     }
-    if (!has_focus)
+    if (!has_focus) {
         hide_validation_message();
+        dismiss_data_list_suggestions({});
+    }
     // NB: A view without the focus does not hold the pointer, which goes back to the user.
     if (!has_focus && pointer_is_locked())
         give_up_pointer_lock();
@@ -486,8 +488,11 @@ void WebContentView::enqueue_locked_pointer_event(Web::MouseEvent event, double 
 
 void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, double x, double y, unsigned button, GdkModifierType state, int click_count)
 {
-    if (type == Web::MouseEvent::Type::MouseDown)
+    if (type == Web::MouseEvent::Type::MouseDown) {
         hide_validation_message();
+        // NB: A click in the page, as outside the suggestions, dismisses them without a choice.
+        dismiss_data_list_suggestions({});
+    }
     // NB: The compositor reports how far a locked pointer moves, so the moves of the cursor do not count twice.
     if (pointer_is_locked() && type == Web::MouseEvent::Type::MouseMove)
         return;
@@ -1079,6 +1084,110 @@ void WebContentView::show_select_dropdown(u64 request_id, Gfx::IntRect select_re
         });
     }),
         this);
+}
+
+// NB: The suggestions of a datalist show below the input as the user types, as the location bar's do: the popover takes
+//     no focus, so typing goes on in the input and the page moves the highlight with the arrow keys.
+void WebContentView::show_data_list_suggestions(u64 request_id, Gfx::IntRect input_rect, Vector<Web::HTML::SelectItem> const& items)
+{
+    // NB: The user dismissed these suggestions; the page asks again once the input changes.
+    if (m_data_list_request_id == request_id && m_data_list_popover && !gtk_widget_get_visible(m_data_list_popover))
+        return;
+    if (!gtk_widget_has_focus(widget())) {
+        hide_data_list_suggestions();
+        select_dropdown_closed(request_id, {});
+        return;
+    }
+    m_data_list_request_id = request_id;
+
+    if (!m_data_list_popover) {
+        m_data_list = GTK_LIST_BOX(gtk_list_box_new());
+        gtk_list_box_set_selection_mode(m_data_list, GTK_SELECTION_SINGLE);
+        gtk_list_box_set_activate_on_single_click(m_data_list, TRUE);
+        gtk_widget_set_focusable(GTK_WIDGET(m_data_list), FALSE);
+        g_signal_connect_swapped(m_data_list, "row-activated", G_CALLBACK(+[](WebContentView* self, GtkListBoxRow* row) {
+            auto id = static_cast<u32>(reinterpret_cast<uintptr_t>(g_object_get_data(G_OBJECT(row), "suggestion-id")));
+            self->dismiss_data_list_suggestions(id);
+        }),
+            this);
+
+        auto* scrolled = gtk_scrolled_window_new();
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scrolled), TRUE);
+        gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrolled), 300);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), GTK_WIDGET(m_data_list));
+
+        m_data_list_popover = gtk_popover_new();
+        gtk_popover_set_child(GTK_POPOVER(m_data_list_popover), scrolled);
+        gtk_popover_set_has_arrow(GTK_POPOVER(m_data_list_popover), FALSE);
+        gtk_popover_set_autohide(GTK_POPOVER(m_data_list_popover), FALSE);
+        gtk_popover_set_position(GTK_POPOVER(m_data_list_popover), GTK_POS_BOTTOM);
+        gtk_widget_set_can_focus(m_data_list_popover, FALSE);
+        gtk_widget_set_halign(m_data_list_popover, GTK_ALIGN_START);
+        gtk_widget_add_css_class(m_data_list_popover, "menu");
+        gtk_widget_add_css_class(m_data_list_popover, "suggestions");
+        gtk_widget_set_parent(m_data_list_popover, widget());
+    }
+
+    gtk_list_box_remove_all(m_data_list);
+    GtkListBoxRow* highlighted = nullptr;
+    for (auto const& item : items) {
+        if (!item.has<Web::HTML::DataListSuggestion>())
+            continue;
+        auto const& suggestion = item.get<Web::HTML::DataListSuggestion>();
+        auto* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        auto* value = gtk_label_new(suggestion.value.to_utf8().to_byte_string().characters());
+        gtk_label_set_xalign(GTK_LABEL(value), 0);
+        gtk_label_set_ellipsize(GTK_LABEL(value), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(value, TRUE);
+        gtk_box_append(GTK_BOX(box), value);
+        if (!suggestion.label.is_empty()) {
+            auto* label = gtk_label_new(suggestion.label.to_utf8().to_byte_string().characters());
+            gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+            gtk_widget_add_css_class(label, "dim-label");
+            gtk_box_append(GTK_BOX(box), label);
+        }
+        auto* row = gtk_list_box_row_new();
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
+        gtk_widget_set_focusable(row, FALSE);
+        g_object_set_data(G_OBJECT(row), "suggestion-id", reinterpret_cast<gpointer>(static_cast<uintptr_t>(suggestion.id)));
+        gtk_list_box_append(m_data_list, row);
+        if (suggestion.highlighted)
+            highlighted = GTK_LIST_BOX_ROW(row);
+    }
+    if (highlighted)
+        gtk_list_box_select_row(m_data_list, highlighted);
+    else
+        gtk_list_box_unselect_all(m_data_list);
+
+    auto device_pixel_ratio = this->device_pixel_ratio();
+    GdkRectangle rect {
+        static_cast<int>(input_rect.x() / device_pixel_ratio),
+        static_cast<int>(input_rect.y() / device_pixel_ratio),
+        max(1, static_cast<int>(input_rect.width() / device_pixel_ratio)),
+        max(1, static_cast<int>(input_rect.height() / device_pixel_ratio)),
+    };
+    gtk_widget_set_size_request(m_data_list_popover, rect.width, -1);
+    gtk_popover_set_pointing_to(GTK_POPOVER(m_data_list_popover), &rect);
+    if (!gtk_widget_get_visible(m_data_list_popover))
+        gtk_popover_popup(GTK_POPOVER(m_data_list_popover));
+    // NB: The highlighted suggestion stays in sight as the page moves the highlight past the ones that show.
+    if (auto* viewport = gtk_widget_get_parent(GTK_WIDGET(m_data_list)); highlighted && GTK_IS_VIEWPORT(viewport))
+        gtk_viewport_scroll_to(GTK_VIEWPORT(viewport), GTK_WIDGET(highlighted), nullptr);
+}
+
+void WebContentView::hide_data_list_suggestions()
+{
+    if (m_data_list_popover && gtk_widget_get_visible(m_data_list_popover))
+        gtk_popover_popdown(GTK_POPOVER(m_data_list_popover));
+}
+
+void WebContentView::dismiss_data_list_suggestions(Optional<u32> choice)
+{
+    if (!m_data_list_popover || !gtk_widget_get_visible(m_data_list_popover) || !m_data_list_request_id.has_value())
+        return;
+    hide_data_list_suggestions();
+    select_dropdown_closed(*m_data_list_request_id, choice);
 }
 
 void WebContentView::select_dropdown_did_close()

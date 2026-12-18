@@ -100,6 +100,10 @@ private:
     void enqueue_locked_pointer_event(Web::MouseEvent, double dx, double dy);
 
     void show_select_dropdown(u64 request_id, Gfx::IntRect select_rect, Vector<Web::HTML::SelectItem> const&);
+    void show_data_list_suggestions(u64 request_id, Gfx::IntRect input_rect, Vector<Web::HTML::SelectItem> const&);
+    void hide_data_list_suggestions();
+    // The page hears once of the suggestions that it asked to show: the one the user picked, if any.
+    void dismiss_data_list_suggestions(Optional<u32> choice);
     void select_dropdown_did_close();
 
     LadybirdWebView* m_widget { nullptr };
@@ -160,6 +164,9 @@ private:
     // The request that the dropdown on display answers, once the user picks an option or closes it.
     Optional<u64> m_select_dropdown_request_id;
     Optional<u32> m_select_dropdown_choice;
+    GtkWidget* m_data_list_popover { nullptr };
+    GtkListBox* m_data_list { nullptr };
+    Optional<u64> m_data_list_request_id;
 };
 
 }
