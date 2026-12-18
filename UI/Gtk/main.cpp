@@ -64,8 +64,13 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto const& browser_options = Ladybird::Application::browser_options();
     auto startup_urls = Ladybird::Extensions::take_out_packages(browser_options.urls);
     auto asked_for_pages = !browser_options.raw_urls.is_empty() && !startup_urls.is_empty();
-    // FIXME: On a private launch, bring back the regular session once the user opens a regular window.
-    auto* restored_window = app->restore_previous_session();
+    // NB: A private launch leaves the regular session for later: it comes back with the first regular window that the
+    //     user opens.
+    Ladybird::BrowserWindow* restored_window = nullptr;
+    if (browser_options.new_window == WebView::NewWindow::Private)
+        app->restore_previous_session_with_first_regular_window();
+    else
+        restored_window = app->restore_previous_session();
 
     if (browser_options.new_window == WebView::NewWindow::Private) {
         app->new_window(startup_urls, WebView::IsPrivate::Yes);

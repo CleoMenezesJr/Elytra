@@ -248,6 +248,15 @@ void Application::did_connect_to_hub()
 
 BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WebView::IsPrivate is_private, Optional<u64> hub_view_id, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation)
 {
+    if (is_private == WebView::IsPrivate::No && m_regular_session_waits_for_window) {
+        m_regular_session_waits_for_window = false;
+        // NB: The restored windows take the place of a window with only the new tab page. A window asked for with pages
+        //     opens next to them.
+        auto* restored_window = restore_previous_session();
+        if (restored_window && !hub_view_id.has_value() && !initial_navigation.has_value() && initial_urls.is_empty())
+            return *restored_window;
+    }
+
     auto& window_ref = add_window(is_private);
 
     if (hub_view_id.has_value()) {

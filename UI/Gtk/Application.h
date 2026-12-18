@@ -72,6 +72,8 @@ public:
 
     // Brings back the windows that the last run left open, as the session settings say. Returns the frontmost one.
     BrowserWindow* restore_previous_session();
+    // On a private launch, the regular session comes back with the first regular window, as the Qt frontend means to.
+    void restore_previous_session_with_first_regular_window() { m_regular_session_waits_for_window = true; }
     // Opens the URLs that the browser was started with in a window that the session brought back.
     void open_startup_tabs(BrowserWindow&, Vector<URL::URL> const&);
 
@@ -206,6 +208,7 @@ private:
     BrowserWindow* m_active_window { nullptr };
     OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
+    bool m_regular_session_waits_for_window { false };
     bool m_media_session_platform_backend_is_unavailable { false };
     bool m_has_debug_actions { false };
 };
