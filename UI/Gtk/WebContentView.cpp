@@ -387,9 +387,40 @@ void WebContentView::update_cursor(Gfx::Cursor const& cursor)
             auto name = ByteString { standard_cursor_to_css_name(standard_cursor) };
             gtk_widget_set_cursor_from_name(widget(), name.characters());
         },
-        [this](Gfx::ImageCursor const&) {
-            // FIXME: Show the page's own cursor images.
-            gtk_widget_set_cursor_from_name(widget(), "default");
+        [this](Gfx::ImageCursor const& image_cursor) {
+            // A page's own cursor image shows with its hotspot, as in the Qt frontend, and the arrow stands in for an image
+            // that cannot be read.
+            auto const* bitmap = image_cursor.bitmap.is_valid() ? image_cursor.bitmap.bitmap() : nullptr;
+            if (!bitmap) {
+                gtk_widget_set_cursor_from_name(widget(), "default");
+                return;
+            }
+            auto premultiplied = bitmap->alpha_type() == Gfx::AlphaType::Premultiplied;
+            GdkMemoryFormat format;
+            switch (bitmap->format()) {
+            case Gfx::BitmapFormat::RGBA8888:
+                format = premultiplied ? GDK_MEMORY_R8G8B8A8_PREMULTIPLIED : GDK_MEMORY_R8G8B8A8;
+                break;
+            case Gfx::BitmapFormat::BGRx8888:
+                format = GDK_MEMORY_B8G8R8X8;
+                break;
+            case Gfx::BitmapFormat::RGBx8888:
+                format = GDK_MEMORY_R8G8B8X8;
+                break;
+            default:
+                format = premultiplied ? GDK_MEMORY_B8G8R8A8_PREMULTIPLIED : GDK_MEMORY_B8G8R8A8;
+                break;
+            }
+            // NB: The bytes are copied, as the system may draw the cursor after the shared bitmap is gone.
+            auto* bytes = g_bytes_new(bitmap->scanline_u8(0), bitmap->pitch() * bitmap->height());
+            auto* texture = gdk_memory_texture_new(bitmap->width(), bitmap->height(), format, bytes, bitmap->pitch());
+            g_bytes_unref(bytes);
+            auto* fallback = gdk_cursor_new_from_name("default", nullptr);
+            auto* cursor = gdk_cursor_new_from_texture(texture, image_cursor.hotspot.x(), image_cursor.hotspot.y(), fallback);
+            gtk_widget_set_cursor(widget(), cursor);
+            g_object_unref(cursor);
+            g_object_unref(fallback);
+            g_object_unref(texture);
         });
 }
 
