@@ -88,6 +88,8 @@ public:
     // The extensions menu of the header bar, as in GNOME Web: the actions of the extensions, and the popup of one.
     void update_extensions_button();
     void show_extension_popup(u64 view_id, String const& extension_id, Gfx::IntSize);
+    // The popup's page is ready to be seen, which it was kept from until now.
+    bool extension_popup_ready_to_show(u64 view_id);
     bool resize_extension_popup(u64 view_id, Gfx::IntSize);
     bool close_extension_popup(u64 view_id);
 
@@ -252,6 +254,7 @@ private:
     GtkWidget* m_extensions_separator { nullptr };
     GtkWidget* m_extension_popup_page { nullptr };
     GtkWidget* m_extension_popup_label { nullptr };
+    GtkWidget* m_extension_popup_spinner { nullptr };
     OwnPtr<WebContentView> m_extension_popup_view;
 
     u64 m_hub_window_key { 0 };

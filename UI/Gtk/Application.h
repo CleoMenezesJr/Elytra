@@ -161,6 +161,7 @@ private:
     virtual bool show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize) override;
     virtual void resize_extension_popup(u64 view_id, Gfx::IntSize) override;
     virtual void close_extension_popup(u64 view_id) override;
+    virtual void extension_popup_ready_to_show(u64 view_id) override;
     virtual void show_extension_install_prompt(Hub::ExtensionInstallPrompt const&) override;
     virtual void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const&) override;
     virtual void close_extension_permission_prompt(u64 request_id) override;

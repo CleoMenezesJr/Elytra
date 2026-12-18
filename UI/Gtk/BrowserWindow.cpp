@@ -2008,6 +2008,10 @@ void BrowserWindow::build_extensions_button()
     gtk_center_box_set_center_widget(GTK_CENTER_BOX(popup_header), m_extension_popup_label);
     m_extension_popup_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_box_append(GTK_BOX(m_extension_popup_page), popup_header);
+    // NB: The page of a popup may take a few seconds to be ready to be seen, which a spinner shows in its place.
+    m_extension_popup_spinner = adw_spinner_new();
+    gtk_widget_set_visible(m_extension_popup_spinner, FALSE);
+    gtk_box_append(GTK_BOX(m_extension_popup_page), m_extension_popup_spinner);
 
     m_extensions_stack = gtk_stack_new();
     gtk_stack_set_transition_type(GTK_STACK(m_extensions_stack), GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT);
@@ -2190,14 +2194,31 @@ void BrowserWindow::show_extension_popup(u64 view_id, String const& extension_id
     m_extension_popup_view = make<WebContentView>(view_id, WebView::IsPrivate::No);
     auto* widget = m_extension_popup_view->widget();
     gtk_widget_set_size_request(widget, popup_dimension(size.width(), 800), popup_dimension(size.height(), 600));
+    // NB: As in GNOME Web, the page shows once it is ready to be seen, at the size it asked for, and not while it is
+    //     still blank. The heading already names the extension, and a spinner of that size waits in its place.
+    gtk_widget_set_visible(widget, FALSE);
+    gtk_widget_set_size_request(m_extension_popup_spinner, popup_dimension(size.width(), 800), popup_dimension(size.height(), 600));
+    gtk_widget_set_visible(m_extension_popup_spinner, TRUE);
     gtk_box_append(GTK_BOX(m_extension_popup_page), widget);
     gtk_stack_set_visible_child(GTK_STACK(m_extensions_stack), m_extension_popup_page);
 
     gtk_widget_set_visible(m_extensions_button, TRUE);
     gtk_menu_button_popup(GTK_MENU_BUTTON(m_extensions_button));
+}
+
+bool BrowserWindow::extension_popup_ready_to_show(u64 view_id)
+{
+    if (!m_extension_popup_view || m_extension_popup_view->view_id() != view_id)
+        return false;
+    auto* widget = m_extension_popup_view->widget();
+    if (gtk_widget_get_visible(widget))
+        return true;
+    gtk_widget_set_visible(m_extension_popup_spinner, FALSE);
+    gtk_widget_set_visible(widget, TRUE);
     gtk_widget_grab_focus(widget);
     if (auto* hub = HubConnection::the_if_connected())
         hub->async_extension_popup_did_show(view_id);
+    return true;
 }
 
 bool BrowserWindow::resize_extension_popup(u64 view_id, Gfx::IntSize size)
@@ -2205,6 +2226,7 @@ bool BrowserWindow::resize_extension_popup(u64 view_id, Gfx::IntSize size)
     if (!m_extension_popup_view || m_extension_popup_view->view_id() != view_id)
         return false;
     gtk_widget_set_size_request(m_extension_popup_view->widget(), popup_dimension(size.width(), 800), popup_dimension(size.height(), 600));
+    gtk_widget_set_size_request(m_extension_popup_spinner, popup_dimension(size.width(), 800), popup_dimension(size.height(), 600));
     return true;
 }
 
@@ -2222,6 +2244,7 @@ void BrowserWindow::dismiss_extension_popup()
     if (!m_extension_popup_view)
         return;
     auto view = move(m_extension_popup_view);
+    gtk_widget_set_visible(m_extension_popup_spinner, FALSE);
     if (auto* hub = HubConnection::the_if_connected())
         hub->async_extension_popup_dismissed(view->view_id());
     gtk_box_remove(GTK_BOX(m_extension_popup_page), view->widget());

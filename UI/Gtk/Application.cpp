@@ -896,6 +896,14 @@ void Application::resize_extension_popup(u64 view_id, Gfx::IntSize size)
     }
 }
 
+void Application::extension_popup_ready_to_show(u64 view_id)
+{
+    for (auto& window : m_windows) {
+        if (window->extension_popup_ready_to_show(view_id))
+            return;
+    }
+}
+
 void Application::close_extension_popup(u64 view_id)
 {
     for (auto& window : m_windows) {
