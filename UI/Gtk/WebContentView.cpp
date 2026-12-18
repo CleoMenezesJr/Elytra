@@ -707,6 +707,20 @@ void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, double x, 
     enqueue_input_event(move(event));
 }
 
+void WebContentView::cancel_mouse_press()
+{
+    Web::MouseEvent event {
+        .type = Web::MouseEvent::Type::MouseCancel,
+        .position = {},
+        .screen_position = {},
+        .button = Web::UIEvents::MouseButton::None,
+        .buttons = Web::UIEvents::MouseButton::None,
+        .modifiers = Web::UIEvents::KeyModifier::Mod_None,
+        .click_count = 0,
+    };
+    enqueue_input_event(move(event));
+}
+
 void WebContentView::enqueue_pinch_event(double x, double y, double scale_delta, bool continues_gesture, GdkModifierType state)
 {
     auto device_pixel_ratio = this->device_pixel_ratio();

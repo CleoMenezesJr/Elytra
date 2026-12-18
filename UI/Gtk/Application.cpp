@@ -20,6 +20,7 @@
 #include <UI/Gtk/EventLoopImplementationGtk.h>
 #include <UI/Gtk/Extensions.h>
 #include <UI/Gtk/MprisPlayer.h>
+#include <UI/Gtk/PictureInPictureWindow.h>
 #include <UI/Gtk/Tab.h>
 #include <UI/Qt/DefaultBrowserLinux.h>
 #include <UI/Qt/DownloadsPage.h>
@@ -60,6 +61,7 @@ Application::~Application()
 {
     // NB: The windows hold the views, which tell the Hub that they are gone, so they go before the connection does.
     m_windows.clear();
+    m_picture_in_picture_windows.clear();
 
     // No event loop runs the handlers during teardown, so a signal from here on takes its default action again.
     for (auto handler : m_session_signal_handlers)
@@ -1014,6 +1016,50 @@ void Application::display_error_dialog(StringView error_message) const
 void Application::display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version)
 {
     display_error_dialog(MUST(String::formatted(BROWSER_NAME " was built with OpenSSL {}, but its network library uses OpenSSL {}. Secure connections may fail.", linked_openssl_version, curl_openssl_version)));
+}
+
+// A page's video in Picture-in-Picture plays in a window of its own, as in the Qt frontend.
+void Application::open_picture_in_picture_window(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size)
+{
+    auto* owner_view = RemoteView::find(owner_view_id);
+    if (!owner_view) {
+        // NB: The owner went away before this arrived. The Hub must still hear that the window closed, or it would keep
+        //     the window and its view.
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_pip_did_close(view_id, false);
+        return;
+    }
+    auto window = create_picture_in_picture_window(*owner_view, view_id, video_size);
+    window->on_resize = [view_id](Gfx::IntSize size) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_pip_did_resize(view_id, size);
+    };
+    window->on_close = [view_id](auto video_keeps_playing) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_pip_did_close(view_id, video_keeps_playing == WebView::PictureInPictureWindow::VideoKeepsPlaying::Yes);
+    };
+    m_picture_in_picture_windows.set(view_id, move(window));
+}
+
+void Application::hide_picture_in_picture_window(u64 view_id)
+{
+    if (auto window = m_picture_in_picture_windows.get(view_id); window.has_value())
+        (*window)->hide();
+}
+
+void Application::set_picture_in_picture_video_size(u64 view_id, Gfx::IntSize video_size)
+{
+    if (auto window = m_picture_in_picture_windows.get(view_id); window.has_value())
+        (*window)->set_video_size(video_size);
+}
+
+void Application::close_picture_in_picture_window(u64 view_id)
+{
+    // NB: A window holds the view, which lets the Hub's view go as it goes. With no window, nothing here ever held it.
+    if (m_picture_in_picture_windows.remove(view_id))
+        return;
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_destroy_view(view_id);
 }
 
 WebView::MediaSessionPlatformBackend* Application::media_session_platform_backend()

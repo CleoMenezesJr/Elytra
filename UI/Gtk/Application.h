@@ -97,7 +97,7 @@ private:
     virtual Optional<String> ui_font_family() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
     virtual Optional<String> system_font_family() const override { return ui_font_family(); }
-    virtual bool supports_picture_in_picture() const override { return false; }
+    virtual bool supports_picture_in_picture() const override { return true; }
     virtual bool supports_clipboard_type(ClipboardType) const override { return true; }
     virtual bool supports_system_menu_bar() const override { return false; }
     virtual bool supports_vertical_tabs() const override { return true; }
@@ -157,11 +157,10 @@ private:
     virtual void display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> const&, Optional<URL::URL> const&, WebView::InstallMethod, WebView::UpdateCheckTrigger) override { }
 #endif
 
-    // FIXME: Picture-in-Picture windows.
-    virtual void open_picture_in_picture_window(u64, u64, Gfx::IntSize) override { }
-    virtual void hide_picture_in_picture_window(u64) override { }
-    virtual void set_picture_in_picture_video_size(u64, Gfx::IntSize) override { }
-    virtual void close_picture_in_picture_window(u64) override { }
+    virtual void open_picture_in_picture_window(u64 view_id, u64 owner_view_id, Gfx::IntSize video_size) override;
+    virtual void hide_picture_in_picture_window(u64 view_id) override;
+    virtual void set_picture_in_picture_video_size(u64 view_id, Gfx::IntSize video_size) override;
+    virtual void close_picture_in_picture_window(u64 view_id) override;
 
     // The desktop's media controls reach the page's media session over MPRIS.
     virtual WebView::MediaSessionPlatformBackend* media_session_platform_backend() override;
@@ -206,6 +205,7 @@ private:
     Vector<NonnullOwnPtr<BrowserWindow>> m_windows;
     BrowserWindow* m_active_window { nullptr };
     OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
+    HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
     bool m_media_session_platform_backend_is_unavailable { false };
     bool m_has_debug_actions { false };
 };

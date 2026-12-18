@@ -45,6 +45,8 @@ public:
     void snapshot(GtkSnapshot*);
     void did_allocate(int width, int height);
     void did_change_scale_factor();
+    // The page sees the press of the primary button end without a click, as when the window takes it over to move.
+    void cancel_mouse_press();
     void update_display();
     void did_change_focus(bool has_focus);
     void did_move_pointer_to(double x, double y)

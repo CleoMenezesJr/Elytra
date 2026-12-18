@@ -44,6 +44,7 @@ add_library(ladybird_impl STATIC
     "${ELYTRA_RESOURCES_C}"
     Application.cpp
     MprisPlayer.cpp
+    PictureInPictureWindow.cpp
     Bookmarks.cpp
     BookmarksBar.cpp
     BookmarksPage.cpp
