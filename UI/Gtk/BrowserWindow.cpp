@@ -1434,8 +1434,8 @@ void BrowserWindow::build_tab_sidebar(GtkWidget* content)
     adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_header_bar);
     adw_toolbar_view_add_top_bar(m_sidebar_toolbar_view, m_sidebar_location_bar);
     adw_toolbar_view_set_content(m_sidebar_toolbar_view, m_tab_sidebar);
-    // NB: The foot of the sidebar holds what is done with the tabs as a whole, the ones closed last and the overview of
-    //     all of them, and the bookmarks as a menu, as the Qt frontend has them with everything in the sidebar.
+    // NB: The foot of the sidebar holds the tabs closed last and the bookmarks as menus, the bookmarks as the Qt frontend
+    //     has them with everything in the sidebar, and at its other end the overview of the open tabs.
     m_sidebar_bottom_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_add_css_class(m_sidebar_bottom_bar, "toolbar");
     m_sidebar_closed_tabs_button = gtk_menu_button_new();
@@ -1444,14 +1444,6 @@ void BrowserWindow::build_tab_sidebar(GtkWidget* content)
     gtk_menu_button_set_direction(GTK_MENU_BUTTON(m_sidebar_closed_tabs_button), GTK_ARROW_UP);
     gtk_widget_set_sensitive(m_sidebar_closed_tabs_button, FALSE);
     gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), m_sidebar_closed_tabs_button);
-    m_sidebar_overview_button = gtk_button_new_from_icon_name("view-grid-symbolic");
-    gtk_actionable_set_action_name(GTK_ACTIONABLE(m_sidebar_overview_button), "win.tab-overview");
-    gtk_widget_set_tooltip_text(m_sidebar_overview_button, "View Open Tabs");
-    gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), m_sidebar_overview_button);
-    auto* footer_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_hexpand(footer_spacer, TRUE);
-    gtk_widget_set_vexpand(footer_spacer, TRUE);
-    gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), footer_spacer);
     auto* bookmarks_button = gtk_menu_button_new();
     m_sidebar_bookmarks_button = bookmarks_button;
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(bookmarks_button), "user-bookmarks-symbolic");
@@ -1459,6 +1451,14 @@ void BrowserWindow::build_tab_sidebar(GtkWidget* content)
     gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(bookmarks_button), m_bookmarks_bar->menu());
     gtk_menu_button_set_direction(GTK_MENU_BUTTON(bookmarks_button), GTK_ARROW_UP);
     gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), bookmarks_button);
+    auto* footer_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(footer_spacer, TRUE);
+    gtk_widget_set_vexpand(footer_spacer, TRUE);
+    gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), footer_spacer);
+    m_sidebar_overview_button = gtk_button_new_from_icon_name("view-grid-symbolic");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(m_sidebar_overview_button), "win.tab-overview");
+    gtk_widget_set_tooltip_text(m_sidebar_overview_button, "View Open Tabs");
+    gtk_box_append(GTK_BOX(m_sidebar_bottom_bar), m_sidebar_overview_button);
     gtk_widget_set_visible(m_sidebar_bottom_bar, FALSE);
     adw_toolbar_view_add_bottom_bar(m_sidebar_toolbar_view, m_sidebar_bottom_bar);
     adw_overlay_split_view_set_sidebar(m_tab_split_view, GTK_WIDGET(m_sidebar_toolbar_view));
