@@ -81,6 +81,10 @@ void PasskeyPrompt::close_dialog()
     m_phone_status = nullptr;
     m_pin_row = nullptr;
     m_pin_confirmation_row = nullptr;
+    if (auto* popover = exchange(m_form_control_popover, nullptr)) {
+        gtk_popover_popdown(GTK_POPOVER(popover));
+        gtk_widget_unparent(popover);
+    }
     if (!dialog)
         return;
     g_signal_handlers_disconnect_by_data(dialog, this);
@@ -159,7 +163,15 @@ void PasskeyPrompt::show_choice(WebView::PasskeyChoiceKind kind, String const& s
         body = BROWSER_NAME " could not read your passkeys. The keyring that keeps them can be locked.";
     auto title = is_for_new_passkey ? ByteString::formatted("Create a Passkey for {}", site) : ByteString::formatted("Sign In to {}", site);
 
-    auto* dialog = begin_step(Step::Choice, PASSKEY_ICON, title, body);
+    // NB: A choice offered for a form control is a popover over the page, which leaves the keyboard to the page.
+    bool is_for_form_control = kind == AccountForFormControl;
+    AdwAlertDialog* dialog = nullptr;
+    if (is_for_form_control) {
+        close_dialog();
+        m_step = Step::Choice;
+    } else {
+        dialog = begin_step(Step::Choice, PASSKEY_ICON, title, body);
+    }
     m_on_choice = move(on_choice);
 
     auto* list = gtk_list_box_new();
@@ -200,12 +212,47 @@ void PasskeyPrompt::show_choice(WebView::PasskeyChoiceKind kind, String const& s
     gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scrolled), TRUE);
     gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrolled), 6 * 52);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), list);
+    if (is_for_form_control) {
+        present_for_form_control(title, scrolled);
+        return;
+    }
     gtk_box_append(GTK_BOX(adw_alert_dialog_get_extra_child(dialog)), scrolled);
 
     adw_alert_dialog_add_response(dialog, "cancel", "_Cancel");
     adw_alert_dialog_set_close_response(dialog, "cancel");
-    // FIXME: Leave the keyboard to the page for a choice offered for a form control, which the user can go on typing in.
     present();
+}
+
+// The user is in a form control of the page, and can go on typing there, as with the Qt frontend's popover.
+// FIXME: Point at the form control rather than the top of the page, once the page says where it is.
+void PasskeyPrompt::present_for_form_control(ByteString const& title, GtkWidget* choices)
+{
+    auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_top(content, 6);
+    gtk_widget_set_margin_bottom(content, 6);
+    gtk_widget_set_margin_start(content, 6);
+    gtk_widget_set_margin_end(content, 6);
+    gtk_widget_set_size_request(content, 320, -1);
+    auto* heading = gtk_label_new(title.characters());
+    gtk_label_set_wrap(GTK_LABEL(heading), TRUE);
+    gtk_widget_add_css_class(heading, "heading");
+    gtk_box_append(GTK_BOX(content), heading);
+    gtk_box_append(GTK_BOX(content), choices);
+    auto* cancel = gtk_button_new_with_mnemonic("_Cancel");
+    g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(+[](PasskeyPrompt* self) { self->leave(); }), this);
+    gtk_box_append(GTK_BOX(content), cancel);
+
+    m_form_control_popover = gtk_popover_new();
+    gtk_popover_set_child(GTK_POPOVER(m_form_control_popover), content);
+    // NB: A popover that hides on clicks elsewhere would take the keyboard, so this one stays until it is answered or
+    //     the ceremony goes on without it.
+    gtk_popover_set_autohide(GTK_POPOVER(m_form_control_popover), FALSE);
+    gtk_popover_set_position(GTK_POPOVER(m_form_control_popover), GTK_POS_BOTTOM);
+    gtk_widget_set_parent(m_form_control_popover, &m_parent);
+    GdkRectangle top_of_page { gtk_widget_get_width(&m_parent) / 2, 0, 1, 1 };
+    gtk_popover_set_pointing_to(GTK_POPOVER(m_form_control_popover), &top_of_page);
+    gtk_popover_popup(GTK_POPOVER(m_form_control_popover));
+    gtk_widget_grab_focus(&m_parent);
 }
 
 void PasskeyPrompt::show_security_key_prompt(WebView::SecurityKeyPromptKind kind, String const& site, ReadonlyBytes qr_code, Function<void()> on_cancel)

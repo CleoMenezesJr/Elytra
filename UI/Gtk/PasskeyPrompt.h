@@ -47,6 +47,7 @@ private:
 
     AdwAlertDialog* begin_step(Step, char const* icon_name, ByteString const& title, ByteString const& body);
     void present();
+    void present_for_form_control(ByteString const& title, GtkWidget* choices);
     void close_dialog();
     void leave();
     void give_no_answer();
@@ -58,6 +59,7 @@ private:
     GtkWidget& m_parent;
     Step m_step { Step::None };
     AdwAlertDialog* m_dialog { nullptr };
+    GtkWidget* m_form_control_popover { nullptr };
 
     WebView::PasskeyChoiceCallback m_on_choice;
     Function<void(Optional<String>)> m_on_pin;
