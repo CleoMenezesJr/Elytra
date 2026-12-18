@@ -274,10 +274,15 @@ BrowserWindow& Application::add_window(WebView::IsPrivate is_private, Optional<S
     return window_ref;
 }
 
-void Application::on_recently_closed_entries_changed() const
+void Application::update_reopen_closed_tab_actions() const
 {
     for (auto& window : m_windows)
         window->update_reopen_closed_tab_action();
+}
+
+void Application::on_recently_closed_entries_changed() const
+{
+    update_reopen_closed_tab_actions();
     // NB: Extensions hear of the closed tabs outside private windows. The Hub may be gone as windows close at shutdown.
     if (auto* hub = HubConnection::the_if_connected())
         hub->async_closed_tabs_changed();

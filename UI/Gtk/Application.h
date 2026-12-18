@@ -53,8 +53,9 @@ public:
     // Reopens the tab or window that closed last, from the session of the window that asks.
     // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab it activated.
     Tab* reopen_recently_closed_tab(BrowserWindow&, Optional<SessionWindowId> = {});
-    // Brings every window's ways to reopen closed tabs up to date, and tells the Hub. A window calls it as it records a
-    // closed tab, which the session store would only tell of once it has written it out.
+    // Brings every window's ways to reopen closed tabs up to date. A window calls it as it records a closed tab, which
+    // the session store would only tell of once it has written it out.
+    void update_reopen_closed_tab_actions() const;
     virtual void on_recently_closed_entries_changed() const override;
 
     // Brings back the windows that the last run left open, as the session settings say. Returns the frontmost one.

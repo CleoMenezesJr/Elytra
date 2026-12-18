@@ -1002,7 +1002,10 @@ void BrowserWindow::record_closing()
     };
     if (auto result = session().window_closing(move(closing)); result.is_error())
         dbgln("Unable to record the closing window in the session store: {}", result.error());
-    Application::the().on_recently_closed_entries_changed();
+    if (m_is_private == WebView::IsPrivate::No)
+        Application::the().on_recently_closed_entries_changed();
+    else
+        Application::the().update_reopen_closed_tab_actions();
     // NB: The views may still report their history until they are deleted, which is no longer the window's.
     for (auto& tab : m_tabs)
         tab->clear_session_tab_id();
@@ -1086,8 +1089,11 @@ void BrowserWindow::page_was_detached(AdwTabPage* page)
             dbgln("Unable to record the closed tab in the session store: {}", result.error());
         tab->clear_session_tab_id();
         // NB: The session store tells of closed tabs only as it writes them out, so the ways to reopen this one are
-        //     brought up to date now, as in the Qt frontend.
-        Application::the().on_recently_closed_entries_changed();
+        //     brought up to date now, as in the Qt frontend. Extensions hear of it outside private windows only.
+        if (m_is_private == WebView::IsPrivate::No)
+            Application::the().on_recently_closed_entries_changed();
+        else
+            Application::the().update_reopen_closed_tab_actions();
     }
     // NB: The tab view still runs the signal that removed the tab's widget, so the tab goes once it returns.
     for (size_t i = 0; i < m_tabs.size(); ++i) {
