@@ -1111,6 +1111,27 @@ void BrowserWindow::close_tab(Tab& tab)
     adw_tab_view_close_page(m_tab_view, tab.page());
 }
 
+void BrowserWindow::close_tab_without_keeping_it(Tab& tab)
+{
+    m_tabs_closing_without_keeping.set(&tab);
+    close_tab(tab);
+}
+
+void BrowserWindow::offer_to_restore_tabs(String const& title, Function<void(BrowserWindow&)> on_restore)
+{
+    m_on_restore_tabs = move(on_restore);
+    auto* toast = adw_toast_new_format(BROWSER_NAME " quit unexpectedly. %s", title.to_byte_string().characters());
+    adw_toast_set_button_label(toast, "_Restore Tabs");
+    adw_toast_set_timeout(toast, 0);
+    adw_toast_set_priority(toast, ADW_TOAST_PRIORITY_HIGH);
+    g_signal_connect_swapped(toast, "button-clicked", G_CALLBACK(+[](BrowserWindow* self) {
+        if (auto on_restore = move(self->m_on_restore_tabs))
+            on_restore(*self);
+    }),
+        this);
+    show_toast(toast);
+}
+
 void BrowserWindow::page_wants_to_close(AdwTabPage* page)
 {
     auto* tab = tab_for_page(page);
@@ -1153,11 +1174,12 @@ void BrowserWindow::page_was_detached(AdwTabPage* page)
     if (m_fullscreen_tab == tab)
         exit_page_fullscreen(FullscreenExitInitiatedBy::User);
     // The user can reopen a tab that they closed. One that closes with its window goes with the window instead.
+    auto keep_for_reopening = m_tabs_closing_without_keeping.remove(tab) ? SessionStore::KeepForReopening::No : SessionStore::KeepForReopening::Yes;
     if (auto tab_id = tab->session_tab_id(); tab_id.has_value()) {
         SessionStore::TabClosed closed {
             .tab_id = *tab_id,
             .closed_at = UnixDateTime::now(),
-            .keep_for_reopening = SessionStore::KeepForReopening::Yes,
+            .keep_for_reopening = keep_for_reopening,
         };
         if (auto result = session().tab_closed(move(closed)); result.is_error())
             dbgln("Unable to record the closed tab in the session store: {}", result.error());

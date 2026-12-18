@@ -86,6 +86,10 @@ public:
     int tab_position(Tab const&) const;
     // Closes the tab, once its page lets it go.
     void close_tab(Tab&);
+    // Closes a tab that isn't worth reopening, such as an empty tab that restored tabs took the place of.
+    void close_tab_without_keeping_it(Tab&);
+    // A toast that stays until the user restores the tabs or dismisses it.
+    void offer_to_restore_tabs(String const& title, Function<void(BrowserWindow&)> on_restore);
 
     Tab* current_tab() const;
     Tab* tab_for_view(RemoteView const&) const;
@@ -317,6 +321,8 @@ private:
     void end_screenshot_session();
     // The tabs whose page already let them go, which the window closes without asking it again.
     HashTable<Tab*> m_tabs_closing_without_prompt;
+    HashTable<Tab*> m_tabs_closing_without_keeping;
+    Function<void(BrowserWindow&)> m_on_restore_tabs;
 };
 
 }

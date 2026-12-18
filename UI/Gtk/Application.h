@@ -55,7 +55,14 @@ public:
     BrowserWindow* window_for(GtkWindow*) const;
     // Reopens the tab or window that closed last, from the session of the window that asks.
     // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab it activated.
-    Tab* reopen_recently_closed_tab(BrowserWindow&, Optional<SessionWindowId> = {});
+    // A closed window comes back as a window of its own, or else in the given window.
+    enum class ReopenClosedWindow {
+        InNewWindow,
+        InTargetWindow,
+    };
+    Tab* reopen_recently_closed_tab(BrowserWindow&, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
+    // After the browser quit unexpectedly, a toast offers to restore the tabs that were open, as in the Qt frontend.
+    void offer_to_restore_unexpectedly_closed_tabs();
     // Brings every window's ways to reopen closed tabs up to date. A window calls it as it records a closed tab, which
     // the session store would only tell of once it has written it out.
     void update_reopen_closed_tab_actions() const;

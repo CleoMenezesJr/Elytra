@@ -80,7 +80,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     } else {
         app->new_window(startup_urls);
     }
-    // FIXME: After a crash, offer to restore the tabs that it closed, as the Qt frontend does.
+    // After a crash, a toast offers to restore the tabs that it closed, as in the Qt frontend.
+    app->offer_to_restore_unexpectedly_closed_tabs();
 
     // NB: Messages to the Hub arrive in order, so this comes after whatever these windows have asked to show.
     if (auto* hub = Ladybird::HubConnection::the_if_connected())

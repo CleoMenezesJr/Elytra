@@ -297,7 +297,7 @@ void Application::on_recently_closed_entries_changed() const
         hub->async_closed_tabs_changed();
 }
 
-Tab* Application::reopen_recently_closed_tab(BrowserWindow& target_window, Optional<SessionWindowId> unit_id)
+Tab* Application::reopen_recently_closed_tab(BrowserWindow& target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
 {
     auto is_private = target_window.is_private();
     auto closed_unit = unit_id.has_value() ? target_window.session().take_closed_unit(*unit_id) : target_window.session().take_most_recently_closed();
@@ -321,7 +321,7 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow& target_window, Optio
             }
         }
     }
-    if (unit.was_window) {
+    if (unit.was_window && reopen_closed_window == ReopenClosedWindow::InNewWindow) {
         window = &add_window(is_private);
         if (unit.geometry.has_value())
             window->restore_geometry(*unit.geometry);
@@ -334,6 +334,54 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow& target_window, Optio
     window->present();
     on_recently_closed_entries_changed();
     return window->current_tab();
+}
+
+void Application::offer_to_restore_unexpectedly_closed_tabs()
+{
+    auto& store = session_store(WebView::IsPrivate::No);
+    if (store.consecutive_unclean_exits() == 0)
+        return;
+
+    Vector<SessionWindowId> unit_ids;
+    size_t tab_count = 0;
+    for (auto const& unit : store.recently_closed_units(NumericLimits<size_t>::max())) {
+        if (!unit.from_startup_recovery)
+            continue;
+        unit_ids.append(unit.id);
+        tab_count += unit.tab_count;
+    }
+    if (unit_ids.is_empty())
+        return;
+
+    // NB: The tabs belong to the regular session, so a launch with only a private window gets a regular one to offer
+    //     them in.
+    BrowserWindow* window = nullptr;
+    if (m_active_window && m_active_window->is_private() == WebView::IsPrivate::No)
+        window = m_active_window;
+    for (size_t i = 0; !window && i < m_windows.size(); ++i) {
+        if (m_windows[i]->is_private() == WebView::IsPrivate::No)
+            window = m_windows[i].ptr();
+    }
+    if (!window)
+        window = &new_window({});
+
+    auto title = tab_count == 1 ? "Restore the tab you had open?"_string : MUST(String::formatted("Restore the {} tabs you had open?", tab_count));
+    window->offer_to_restore_tabs(title, [this, unit_ids = move(unit_ids)](BrowserWindow& window) {
+        // A window that still shows only the new tab page it opened with is taken over by the tabs restored first.
+        Tab* new_tab_page = nullptr;
+        if (window.tab_count() == 1) {
+            auto* tab = window.current_tab();
+            if (tab && tab->url() == settings().new_tab_page_url() && !(tab->is_loaded() && tab->view().can_navigate_back()))
+                new_tab_page = tab;
+        }
+        // NB: The units are listed most recently closed first, and reopening them oldest first keeps their order.
+        for (size_t i = unit_ids.size(); i > 0; --i) {
+            auto reopen_closed_window = new_tab_page && i == unit_ids.size() ? ReopenClosedWindow::InTargetWindow : ReopenClosedWindow::InNewWindow;
+            reopen_recently_closed_tab(window, unit_ids[i - 1], reopen_closed_window);
+        }
+        if (new_tab_page && window.tab_count() > 1)
+            window.close_tab_without_keeping_it(*new_tab_page);
+    });
 }
 
 // NB: As in other browsers, the tab opens in the window it was closed from, or else in the active window.
