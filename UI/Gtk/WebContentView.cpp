@@ -8,6 +8,7 @@
 #include <LibCore/Resource.h>
 #include <LibGfx/Cursor.h>
 #include <LibGfx/Palette.h>
+#include <LibGfx/SharedImageBuffer.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/ContextMenuRequest.h>
@@ -21,6 +22,7 @@
 #include <UI/Qt/ApplicationCore.h>
 
 #include <adwaita.h>
+#include <unistd.h>
 
 namespace Ladybird {
 
@@ -78,10 +80,13 @@ WebContentView::WebContentView(Optional<u64> hub_view_id, WebView::IsPrivate is_
 {
     ladybird_web_view_set_impl(m_widget, this);
 
-    // NB: GTK draws the frames that this copies out of the backing stores, so the Compositor must not keep them in GPU
-    //     memory, which this cannot read yet.
-    // FIXME: Show frames from GPU memory as dmabuf textures, as GdkDmabufTextureBuilder allows.
-    set_presents_from_cpu_memory(true);
+    // NB: GTK shows frames in GPU memory as dma-buf textures, without copying them, where the display can import them.
+    //     Elsewhere the Compositor copies them into CPU memory for GTK to upload.
+    auto* dmabuf_formats = gdk_display_get_dmabuf_formats(gdk_display_get_default());
+    if (!dmabuf_formats || gdk_dmabuf_formats_get_n_formats(dmabuf_formats) == 0) {
+        m_gpu_memory_failed = true;
+        set_presents_from_cpu_memory(true);
+    }
     set_page_background_color_to_system_canvas(adw_style_manager_get_dark(adw_style_manager_get_default()));
 
     on_finish_handling_mouse_event = [this](Web::MouseEvent const& event, Web::EventResult result) {
@@ -202,6 +207,7 @@ WebContentView::~WebContentView()
     g_signal_handler_disconnect(adw_style_manager_get_default(), m_accent_color_handler);
     ladybird_web_view_set_impl(m_widget, nullptr);
     g_clear_object(&m_texture);
+    m_gpu_texture_holds->view_is_gone = true;
     g_object_unref(m_widget);
 }
 
@@ -358,9 +364,94 @@ void WebContentView::update_texture(Gfx::Bitmap const& bitmap, Gfx::IntSize size
 
     g_clear_object(&m_texture);
     m_texture = texture;
-    m_texture_bitmap = &bitmap;
+    m_texture_source = &bitmap;
     m_texture_size = size;
     m_texture_is_stale = false;
+}
+
+namespace {
+
+struct GpuTexture {
+    AK_ALLOC_WITH_KMALLOC;
+
+    Vector<int, Gfx::LinuxDmaBufHandle::MAXIMUM_PLANE_COUNT> fds;
+    NonnullRefPtr<GpuTextureHolds> holds;
+    i32 bitmap_id { 0 };
+};
+
+}
+
+// The texture shows the backing store itself, so the Compositor gets the backing store back only once GTK is done
+// with every texture of it.
+void WebContentView::release_backing_store(u64 page_id, i32 bitmap_id)
+{
+    if (m_gpu_texture_holds->texture_counts.contains(bitmap_id)) {
+        m_gpu_texture_holds->releases_waiting.set(bitmap_id, page_id);
+        return;
+    }
+    RemoteView::release_backing_store(page_id, bitmap_id);
+}
+
+bool WebContentView::update_texture_from_gpu_memory(Gfx::LinuxDmaBufHandle const& dmabuf, i32 bitmap_id, Gfx::IntSize size)
+{
+    auto* builder = gdk_dmabuf_texture_builder_new();
+    gdk_dmabuf_texture_builder_set_display(builder, gtk_widget_get_display(widget()));
+    gdk_dmabuf_texture_builder_set_width(builder, size.width());
+    gdk_dmabuf_texture_builder_set_height(builder, size.height());
+    gdk_dmabuf_texture_builder_set_fourcc(builder, dmabuf.drm_format);
+    gdk_dmabuf_texture_builder_set_modifier(builder, dmabuf.modifier);
+    gdk_dmabuf_texture_builder_set_premultiplied(builder, TRUE);
+    gdk_dmabuf_texture_builder_set_n_planes(builder, dmabuf.planes.size());
+
+    // NB: The texture keeps its own descriptors, since the backing store and its descriptors can go before GTK is done.
+    auto* data = new GpuTexture { .fds = {}, .holds = m_gpu_texture_holds, .bitmap_id = bitmap_id };
+    for (size_t plane = 0; plane < dmabuf.planes.size(); ++plane) {
+        auto const& layout = dmabuf.planes[plane];
+        auto fd = dup(dmabuf.objects[layout.object_index].fd());
+        data->fds.append(fd);
+        gdk_dmabuf_texture_builder_set_fd(builder, plane, fd);
+        gdk_dmabuf_texture_builder_set_stride(builder, plane, layout.pitch);
+        gdk_dmabuf_texture_builder_set_offset(builder, plane, layout.offset);
+    }
+
+    auto destroy = [](gpointer user_data) {
+        auto data = adopt_own(*static_cast<GpuTexture*>(user_data));
+        for (auto fd : data->fds) {
+            if (fd >= 0)
+                close(fd);
+        }
+        auto& holds = *data->holds;
+        auto count = holds.texture_counts.get(data->bitmap_id).value_or(1) - 1;
+        if (count > 0) {
+            holds.texture_counts.set(data->bitmap_id, count);
+            return;
+        }
+        holds.texture_counts.remove(data->bitmap_id);
+        if (auto page_id = holds.releases_waiting.take(data->bitmap_id); page_id.has_value() && !holds.view_is_gone)
+            RemoteView::release_backing_store_to_page(*page_id, data->bitmap_id);
+    };
+
+    GError* error = nullptr;
+    auto* texture = gdk_dmabuf_texture_builder_build(builder, destroy, data, &error);
+    g_object_unref(builder);
+    if (!texture) {
+        dbgln("Unable to show a frame from GPU memory ({}), so the page's frames come in CPU memory from now on", error ? error->message : "unknown error");
+        g_clear_error(&error);
+        for (auto fd : data->fds) {
+            if (fd >= 0)
+                close(fd);
+        }
+        delete data;
+        return false;
+    }
+    m_gpu_texture_holds->texture_counts.set(bitmap_id, m_gpu_texture_holds->texture_counts.get(bitmap_id).value_or(0) + 1);
+
+    g_clear_object(&m_texture);
+    m_texture = texture;
+    m_texture_source = &dmabuf;
+    m_texture_size = size;
+    m_texture_is_stale = false;
+    return true;
 }
 
 void WebContentView::snapshot(GtkSnapshot* snapshot)
@@ -373,17 +464,34 @@ void WebContentView::snapshot(GtkSnapshot* snapshot)
     auto background = to_gdk_rgba(page_background_color());
     auto frame = backing_stores().displayed_frame();
     RefPtr<Gfx::Bitmap const> bitmap;
-    if (frame.has_value() && frame->shared_image_buffer)
-        bitmap = frame->shared_image_buffer->bitmap_if_present();
+    Gfx::LinuxDmaBufHandle const* dmabuf = nullptr;
+    if (frame.has_value() && frame->shared_image_buffer) {
+        // NB: A backing store in GPU memory that has a linear layout can be read through a mapping too, which reads
+        //     GPU memory with the CPU, so GTK takes it from GPU memory wherever it can.
+        if (!m_gpu_memory_failed && frame->bitmap_id.has_value())
+            dmabuf = frame->shared_image_buffer->linux_dmabuf_handle();
+        if (!dmabuf)
+            bitmap = frame->shared_image_buffer->bitmap_if_present();
+    }
 
-    if (!bitmap || frame->size.is_empty()) {
+    auto size = frame.has_value() ? frame->size : Gfx::IntSize {};
+    if (dmabuf && !size.is_empty() && (m_texture_is_stale || m_texture_source != dmabuf || m_texture_size != size)) {
+        if (!update_texture_from_gpu_memory(*dmabuf, *frame->bitmap_id, size)) {
+            m_gpu_memory_failed = true;
+            set_presents_from_cpu_memory(true);
+            g_clear_object(&m_texture);
+            m_texture_source = nullptr;
+            dmabuf = nullptr;
+        }
+    }
+
+    if ((!bitmap && !dmabuf) || size.is_empty()) {
         auto rect = GRAPHENE_RECT_INIT(0, 0, width, height);
         gtk_snapshot_append_color(snapshot, &background, &rect);
         return;
     }
 
-    auto size = frame->size;
-    if (m_texture_is_stale || m_texture_bitmap != bitmap.ptr() || m_texture_size != size)
+    if (bitmap && (m_texture_is_stale || m_texture_source != bitmap.ptr() || m_texture_size != size))
         update_texture(*bitmap, size);
 
     auto device_pixel_ratio = frame->device_pixel_ratio;

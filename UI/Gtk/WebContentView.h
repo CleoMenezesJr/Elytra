@@ -7,7 +7,10 @@
 
 #pragma once
 
+#include <AK/HashMap.h>
+#include <AK/RefCounted.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/LinuxDmaBufHandle.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <UI/Gtk/WaylandPointerLock.h>
@@ -22,6 +25,14 @@ class MenuBuilder;
 
 // A view of a page that the Hub hosts, shown in a GTK widget. The view copies each frame that the Compositor presents
 // into a texture for GTK to draw.
+// The backing stores in GPU memory that the textures GTK still holds show, and the releases to the page that wait for
+// them. Shared with the textures, which can outlive their view.
+struct GpuTextureHolds : public RefCounted<GpuTextureHolds> {
+    HashMap<i32, int> texture_counts;
+    HashMap<i32, u64> releases_waiting;
+    bool view_is_gone { false };
+};
+
 class WebContentView final : public RemoteView {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -83,6 +94,8 @@ private:
     void update_cursor(Gfx::Cursor const&);
     double scale_factor() const;
     void update_texture(Gfx::Bitmap const&, Gfx::IntSize);
+    bool update_texture_from_gpu_memory(Gfx::LinuxDmaBufHandle const&, i32 bitmap_id, Gfx::IntSize);
+    virtual void release_backing_store(u64 page_id, i32 bitmap_id) override;
 
     // Shows a menu at a point of the page, given in device pixels, as a popover of the view's widget.
     GtkWidget* show_popover_menu(GMenuModel*, GActionGroup*, char const* prefix, Gfx::IntPoint);
@@ -123,9 +136,13 @@ private:
     double m_last_scroll_y { 0 };
     double m_swipe_distance { 0 };
 
-    // NB: The Compositor paints into a backing store again once another is presented, so the texture holds a copy.
+    // NB: The Compositor paints into a backing store again once another is presented, so a texture of a frame in CPU
+    //     memory holds a copy, and one of a frame in GPU memory keeps its backing store from the Compositor.
     GdkTexture* m_texture { nullptr };
-    Gfx::Bitmap const* m_texture_bitmap { nullptr };
+    void const* m_texture_source { nullptr };
+    NonnullRefPtr<GpuTextureHolds> m_gpu_texture_holds { adopt_ref(*new GpuTextureHolds) };
+    // Set once GTK could not show a frame from GPU memory, after which the view asks for frames in CPU memory.
+    bool m_gpu_memory_failed { false };
     Gfx::IntSize m_texture_size;
     bool m_texture_is_stale { true };
 
