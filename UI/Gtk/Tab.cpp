@@ -560,8 +560,12 @@ void Tab::set_up_view_callbacks()
         m_window.close_tab(*this);
     };
 
-    view.on_open_new_view = [this](Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints, u64 view_id) {
-        // FIXME: Open a page that asks for a popup in a window of its own, as its hints say.
+    view.on_open_new_view = [this](Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, u64 view_id) {
+        // A page that asks for a popup gets a window of its own, as in the Qt frontend.
+        if (hints.popup) {
+            Application::the().open_popup_window(hints, m_is_private, view_id, m_view ? m_view->device_pixel_ratio() : 1.0);
+            return;
+        }
         m_window.new_tab_for_hub_view(view_id, activate_tab);
     };
 

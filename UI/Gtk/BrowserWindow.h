@@ -68,6 +68,9 @@ public:
     GtkWindow* gtk_window() const { return GTK_WINDOW(m_window); }
     WebView::IsPrivate is_private() const { return m_is_private; }
     void present();
+    // A window that a page opened as a popup, which takes the size of the viewport that the page asked for. A Wayland
+    // window has no position that it could take. As in the Qt frontend, a popup does not set the size of new windows.
+    void make_popup(Web::HTML::WebViewHints const&, double opener_scale_factor);
 
     Tab& new_tab_from_url(URL::URL const&, Web::HTML::ActivateTab);
     // A tab for a view that the Hub has made already, as for a page that opens another.
@@ -271,6 +274,9 @@ private:
 
     u64 m_hub_window_key { 0 };
     bool m_reported_closing_to_hub { false };
+    bool m_is_popup { false };
+    Optional<Gfx::IntSize> m_popup_viewport_size;
+    guint m_popup_size_tick_id { 0 };
     GtkWidget* m_tab_overview_button { nullptr };
     GSimpleAction* m_tab_layout_action { nullptr };
     GSimpleAction* m_collapse_tab_sidebar_action { nullptr };

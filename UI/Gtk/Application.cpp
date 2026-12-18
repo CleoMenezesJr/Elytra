@@ -263,6 +263,15 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Web
     return window_ref;
 }
 
+void Application::open_popup_window(Web::HTML::WebViewHints const& hints, WebView::IsPrivate is_private, u64 hub_view_id, double opener_scale_factor)
+{
+    auto& window = add_window(is_private);
+    window.make_popup(hints, opener_scale_factor);
+    window.new_tab_for_hub_view(hub_view_id, Web::HTML::ActivateTab::Yes);
+    m_active_window = &window;
+    window.present();
+}
+
 BrowserWindow& Application::add_window(WebView::IsPrivate is_private, Optional<SessionWindowId> restored_window_id)
 {
     auto window = make<BrowserWindow>(m_adw_application, is_private, restored_window_id);

@@ -53,6 +53,8 @@ BrowserWindow::~BrowserWindow()
     g_signal_handlers_disconnect_by_data(m_application, this);
     g_object_unref(m_application);
     g_clear_handle_id(&m_fullscreen_hide_timeout, g_source_remove);
+    if (!m_window_is_destroyed && m_popup_size_tick_id != 0)
+        gtk_widget_remove_tick_callback(GTK_WIDGET(m_window), m_popup_size_tick_id);
     if (!m_window_is_destroyed) {
         g_signal_handlers_disconnect_by_data(m_window, this);
         g_signal_handlers_disconnect_by_data(m_tab_view, this);
@@ -962,8 +964,8 @@ void BrowserWindow::record_closing()
         return;
     m_closing_was_recorded = true;
     report_window_to_hub();
-    // NB: A private window leaves nothing behind, its size included.
-    if (m_is_private == WebView::IsPrivate::No) {
+    // NB: A private window leaves nothing behind, its size included, and a popup has the size its page asked for.
+    if (m_is_private == WebView::IsPrivate::No && !m_is_popup) {
         int width = 0;
         int height = 0;
         gtk_window_get_default_size(GTK_WINDOW(m_window), &width, &height);
@@ -1043,6 +1045,56 @@ Tab& BrowserWindow::new_background_tab(URL::URL const& url, Optional<Web::HTML::
     auto& tab = add_tab(make<Tab>(*this, move(deferred_tab), m_is_private), Web::HTML::ActivateTab::No, url, position);
     Application::background_tab_loader().enqueue(tab);
     return tab;
+}
+
+void BrowserWindow::make_popup(Web::HTML::WebViewHints const& hints, double opener_scale_factor)
+{
+    m_is_popup = true;
+    gtk_window_unmaximize(GTK_WINDOW(m_window));
+    // NB: A page asks for the size of its viewport in device pixels. A size of 0 leaves the size of the window as it is.
+    auto scale = opener_scale_factor > 0 ? opener_scale_factor : 1.0;
+    auto to_logical = [&](Optional<Web::DevicePixels> pixels) -> Optional<int> {
+        if (!pixels.has_value() || pixels->value() <= 0)
+            return {};
+        return max(1, static_cast<int>(pixels->value() / scale));
+    };
+    auto width = to_logical(hints.width);
+    auto height = to_logical(hints.height);
+    if (!width.has_value() && !height.has_value())
+        return;
+    int default_width = 0;
+    int default_height = 0;
+    gtk_window_get_default_size(GTK_WINDOW(m_window), &default_width, &default_height);
+    m_popup_viewport_size = Gfx::IntSize { width.value_or(-1), height.value_or(-1) };
+
+    // NB: The size of what is around the viewport is known only once the window is laid out, so the window grows by it
+    //     then, within the monitor that it is on.
+    m_popup_size_tick_id = gtk_widget_add_tick_callback(GTK_WIDGET(m_window), [](GtkWidget* widget, GdkFrameClock*, gpointer data) -> gboolean {
+        auto* self = static_cast<BrowserWindow*>(data);
+        auto* tab = self->current_tab();
+        auto* view = tab && tab->is_loaded() ? tab->view().widget() : nullptr;
+        if (!view || gtk_widget_get_width(view) <= 0 || gtk_widget_get_height(view) <= 0)
+            return G_SOURCE_CONTINUE;
+        auto around_width = gtk_widget_get_width(widget) - gtk_widget_get_width(view);
+        auto around_height = gtk_widget_get_height(widget) - gtk_widget_get_height(view);
+        auto viewport = *self->m_popup_viewport_size;
+        auto width = viewport.width() > 0 ? viewport.width() + around_width : gtk_widget_get_width(widget);
+        auto height = viewport.height() > 0 ? viewport.height() + around_height : gtk_widget_get_height(widget);
+        if (auto* surface = gtk_native_get_surface(GTK_NATIVE(widget))) {
+            if (auto* monitor = gdk_display_get_monitor_at_surface(gdk_surface_get_display(surface), surface)) {
+                GdkRectangle geometry;
+                gdk_monitor_get_geometry(monitor, &geometry);
+                width = min(width, geometry.width);
+                height = min(height, geometry.height);
+            }
+        }
+        gtk_window_set_default_size(GTK_WINDOW(widget), width, height);
+        self->m_popup_size_tick_id = 0;
+        return G_SOURCE_REMOVE;
+    },
+        this, nullptr);
+    // NB: Until then, the window starts at the size of the viewport, which is closer than the size of the last window.
+    gtk_window_set_default_size(GTK_WINDOW(m_window), width.value_or(default_width), height.value_or(default_height));
 }
 
 Tab& BrowserWindow::new_tab_for_navigation(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab)
@@ -2355,6 +2407,7 @@ void BrowserWindow::report_window_to_hub(Optional<u64> moved_view_id)
         report.state = WebView::WindowState::Maximized;
     report.is_focused = gtk_window_is_active(window);
     report.is_closing = m_closing_was_recorded;
+    report.is_popup = m_is_popup;
     // NB: The desktop tells a window nothing of where it is, only its size.
     report.bounds = { 0, 0, gtk_widget_get_width(GTK_WIDGET(window)), gtk_widget_get_height(GTK_WIDGET(window)) };
 

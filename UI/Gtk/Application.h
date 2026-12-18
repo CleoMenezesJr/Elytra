@@ -42,6 +42,7 @@ public:
 
     AdwApplication* adw_application() const { return m_adw_application; }
 
+    void open_popup_window(Web::HTML::WebViewHints const&, WebView::IsPrivate, u64 hub_view_id, double opener_scale_factor);
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {});
     BrowserWindow* active_window() const { return m_active_window; }
     // Whether the windows' main menus have the debug menu, which the advanced settings turn on.
