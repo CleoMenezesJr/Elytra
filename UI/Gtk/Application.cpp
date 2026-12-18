@@ -177,10 +177,19 @@ static void load_epiphany_resources()
     ladybird_epiphany_register_resource();
     auto* display = gdk_display_get_default();
     gtk_icon_theme_add_resource_path(gtk_icon_theme_get_for_display(display), "/org/ladybird/Ladybird/Epiphany/icons");
+    // NB: The style sheets' dark colors follow the browser's own theme, which can differ from the desktop's that GTK
+    //     would otherwise go by, as libadwaita's own style sheets do.
+    auto* style_manager = adw_style_manager_get_default();
     for (auto const* style_sheet : { "tab-sidebar.css", "screenshot.css", "incognito.css" }) {
         auto* provider = gtk_css_provider_new();
         auto path = ByteString::formatted("/org/ladybird/Ladybird/Epiphany/{}", style_sheet);
         gtk_css_provider_load_from_resource(provider, path.characters());
+        auto follow_style_manager = +[](AdwStyleManager* style_manager, GParamSpec*, GtkCssProvider* provider) {
+            auto color_scheme = adw_style_manager_get_dark(style_manager) ? GTK_INTERFACE_COLOR_SCHEME_DARK : GTK_INTERFACE_COLOR_SCHEME_LIGHT;
+            g_object_set(provider, "prefers-color-scheme", color_scheme, nullptr);
+        };
+        follow_style_manager(style_manager, nullptr, provider);
+        g_signal_connect_object(style_manager, "notify::dark", G_CALLBACK(follow_style_manager), provider, G_CONNECT_DEFAULT);
         gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
         g_object_unref(provider);
     }
