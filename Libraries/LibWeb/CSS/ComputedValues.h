@@ -534,7 +534,7 @@ public:
     struct MaskValues : ComputedValuesFFI::MaskValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MaskValues);
 
-        // The mask layer the first mask-image names by URL, if it does.
+        Optional<URL> mask_source_url() const;
         // https://drafts.fxtf.org/css-masking/#the-clip-path
         // TODO: Support basic shapes and geometry boxes.
         Optional<URL> clip_path_value() const;
@@ -593,6 +593,7 @@ public:
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MiscInteractionValues);
 
         Optional<Utf16FlyString> view_transition_name_value() const;
+        bool view_transition_name_is_match_element() const;
         ScrollSnapStrictness scroll_snap_strictness_value() const { return static_cast<ScrollSnapStrictness>(scroll_snap_strictness); }
     };
 

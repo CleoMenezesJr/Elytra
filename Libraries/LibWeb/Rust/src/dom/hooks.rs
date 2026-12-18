@@ -39,6 +39,7 @@ use super::range::RangeCell;
 use super::rooted_nodes::RootedNodes;
 use super::steps::children_changed_steps_do_nothing;
 use super::steps::element_has_list_owner;
+use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::declaration_block::{DeclarationBlock, SharedDeclarationBlock};
 use crate::css::display::FfiDisplay;
 use crate::css::property_metadata::property_id;
@@ -52,10 +53,10 @@ use crate::html::custom_element_registry::{
 use crate::html::decoded_image::VectorNaturalSize;
 use crate::html::image::ImageCore;
 use crate::html::key_input::{
-    ClipboardAction, EventHandlerRef, EventHandlerStep, EventResult, InputData, InputEventsTargetEdit,
-    InputEventsTargetKind, InputEventsTargetMovement, InputType, KeyInputState, KeyScroll, KeyboardActivationStep,
-    SelectedContentsCopy, TargetRange,
+    ClipboardAction, EventHandlerRef, EventHandlerStep, EventResult, InputType, KeyInputState, KeyScroll,
+    KeyboardActivationStep, SelectedContentsCopy,
 };
+use crate::html::scroll_into_view::{ScrollIntoViewAlignment, ScrollIntoViewBehavior, ScrollIntoViewMode};
 use crate::html::text_control::SelectionSource;
 use crate::stage::MainThread;
 
@@ -300,7 +301,7 @@ pub struct DomHooks {
     ),
     /// See [`inserted_into_connected_children`].
     pub inserted_into_connected_children: unsafe extern "C" fn(
-        scope: NonNull<c_void>,
+        scope: *mut c_void,
         content_blocker_has_cosmetic_rules: bool,
         parent: RawNodeRef,
         node: RawNodeRef,
@@ -361,10 +362,6 @@ pub struct DomHooks {
         end_node: RawNodeRef,
         end_offset: u32,
     ) -> NonNull<RangeCell>,
-    /// See [`collection_filter_matches`].
-    pub collection_filter_matches: unsafe extern "C" fn(collection: &CollectionCell, node: RawNodeRef) -> bool,
-    /// See [`collection_named_item`].
-    pub collection_named_item: unsafe extern "C" fn(collection: &CollectionCell, key: usize) -> RawNullableNodeRef,
     /// See [`ensure_rare_data`].
     pub ensure_rare_data: unsafe extern "C" fn(node: RawNodeRef),
     /// See [`create_collection`].
@@ -525,23 +522,11 @@ pub struct KeyInputHooks {
     pub state: unsafe extern "C" fn(handler: EventHandlerRef, state: &mut KeyInputState),
     /// See [`editing_services`].
     pub editing_services: unsafe extern "C" fn(document: RawNodeRef) -> u8,
-    /// See [`input_events_target_edit`].
-    pub input_events_target_edit: unsafe extern "C" fn(
-        target: RawNodeRef,
-        kind: InputEventsTargetKind,
-        edit: InputEventsTargetEdit,
-        input_type: InputType,
-        data: &InputData,
-        typed_code_point: u32,
-        range: &mut TargetRange,
-    ) -> bool,
-    /// See [`input_events_target_move`].
-    pub input_events_target_move: unsafe extern "C" fn(
-        target: RawNodeRef,
-        kind: InputEventsTargetKind,
-        movement: InputEventsTargetMovement,
-        collapse: bool,
-    ),
+    /// See [`input_type_name`].
+    pub input_type_name: unsafe extern "C" fn(input_type: InputType) -> usize,
+    /// See [`replace_word_after_typing`].
+    pub replace_word_after_typing:
+        unsafe extern "C" fn(document: RawNodeRef, target: RawNodeRef, typed_code_point: u32),
     /// See [`event_handler_step`].
     pub event_handler_step: unsafe extern "C" fn(
         handler: EventHandlerRef,
@@ -601,7 +586,8 @@ pub struct EditingHooks {
     /// See [`author_style_sheet_sets_white_space`].
     pub author_style_sheet_sets_white_space: unsafe extern "C" fn(element: RawNodeRef) -> bool,
     /// See [`create_contextual_fragment`].
-    pub create_contextual_fragment: unsafe extern "C" fn(range: NonNull<RangeCell>, html: usize) -> RawNullableNodeRef,
+    pub create_contextual_fragment:
+        unsafe extern "C" fn(range: NonNull<RangeCell>, html: usize, inert: bool) -> RawNullableNodeRef,
     /// See [`inline_style_without_redundant_declarations`].
     pub inline_style_without_redundant_declarations:
         unsafe extern "C" fn(element: RawNodeRef, serialized_style: &mut usize) -> InlineStyleRedundancyKind,
@@ -648,8 +634,6 @@ pub struct ElementStepHooks {
     pub disabled_state_may_have_changed: unsafe extern "C" fn(element: RawNodeRef),
     /// See [`form_owner_changed`].
     pub form_owner_changed: unsafe extern "C" fn(element: RawNodeRef, old_form: RawNullableNodeRef),
-    /// See [`set_has_form_or_fieldset_element`].
-    pub set_has_form_or_fieldset_element: unsafe extern "C" fn(document: RawNodeRef),
     /// See [`click_labeled_control`].
     pub click_labeled_control: unsafe extern "C" fn(label: RawNodeRef, event: RawEventRef, control: RawNodeRef) -> bool,
     /// See [`create_dom_token_list`].
@@ -712,7 +696,12 @@ pub struct ElementStepHooks {
     pub hyperlink_activation_facts:
         unsafe extern "C" fn(element: RawNodeRef, event: RawEventRef) -> HyperlinkActivationFacts,
     /// See [`follow_the_hyperlink`].
-    pub follow_the_hyperlink: unsafe extern "C" fn(element: RawNodeRef, hyperlink_suffix: usize, user_involvement: u8),
+    pub follow_the_hyperlink: unsafe extern "C" fn(
+        element: RawNodeRef,
+        hyperlink_suffix: usize,
+        user_involvement: u8,
+        in_new_top_level_traversable: u8,
+    ),
     /// See [`download_the_hyperlink`].
     pub download_the_hyperlink:
         unsafe extern "C" fn(element: RawNodeRef, hyperlink_suffix: usize, user_involvement: u8),
@@ -724,6 +713,8 @@ pub struct ElementStepHooks {
     pub set_slider_fill_width: unsafe extern "C" fn(fill: RawNodeRef, has_width: bool, percentage: f64),
     /// See [`invalidate_style_after_validity_change`].
     pub invalidate_style_after_validity_change: unsafe extern "C" fn(element: RawNodeRef),
+    /// See [`invalidate_style_after_form_control_left`].
+    pub invalidate_style_after_form_control_left: unsafe extern "C" fn(old_parent: RawNodeRef),
     /// See [`is_fully_active`].
     pub is_fully_active: unsafe extern "C" fn(document: RawNodeRef) -> bool,
     /// See [`is_search_cancel_button`].
@@ -756,8 +747,7 @@ pub struct ElementStepHooks {
     /// See [`before_stepping_by_user_interaction`].
     pub before_stepping_by_user_interaction: unsafe extern "C" fn(input: RawNodeRef, value: usize) -> bool,
     /// See [`form_step`].
-    pub form_step:
-        unsafe extern "C" fn(target: RawNodeRef, step: FormStep, other: RawNullableNodeRef, flag: bool) -> bool,
+    pub form_step: unsafe extern "C" fn(target: RawNodeRef, step: FormStep, other: RawNullableNodeRef) -> bool,
     /// See [`form_string`].
     pub form_string: unsafe extern "C" fn(target: RawNodeRef, string: FormString) -> usize,
     /// See [`fire_formdata_event`].
@@ -770,9 +760,6 @@ pub struct ElementStepHooks {
         context: *mut c_void,
         on_file: unsafe extern "C" fn(context: *mut c_void, file: NonNull<c_void>),
     ),
-    /// See [`face_submission_value`].
-    pub face_submission_value:
-        unsafe extern "C" fn(element: RawNodeRef, entry_list: NonNull<c_void>) -> FaceSubmissionValue,
     /// See [`choose_a_navigable_for_form`].
     pub choose_a_navigable_for_form: unsafe extern "C" fn(
         form: RawNodeRef,
@@ -783,13 +770,6 @@ pub struct ElementStepHooks {
     /// See [`plan_form_navigation`].
     pub plan_form_navigation:
         unsafe extern "C" fn(form: RawNodeRef, navigation: &FormNavigation, submitter: RawNodeRef) -> u64,
-    /// See [`create_form_controls_collection`].
-    pub create_form_controls_collection: unsafe extern "C" fn(form: RawNodeRef) -> NonNull<c_void>,
-    /// See [`form_controls_collection_length`].
-    pub form_controls_collection_length: unsafe extern "C" fn(collection: NonNull<c_void>) -> u32,
-    /// See [`form_controls_collection_item`].
-    pub form_controls_collection_item:
-        unsafe extern "C" fn(collection: NonNull<c_void>, index: u32) -> RawNullableNodeRef,
     /// See [`fire_command_event`].
     pub fire_command_event: unsafe extern "C" fn(target: RawNodeRef, source: RawNodeRef, raw_command: usize) -> bool,
     /// See [`popover_step`].
@@ -826,6 +806,8 @@ pub struct ElementStepHooks {
     pub fullscreen_node: unsafe extern "C" fn(node: RawNodeRef, which: FullscreenNode) -> RawNullableNodeRef,
     /// See [`dialog_step`].
     pub dialog_step: unsafe extern "C" fn(dialog: RawNodeRef, step: DialogStep),
+    /// See [`inertness_step`].
+    pub inertness_step: unsafe extern "C" fn(node: RawNodeRef, step: InertnessStep),
     /// See [`top_layer_step`].
     pub top_layer_step: unsafe extern "C" fn(node: RawNodeRef, step: TopLayerStep) -> bool,
     /// See [`details_step`].
@@ -907,7 +889,7 @@ pub struct ElementStepHooks {
     /// See [`drop_image_client_set`].
     pub drop_image_client_set: unsafe extern "C" fn(resources: NonNull<c_void>, id: u64),
     /// See [`link_step`].
-    pub link_step: unsafe extern "C" fn(link: RawNodeRef, step: LinkStep, argument: usize) -> bool,
+    pub link_step: unsafe extern "C" fn(link: RawNodeRef, step: LinkStep, argument: usize),
     /// See [`issue_speculative_fetch`].
     pub issue_speculative_fetch: unsafe extern "C" fn(document: RawNodeRef, fetch: &SpeculativeFetch<'_>),
     /// See [`rendered_text_box`].
@@ -921,13 +903,8 @@ pub struct ElementStepHooks {
     /// See [`prepare_geometry_read`].
     pub prepare_geometry_read:
         unsafe extern "C" fn(element: RawNodeRef, read: GeometryRead, facts: &mut GeometryReadFacts),
-    /// See [`scroll_step`].
-    pub scroll_step: unsafe extern "C" fn(
-        element: RawNodeRef,
-        step: ScrollStep,
-        arguments: &ScrollStepArguments,
-        promise: *mut c_void,
-    ) -> bool,
+    /// See [`does_not_snap`].
+    pub does_not_snap: unsafe extern "C" fn(element: RawNodeRef) -> bool,
     /// See [`scripting_is_disabled`].
     pub scripting_is_disabled: unsafe extern "C" fn(node: RawNodeRef) -> bool,
     /// See [`accessible_name_step`].
@@ -949,6 +926,37 @@ pub struct ElementStepHooks {
     /// See [`cached_text_segmenter`].
     pub cached_text_segmenter:
         unsafe extern "C" fn(text: RawNodeRef, granularity: TextSegmenterGranularity) -> NonNull<c_void>,
+    // NB: C++ registers the functions of the bindings below themselves, so that the calls go from Rust to Rust.
+    /// See [`scroll_into_view`].
+    pub scroll_into_view: unsafe extern "C" fn(
+        element: RawNullableNodeRef,
+        range: Option<&RangeCell>,
+        behavior: ScrollIntoViewBehavior,
+        block: ScrollIntoViewAlignment,
+        inline_: ScrollIntoViewAlignment,
+        scroll_mode: ScrollIntoViewMode,
+    ),
+    /// See [`perform_a_scroll`].
+    pub perform_a_scroll: unsafe extern "C" fn(
+        element: RawNodeRef,
+        position: &FfiCssPixelPoint,
+        behavior: u8,
+        relative_displacement: Option<&FfiCssPixelPoint>,
+        promise: *mut c_void,
+    ),
+    /// See [`scroll_window`].
+    pub scroll_window: unsafe extern "C" fn(
+        window: RawEventTargetRef,
+        x: f64,
+        y: f64,
+        relative_displacement: Option<&FfiCssPixelPoint>,
+        promise: *mut c_void,
+    ),
+    /// See [`resolve_promise`].
+    pub resolve_promise: unsafe extern "C" fn(promise: *mut c_void),
+    /// See [`with_temporary_execution_context`].
+    pub with_temporary_execution_context:
+        unsafe extern "C" fn(node: RawNodeRef, run: unsafe extern "C" fn(*mut c_void), context: *mut c_void),
 }
 
 /// The callbacks through which the presentational hints of elements reach C++: the steps of the C++ classes that have
@@ -1038,6 +1046,102 @@ pub(crate) fn custom_element_hooks() -> &'static CustomElementHooks {
     // SAFETY: Nothing writes the table after the first node exists, see RegisteredHooks.
     let hooks = unsafe { *HOOKS.0.get() }.expect("the DOM hooks are registered before any node exists");
     &hooks.custom_elements
+}
+
+/// Scrolls `element` into view as scrollIntoView() does with the behavior "auto", `block` and `inline`, see
+/// Bindings/Rust/src/html/navigable_scrolling/scroll_into_view.rs. Can run layout and script.
+#[inline]
+pub(crate) fn scroll_into_view(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    block: ScrollIntoViewAlignment,
+    inline: ScrollIntoViewAlignment,
+    scroll_mode: ScrollIntoViewMode,
+) {
+    let scroll_into_view = hooks(main_thread).element_steps.scroll_into_view;
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe {
+        scroll_into_view(
+            NullableNodeRef::from(Some(element)),
+            None,
+            ScrollIntoViewBehavior::Auto,
+            block,
+            inline,
+            scroll_mode,
+        );
+    };
+}
+
+/// Performs a scroll of `element` to `position` with the Bindings::ScrollBehavior `behavior`, where its document has a
+/// navigable, and resolves `promise`, a WebIDL::Promise or null, with the promise that returns, or else resolves it, see
+/// Bindings/Rust/src/html/navigable_scrolling/exports.rs. Can run layout, and script where `promise` is not null.
+#[inline]
+pub(crate) fn perform_a_scroll(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    position: CssPixelPoint,
+    behavior: u8,
+    relative_displacement: Option<CssPixelPoint>,
+    promise: *mut c_void,
+) {
+    let relative_displacement = relative_displacement.map(FfiCssPixelPoint::from);
+    // SAFETY: The callback is called on the main thread with a live element and a live promise or null.
+    unsafe {
+        (hooks(main_thread).element_steps.perform_a_scroll)(
+            element,
+            &position.into(),
+            behavior,
+            relative_displacement.as_ref(),
+            promise,
+        );
+    }
+}
+
+/// Invokes scroll() on `window` with `x` and `y` as arguments, as for the displacement of a scrollBy() call where
+/// `relative_displacement` says so, and resolves `promise`, a WebIDL::Promise or null, with the promise that returns,
+/// see Bindings/Rust/src/html/navigable_scrolling/window_scroll.rs. Can run layout, and script where `promise` is not
+/// null.
+#[inline]
+pub(crate) fn scroll_window(
+    main_thread: &mut MainThread<'_>,
+    window: EventTargetRef,
+    x: f64,
+    y: f64,
+    relative_displacement: Option<CssPixelPoint>,
+    promise: *mut c_void,
+) {
+    let relative_displacement = relative_displacement.map(FfiCssPixelPoint::from);
+    // SAFETY: The callback is called on the main thread with a live window and a live promise or null.
+    unsafe {
+        (hooks(main_thread).element_steps.scroll_window)(window, x, y, relative_displacement.as_ref(), promise);
+    }
+}
+
+/// Resolves `promise`, a WebIDL::Promise, with undefined. Can run script.
+#[inline]
+pub(crate) fn resolve_promise(main_thread: &mut MainThread<'_>, promise: *mut c_void) {
+    // SAFETY: The callback is called on the main thread with a live promise.
+    unsafe { (hooks(main_thread).element_steps.resolve_promise)(promise) }
+}
+
+/// Runs `steps` with a temporary execution context of the relevant realm of the node document of `node`, see
+/// Bindings/Rust/src/bindings/interface.rs.
+pub(crate) fn with_temporary_execution_context<'m, F: FnOnce(&mut MainThread<'m>)>(
+    main_thread: &mut MainThread<'m>,
+    node: NodeRef,
+    steps: F,
+) {
+    unsafe extern "C" fn run_once<'m, F: FnOnce(&mut MainThread<'m>)>(context: *mut c_void) {
+        // SAFETY: The context is the steps and the main thread below, which outlive the call.
+        let (steps, main_thread) = unsafe { &mut *context.cast::<(Option<F>, *mut MainThread<'m>)>() };
+        // SAFETY: Nothing else uses the main thread while the steps run.
+        (steps.take().expect("the steps run once"))(unsafe { &mut **main_thread });
+    }
+    let with_temporary_execution_context = hooks(main_thread).element_steps.with_temporary_execution_context;
+    let mut context = (Some(steps), &raw mut *main_thread);
+    // SAFETY: The callback is called on the main thread with a live node, and runs `run_once` with the steps before
+    //         it returns.
+    unsafe { with_temporary_execution_context(node, run_once::<'m, F>, (&raw mut context).cast()) };
 }
 
 /// Registers the DOM's callbacks.
@@ -1144,15 +1248,6 @@ pub(crate) fn form_owner_changed(main_thread: &mut MainThread<'_>, element: Node
     unsafe { (hooks(main_thread).element_steps.form_owner_changed)(element, old_form.into()) };
 }
 
-/// Tells `document` that a form or fieldset element was connected to it.
-///
-/// Allocates nothing. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn set_has_form_or_fieldset_element(main_thread: &mut MainThread<'_>, document: NodeRef) {
-    // SAFETY: The callback is called on the main thread with a live document.
-    unsafe { (hooks(main_thread).element_steps.set_has_form_or_fieldset_element)(document) };
-}
-
 /// Fires a click event at `control`, the labeled control of `label`, a label element whose activation behavior runs for
 /// `event`, a MouseEvent, as other browsers do: a copy of `event` that keeps its properties, with its offsets relative
 /// to `control`. Answers false, and fires nothing, for a click that ended a drag selection, which leaves the selected
@@ -1177,6 +1272,19 @@ pub(crate) fn click_labeled_control(
 pub(crate) fn invalidate_style_after_validity_change(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).element_steps.invalidate_style_after_validity_change)(element) };
+}
+
+/// Record validity changes for forms and fieldsets at and above `old_parent` after a control left.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(super) fn invalidate_style_after_form_control_left(main_thread: &mut MainThread<'_>, old_parent: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe {
+        (hooks(main_thread)
+            .element_steps
+            .invalidate_style_after_form_control_left)(old_parent);
+    }
 }
 
 /// Whether `document` is fully active.
@@ -1262,14 +1370,8 @@ pub enum InputStep {
     /// Empties the list of selected files of the target, as setting its value to the empty string in the filename mode
     /// does.
     ClearSelectedFiles,
-    /// Forgets the undo history of the target, a text control whose value a script sets.
-    ForgetUndoHistory,
-    /// Whether the value of the target parses as a URL.
-    ValueParsesAsAURL,
     /// Removes the shadow root of the target.
     RemoveShadowRoot,
-    /// Tells the style engine which box the target asks for, which may have changed.
-    RecordBoxKind,
     /// Tells the style engine what the replaced content of the target shows, which may have changed.
     RecordReplacedContentInput,
     /// Whether the style that the target installed needs its shadow tree.
@@ -1303,6 +1405,10 @@ pub enum InputStep {
     HandleSrcAttribute,
     /// Has layout take the default preferred size of the target again, which an attribute changed.
     DefaultPreferredSizeAttributeChanged,
+    ShowDataListSuggestions,
+    MoveDataListHighlight,
+    AcceptDataListSuggestion,
+    CloseDataListSuggestions,
     /// Notes that the picker of the target, which the user closed, is no longer open.
     ClosePicker,
 }
@@ -1418,8 +1524,6 @@ pub enum TextAreaStep {
     DefaultPreferredSizeAttributeChanged,
     /// Fires the input event of the clear algorithm at the target.
     FireClearInputEvent,
-    /// Forgets the undo history of the target, a text control whose value a script sets.
-    ForgetUndoHistory,
     /// Updates the layout of the text node of the target, where the rendering wraps the text that the target's value
     /// wraps at hard.
     UpdateLayoutForHardWrap,
@@ -1450,8 +1554,9 @@ pub enum TextControlStep {
     /// Tells the page that the user interacted with the target, a field with the "webauthn" autofill token, which
     /// offers the credentials of a request with conditional mediation.
     DidFocusWebAuthenticationField,
-    /// Selects all the text of the target, as the user does.
-    SelectAll,
+    /// Responds to a change of the selection of the target that the source made: schedules a selectionchange event,
+    /// and repaints the target.
+    SelectionWasChangedBySource,
 }
 
 /// Runs `step` for `text_control`, with `flag` and `source` as `step` says.
@@ -1517,22 +1622,14 @@ pub enum FormStep {
     FireSubmitEvent,
     /// Reports the problems with the constraints of the target to the user, and answers whether it did.
     ShowValidationMessage,
-    /// Sets the user validity of the target, a submittable element, to the flag, where it has one.
-    SetUserValidity,
     /// Answers whether the active sandboxing flag set of the target, a document, has its sandboxed forms browsing
     /// context flag set.
     IsSandboxedForms,
-    /// Answers whether the target, a default button, has activation behavior.
-    HasActivationBehavior,
-    /// Answers the checkedness of the target, an input element.
-    Checkedness,
-    /// Answers whether the directionality of the target, an element, is 'ltr'.
-    HasLtrDirectionality,
     /// Answers whether the target, a document, has completely loaded.
     IsCompletelyLoaded,
 }
 
-/// Runs `step` for `target`, with `other` and `flag` as `step` says.
+/// Runs `step` for `target`, with `other` as `step` says.
 ///
 /// Can run script, allocate and change the tree, where `step` fires an event or clicks.
 #[inline]
@@ -1541,10 +1638,9 @@ pub(crate) fn form_step(
     target: NodeRef,
     step: FormStep,
     other: Option<NodeRef>,
-    flag: bool,
 ) -> bool {
     // SAFETY: The callback is called on the main thread with live nodes.
-    unsafe { (hooks(main_thread).element_steps.form_step)(target, step, other.into(), flag) }
+    unsafe { (hooks(main_thread).element_steps.form_step)(target, step, other.into()) }
 }
 
 /// A string that C++ works out for a form element or one of its controls, see [`form_string`].
@@ -1557,12 +1653,6 @@ pub enum FormString {
     /// The URL of the target, a document, serialized.
     /// https://dom.spec.whatwg.org/#concept-document-url
     DocumentUrl,
-    /// The optional value of the target, a submit button whose class keeps its value in C++.
-    /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
-    OptionalValue,
-    /// The value of the target, a form control whose class keeps its value in C++.
-    /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-value
-    Value,
 }
 
 /// The string `string` of `target`, or none where it is null.
@@ -1616,44 +1706,6 @@ pub(crate) fn selected_files(main_thread: &mut MainThread<'_>, input: NodeRef) -
     //         returns.
     unsafe { (hooks(main_thread).element_steps.selected_files)(input, (&raw mut files).cast(), on_file) };
     files
-}
-
-/// What the submission value of a form-associated custom element is.
-/// https://html.spec.whatwg.org/multipage/custom-elements.html#face-submission-value
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FaceSubmissionValueKind {
-    /// Null.
-    Null,
-    /// A list of entries, which C++ appended to the entry list.
-    Entries,
-    /// A File, whose cell C++ lends.
-    File,
-    /// A string, a raw AK::Utf16String that C++ hands over.
-    String,
-}
-
-/// The submission value of a form-associated custom element, as C++ returns it.
-#[repr(C)]
-pub struct FaceSubmissionValue {
-    pub kind: FaceSubmissionValueKind,
-    pub file: *mut c_void,
-    pub string: usize,
-}
-
-/// The submission value of `element`, a form-associated custom element, which C++ keeps. Where it is a list of entries,
-/// C++ appends each of them to the entry list `entry_list` and answers Entries.
-/// https://html.spec.whatwg.org/multipage/custom-elements.html#face-submission-value
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn face_submission_value(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    entry_list: NonNull<c_void>,
-) -> FaceSubmissionValue {
-    // SAFETY: The callback is called on the main thread with a live element and a live entry list.
-    unsafe { (hooks(main_thread).element_steps.face_submission_value)(element, entry_list) }
 }
 
 /// The navigable that C++ chose for a form submission.
@@ -1746,42 +1798,6 @@ pub(crate) fn plan_form_navigation(
     // SAFETY: The callback is called on the main thread with a live form and a navigation whose parts live for the
     //         call, and takes the entry list.
     unsafe { (hooks(main_thread).element_steps.plan_form_navigation)(form, navigation, submitter) }
-}
-
-/// A new HTMLFormControlsCollection that C++ allocates for the elements IDL attribute of `form`, as the start of its
-/// cell.
-/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
-///
-/// Allocates from the heap. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn create_form_controls_collection(main_thread: &mut MainThread<'_>, form: NodeRef) -> NonNull<c_void> {
-    // SAFETY: The callback is called on the main thread with a live form.
-    unsafe { (hooks(main_thread).element_steps.create_form_controls_collection)(form) }
-}
-
-/// The number of nodes represented by the HTMLFormControlsCollection whose cell starts at `collection`, which C++ keeps
-/// in its own order until the tree or the form controls change.
-/// https://dom.spec.whatwg.org/#dom-htmlcollection-length
-///
-/// Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn form_controls_collection_length(main_thread: &mut MainThread<'_>, collection: NonNull<c_void>) -> u32 {
-    // SAFETY: The callback is called on the main thread with a live collection.
-    unsafe { (hooks(main_thread).element_steps.form_controls_collection_length)(collection) }
-}
-
-/// The node at `index` in the HTMLFormControlsCollection whose cell starts at `collection`, if any.
-/// https://dom.spec.whatwg.org/#dom-htmlcollection-item
-///
-/// Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn form_controls_collection_item(
-    main_thread: &mut MainThread<'_>,
-    collection: NonNull<c_void>,
-    index: u32,
-) -> Option<NodeRef> {
-    // SAFETY: The callback is called on the main thread with a live collection.
-    unsafe { (hooks(main_thread).element_steps.form_controls_collection_item)(collection, index) }.into()
 }
 
 /// Fires an event named command at `target`, using CommandEvent, with its command attribute initialized to `command`,
@@ -1950,6 +1966,7 @@ pub struct ResolvedDisplay {
     pub is_block_outside: bool,
     pub is_flex_inside: bool,
     pub is_grid_inside: bool,
+    pub is_contents: bool,
 }
 
 /// The resolved value of the 'display' of `element`, as the editing algorithms read it.
@@ -1973,6 +1990,7 @@ pub(crate) fn resolved_display(main_thread: &mut MainThread<'_>, element: NodeRe
         is_block_outside: display.is_block_outside(),
         is_flex_inside: display.is_flex_inside(),
         is_grid_inside: display.is_grid_inside(),
+        is_contents: display.is_contents(),
     }
 }
 
@@ -2072,9 +2090,6 @@ pub enum FocusAction {
     /// Records, in the node document of the node, a new focus target, the FocusTrigger of the focus in the low four
     /// bits of the value, and the RequestedFocusVisibility for the node in the high four bits.
     RecordFocusTrigger,
-    /// Scrolls the node, an element, into view: centered where needed if the value is 1, and to the nearest edge
-    /// otherwise.
-    ScrollIntoView,
     /// Asks the process that hosts the content navigable of the node, a navigable container, to run the focusing
     /// steps for it. The value is the FocusTrigger of the focus.
     RequestFocusingStepsForRemoteNavigable,
@@ -2554,13 +2569,29 @@ pub(crate) fn source_step(
     unsafe { (hooks(main_thread).element_steps.source_step)(element, step, source) }
 }
 
+/// A step that C++ takes as the inertness of nodes changes, see [`inertness_step`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InertnessStep {
+    /// Publishes the facts about the node that a box built for it paints, as DOM::Node::publish_dom_paint_facts() does.
+    PublishDomPaintFacts,
+    /// Tells the page that the editability of the node, a document, may have changed for keyboard scrolling.
+    KeyboardScrollEditabilityChanged,
+}
+
+/// Runs `step` for `node`.
+///
+/// Can allocate. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn inertness_step(main_thread: &mut MainThread<'_>, node: NodeRef, step: InertnessStep) {
+    // SAFETY: The callback is called on the main thread with a live node.
+    unsafe { (hooks(main_thread).element_steps.inertness_step)(node, step) }
+}
+
 /// A step that C++ takes for a dialog element, see [`dialog_step`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogStep {
-    /// Updates the inertness that a modal dialog blocking the element's node document gives, as the element's is modal
-    /// flag changed, once the top layer of the document is up to date with it.
-    BlockingChanged,
     /// Queues an element task on the user interaction task source given the element to fire an event named close at it.
     QueueCloseEventTask,
 }
@@ -2601,8 +2632,6 @@ pub enum SelectStep {
     /// Has the other node, the list box of the element, hand each mousedown event at it to
     /// rust_html_select_list_box_mousedown().
     ListenForListBoxMousedown,
-    /// Scrolls the other node, an option of the element, into view, to the nearest edges, instantly.
-    ScrollOptionIntoView,
     /// Forgets the keys typed into the type-ahead search of the element.
     ForgetTypeAhead,
     /// Answers whether a type-ahead search of the element is under way, which the next key typed continues.
@@ -2798,27 +2827,13 @@ pub(crate) fn image_step(
     unsafe { (hooks(main_thread).element_steps.image_step)(node, step, string, other.into()) }
 }
 
-/// A step that C++ takes for a link element, whose fetches, style sheets and icons C++ keeps, see [`link_step`].
+/// A step that C++ takes for a link element, whose fetches and icons C++ keeps, see [`link_step`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkStep {
     /// Cancels the processing of the style sheet resource of the element that is pending, if any, which then stops
     /// blocking scripts, rendering and the load event on it.
     CancelPendingStyleSheetProcessing,
-    /// For a change of the disabled attribute of the element, to which the stylesheet link type applies: removes the
-    /// style sheet associated with the element, if any, and keeps it aside where it comes from the latest fetch of the
-    /// element.
-    RemoveStyleSheetOfDisabledLink,
-    /// Sets the media of the style sheet associated with the element, if any, to the argument, the raw word of a live
-    /// string.
-    SetStyleSheetMedia,
-    /// Takes the style sheet that the element kept aside while it was disabled, if any, and associates it with the
-    /// element again where the argument is 1 and the sheet still belongs with the current fetch of the element. Answers
-    /// whether it did.
-    RestoreStyleSheetKeptWhileDisabled,
-    /// Has the style sheet that the element keeps aside while it is disabled, if any, belong with the current fetch of
-    /// the element.
-    KeepStyleSheetKeptWhileDisabledForCurrentFetch,
     /// Fetching and processing the linked resource of the element ends with one of the steps from here on, which C++
     /// takes after it cancels the pending processing of the style sheet resource of the element, which keeps blocking
     /// rendering, and stops the fetch of the element, if any, which then stops blocking scripts. After the step, it
@@ -2855,11 +2870,11 @@ pub enum LinkStep {
     FetchAndProcessPrefetch,
 }
 
-/// Runs `step` for `link`, a link element, with `argument` as `step` says, and answers what the step asks, or false.
+/// Runs `step` for `link`, a link element, with `argument` as `step` says.
 ///
 /// Can allocate and start fetches. Runs no script, and leaves the tree as it is.
 #[inline]
-pub(crate) fn link_step(main_thread: &mut MainThread<'_>, link: NodeRef, step: LinkStep, argument: usize) -> bool {
+pub(crate) fn link_step(main_thread: &mut MainThread<'_>, link: NodeRef, step: LinkStep, argument: usize) {
     // SAFETY: The callback is called on the main thread with a live element, and the caller keeps a string it names
     //         alive.
     unsafe { (hooks(main_thread).element_steps.link_step)(link, step, argument) }
@@ -3368,6 +3383,9 @@ pub struct HyperlinkActivationFacts {
     pub is_mouse_event: bool,
     /// Whether the event is a MouseEvent with the modifier key of the platform for opening a link in a new tab.
     pub platform_ctrl_key: bool,
+    /// Whether that is the only modifier key of the event, with which the browser opens the link in a background tab,
+    /// and an event that script dispatched may open it there too.
+    pub opens_in_background_tab: bool,
     /// Whether the element is editable or an editing host.
     pub is_editable_or_editing_host: bool,
     /// The user navigation involvement of the event, as HTML::UserNavigationInvolvement numbers it.
@@ -3390,7 +3408,17 @@ pub(crate) fn hyperlink_activation_facts(
     unsafe { (hooks(main_thread).element_steps.hyperlink_activation_facts)(element, event) }
 }
 
-/// Follows the hyperlink that `element` creates, with `hyperlink_suffix` and `user_involvement`.
+/// Where a hyperlink is followed, laid out as C++'s DOM::Element::InNewTopLevelTraversable.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InNewTopLevelTraversable {
+    No,
+    InForeground,
+    InBackground,
+}
+
+/// Follows the hyperlink that `element` creates, with `hyperlink_suffix` and `user_involvement`, and in a new top-level
+/// traversable as if it had target="_blank" and rel="noopener" unless `in_new_top_level_traversable` is No.
 /// https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
 ///
 /// Can run script, allocate and change the tree.
@@ -3399,6 +3427,7 @@ pub(crate) fn follow_the_hyperlink(
     element: NodeRef,
     hyperlink_suffix: Option<&ak::Utf16String>,
     user_involvement: u8,
+    in_new_top_level_traversable: InNewTopLevelTraversable,
 ) {
     // SAFETY: The callback is called on the main thread with a live element, and the suffix lives for the call.
     unsafe {
@@ -3406,6 +3435,7 @@ pub(crate) fn follow_the_hyperlink(
             element,
             hyperlink_suffix.map_or(0, ak::Utf16String::raw_identity),
             user_involvement,
+            in_new_top_level_traversable as u8,
         );
     }
 }
@@ -3715,23 +3745,23 @@ pub(crate) fn with_subtree_insertion_scope<'host>(
 /// What the DOM's insertions do for `node` after steps 7.2 to 7.6, which have inserted it into the children of `parent`,
 /// which is connected, or not where `parent` does not allow it: brings the state of the focused area to the ancestors
 /// of a subtree that holds it, records the arrival of the subtree for the style engine, and runs step 7.7 through
-/// rust_dom_run_insertion_steps(), inside `scope`, which serves the insertion steps of the subtree while they run.
+/// rust_dom_run_insertion_steps(). Without a shared `scope`, the callback opens one for just this subtree.
 ///
 /// Can run script, allocate and change the tree.
 #[inline]
 pub(crate) fn inserted_into_connected_children(
     main_thread: &mut MainThread<'_>,
-    scope: SubtreeInsertionScope,
+    scope: Option<SubtreeInsertionScope>,
     parent: NodeRef,
     node: NodeRef,
     any_node_has_post_connection_steps: &mut bool,
 ) {
-    // SAFETY: The callback is called on the main thread with live nodes, inside the call of the callback that opened
-    //         the scope.
+    // SAFETY: The callback is called on the main thread with live nodes. A shared scope
+    //         lives for the enclosing callback. Null asks the host to open its own scope.
     unsafe {
         (hooks(main_thread).inserted_into_connected_children)(
-            scope.scope,
-            scope.content_blocker_has_cosmetic_rules,
+            scope.map_or(std::ptr::null_mut(), |scope| scope.scope.as_ptr()),
+            scope.is_some_and(|scope| scope.content_blocker_has_cosmetic_rules),
             parent,
             node,
             any_node_has_post_connection_steps,
@@ -3817,7 +3847,9 @@ pub(crate) fn end_removing_all_children(main_thread: &mut MainThread<'_>, parent
 /// kept in `children_removal`.
 ///
 /// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
+// OPTIMIZATION: Inline this so the caller removing all children can leave out the check for deferred style
+//               changes on each child.
+#[inline(always)]
 pub(crate) fn prepare_removal(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
@@ -4086,36 +4118,8 @@ pub(crate) fn window_inner_height(main_thread: &mut MainThread<'_>, document: No
     unsafe { (hooks(main_thread).window_inner_height)(document) }
 }
 
-/// Whether the filter that C++ keeps for `collection` matches `node`.
-///
-/// Can allocate. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn collection_filter_matches(
-    main_thread: &mut MainThread<'_>,
-    collection: &CollectionCell,
-    node: NodeRef,
-) -> bool {
-    // SAFETY: The callback is called on the main thread with a live collection and node.
-    unsafe { (hooks(main_thread).collection_filter_matches)(collection, node) }
-}
-
-/// The first element in `collection`, an HTMLCollection, whose id or name is `key`, as C++ finds it in the map from
-/// names to elements that it keeps for the collection until the tree or the attributes change.
-/// https://dom.spec.whatwg.org/#dom-htmlcollection-nameditem-key
-///
-/// Allocates. Runs no script, and leaves the tree as it is.
-#[inline]
-pub(crate) fn collection_named_item(
-    main_thread: &mut MainThread<'_>,
-    collection: &CollectionCell,
-    key: &ak::Utf16String,
-) -> Option<NodeRef> {
-    // SAFETY: The callback is called on the main thread with a live collection and a string that lives for the call.
-    unsafe { (hooks(main_thread).collection_named_item)(collection, key.raw_identity()) }.into()
-}
-
-/// A new HTMLCollection that C++ allocates, rooted at `root`, with the scope `scope` and the filter `filter`, which
-/// needs no C++ state.
+/// A new HTMLCollection, which the Rust bindings allocate, rooted at `root`, with the scope `scope` and the filter
+/// `filter`.
 ///
 /// Allocates from the heap. Runs no script, and leaves the tree as it is.
 #[inline]
@@ -4519,8 +4523,6 @@ pub enum AriaStep {
     /// The role that the role attribute of the element gives, an ARIA::Role, or ARIA_ROLE_NONE.
     /// https://w3c.github.io/aria/#document-handling_author-errors_roles
     RoleFromRoleAttribute,
-    /// The default role of the element, an ARIA::Role, or ARIA_ROLE_NONE.
-    DefaultRole,
     /// Whether the accessible name of the element, computed without looking up its role, is the empty string, as 1 or
     /// 0.
     AccessibleNameWithoutRoleIsEmpty,
@@ -4638,6 +4640,18 @@ pub enum GeometryRead {
     ElementFromPoint,
     /// Brings the whole layout of the node, a document, up to date, as elementsFromPoint() reads it.
     ElementsFromPoint,
+    /// Brings the whole layout of the node, a document, up to date, as a scroll of its viewport reads it.
+    NavigableViewportScroll,
+    /// Brings the whole layout of the node, a document, up to date, as a key that scrolls it reads it.
+    KeyScroll,
+    /// Brings the whole layout of the node, a document, up to date, as an auto scroll of a selection reads it.
+    AutoScroll,
+    /// Brings the whole layout of the node's document up to date, as scrolling an element into view reads it.
+    ElementScrollIntoView,
+    /// Brings the whole layout of the node, a document, up to date, as scroll() on its window reads it.
+    WindowScroll,
+    /// Says whether the layout of the node, a document, is up to date and not being updated.
+    LayoutIsUsable,
 }
 
 /// What C++ answers for a [`GeometryRead`]: the facts of the element's document after it brought layout up to date.
@@ -4671,6 +4685,8 @@ pub struct GeometryReadFacts {
     pub has_layout_root: bool,
     /// The zoom level of the document's page.
     pub zoom_level: f64,
+    /// For [`GeometryRead::LayoutIsUsable`], whether layout is up to date and not being updated.
+    pub layout_is_usable: bool,
 }
 
 /// Has C++ bring layout up to date for `read` of the geometry of `element`, and answers the facts of its document.
@@ -4688,55 +4704,11 @@ pub(crate) fn prepare_geometry_read(
     facts
 }
 
-/// What scrolling an element asks C++ to do or answer, see [`scroll_step`].
-/// https://drafts.csswg.org/cssom-view/#element-scrolling-members
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollStep {
-    /// Resolves the promise.
-    ResolvePromise,
-    /// Invokes scroll() on the window of the element's document with x and y as arguments, and resolves the promise,
-    /// if any, with the promise that returns.
-    ScrollWindow,
-    /// Performs a scroll of the element to the position, with the behavior, where its document has a navigable, and
-    /// resolves the promise, if any, with the promise that returns, or else resolves it.
-    ScrollElement,
-    /// Whether the element's own scroll offset is zero and, once style is up to date, its computed scroll snap
-    /// strictness is none.
-    IsUnscrolledAndDoesNotSnap,
-}
-
-/// The arguments of a [`ScrollStep`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ScrollStepArguments {
-    /// For [`ScrollStep::ScrollWindow`], the arguments of scroll().
-    pub x: f64,
-    pub y: f64,
-    /// For [`ScrollStep::ScrollElement`], the position to scroll to, as raw CSS pixels.
-    pub position_x: i32,
-    pub position_y: i32,
-    /// For [`ScrollStep::ScrollElement`], the Bindings::ScrollBehavior of the scroll.
-    pub behavior: u8,
-    /// The displacement of a scrollBy() call that the scroll is, as raw CSS pixels, where it is one.
-    pub has_relative_displacement: bool,
-    pub relative_displacement_x: i32,
-    pub relative_displacement_y: i32,
-}
-
-/// Has C++ do `step` of scrolling `element`, with `promise`, a WebIDL::Promise, or null. Can allocate and run layout.
-/// Can run script where `promise` is not null: resolving it with the promise of the scroll reads the `then` of that
-/// promise. The events of a scroll fire later.
+/// Whether, once style is up to date, the computed scroll snap strictness of `element` is none. Can run style.
 #[inline]
-pub(crate) fn scroll_step(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    step: ScrollStep,
-    arguments: &ScrollStepArguments,
-    promise: *mut c_void,
-) -> bool {
-    // SAFETY: The callback is called on the main thread with a live element and a live promise or null.
-    unsafe { (hooks(main_thread).element_steps.scroll_step)(element, step, arguments, promise) }
+pub(crate) fn does_not_snap(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).element_steps.does_not_snap)(element) }
 }
 
 /// Whether scripting is disabled for `node`. Runs no script.
@@ -5152,8 +5124,9 @@ pub(crate) fn author_style_sheet_sets_white_space(main_thread: &mut MainThread<'
     unsafe { (hooks(main_thread).editing.author_style_sheet_sets_white_space)(element) }
 }
 
-/// The result of calling createContextualFragment(`html`) on `range`, which C++ parses the HTML for, or none where it
-/// throws. The parsing is staging content, which the editing history does not record.
+/// The result of calling createContextualFragment(`html`) on `range`, which C++ parses the HTML for, with scripting
+/// inert where `inert` says so, or none where it throws. The parsing is staging content, which the editing history does
+/// not record, unless it is inert.
 ///
 /// Allocates, and can run script, as custom element reactions run once the fragment is made.
 #[inline]
@@ -5161,9 +5134,10 @@ pub(crate) fn create_contextual_fragment(
     main_thread: &mut MainThread<'_>,
     range: NonNull<RangeCell>,
     html: &ak::Utf16String,
+    inert: bool,
 ) -> Option<NodeRef> {
     // SAFETY: The callback is called on the main thread with a live range, and reads the string during the call.
-    unsafe { (hooks(main_thread).editing.create_contextual_fragment)(range, html.raw_identity()) }.into()
+    unsafe { (hooks(main_thread).editing.create_contextual_fragment)(range, html.raw_identity(), inert) }.into()
 }
 
 /// Which declarations of the inline style of an element repeat what the element computes without them, as
@@ -5265,45 +5239,17 @@ pub(crate) fn editing_services(main_thread: &mut MainThread<'_>, document: NodeR
     unsafe { (hooks(main_thread).key_input.editing_services)(document) }
 }
 
-/// Makes the edit with the InputEventsTarget of the kind whose node is `target`, and answers as the edit says. Runs
-/// script.
-#[allow(clippy::too_many_arguments, reason = "the arguments of an edit")]
-pub(crate) fn input_events_target_edit(
-    main_thread: &mut MainThread<'_>,
-    target: NodeRef,
-    kind: InputEventsTargetKind,
-    edit: InputEventsTargetEdit,
-    input_type: InputType,
-    data: InputData,
-    typed_code_point: u32,
-    range: &mut TargetRange,
-) -> bool {
-    // SAFETY: The callback is called on the main thread with a live node, and the caller keeps the string of the data
-    //         alive.
-    unsafe {
-        (hooks(main_thread).key_input.input_events_target_edit)(
-            target,
-            kind,
-            edit,
-            input_type,
-            &data,
-            typed_code_point,
-            range,
-        )
-    }
+/// The raw word of the interned name of `input_type`, which lives as long as the process. Runs no script.
+pub(crate) fn input_type_name(main_thread: &mut MainThread<'_>, input_type: InputType) -> usize {
+    // SAFETY: The callback is called on the main thread.
+    unsafe { (hooks(main_thread).key_input.input_type_name)(input_type) }
 }
 
-/// Moves the selection of the InputEventsTarget of the kind whose node is `target`, collapsing it or extending it.
-/// Allocates, and can run script.
-pub(crate) fn input_events_target_move(
-    main_thread: &mut MainThread<'_>,
-    target: NodeRef,
-    kind: InputEventsTargetKind,
-    movement: InputEventsTargetMovement,
-    collapse: bool,
-) {
+/// Runs Editing::replace_word_after_typing() for the InputEventsTarget whose node is `target`, the active one of its
+/// document, which asks the page for a replacement of the word that typing `typed_code_point` ended. Runs no script.
+pub(crate) fn replace_word_after_typing(main_thread: &mut MainThread<'_>, target: NodeRef, typed_code_point: u32) {
     // SAFETY: The callback is called on the main thread with a live node.
-    unsafe { (hooks(main_thread).key_input.input_events_target_move)(target, kind, movement, collapse) }
+    unsafe { (hooks(main_thread).key_input.replace_word_after_typing)(target.document(), target, typed_code_point) }
 }
 
 /// Takes the step of the event handler `handler`, which answers as the step says. Can run script.

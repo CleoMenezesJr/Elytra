@@ -45,6 +45,8 @@ mod layout_header;
 #[path = "generate/ops.rs"]
 mod ops;
 
+#[path = "generate/jit_slow_paths.rs"]
+mod jit_slow_paths;
 #[path = "generate/runtime_functions.rs"]
 mod runtime_functions;
 
@@ -55,7 +57,6 @@ use write_if_changed::write_if_changed;
 
 const KIB: u64 = 1024;
 const GIB: u64 = 1024 * 1024 * KIB;
-const TIB: u64 = 1024 * GIB;
 
 struct Target {
     architecture: flapc::Architecture,
@@ -122,18 +123,12 @@ fn main() {
     let address_sanitizer = env::var_os("CARGO_FEATURE_ADDRESS_SANITIZER").is_some();
     let configuration = layout_table::LayoutConfiguration {
         heap_region_offset_mask: HEAP_REGION_SIZE - 1,
-        // Mirrors GC::PrimitiveStorage::default_cage_size.
-        primitive_storage_cage_offset_mask: 4 * TIB - 1,
         // Instrumented frames need more room before the stack is considered exhausted.
         vm_stack_space_limit: if address_sanitizer { 96 * KIB } else { 32 * KIB },
     };
     println!(
         "cargo:rustc-env=LIBJS_RUNTIME_HEAP_REGION_OFFSET_MASK={}",
         configuration.heap_region_offset_mask
-    );
-    println!(
-        "cargo:rustc-env=LIBJS_RUNTIME_PRIMITIVE_STORAGE_CAGE_OFFSET_MASK={}",
-        configuration.primitive_storage_cage_offset_mask
     );
     println!(
         "cargo:rustc-env=LIBJS_RUNTIME_VM_STACK_SPACE_LIMIT={}",
@@ -223,6 +218,10 @@ fn main() {
         &output_directory.join("runtime_functions.rs"),
         &runtime_functions::generate(&functions, &instructions),
     );
+    write_if_changed(
+        &output_directory.join("jit_slow_paths.rs"),
+        &jit_slow_paths::generate(&functions, JIT_ONLY_SLOW_PATHS),
+    );
 
     let assembly_paths = assemblies
         .iter()
@@ -244,9 +243,6 @@ fn main() {
 /// them with the interpreter's calling convention for that instruction's slow path, so they are generated like the
 /// interpreter's.
 const JIT_ONLY_SLOW_PATHS: &[(&str, &str)] = &[
-    ("asm_slow_path_get_initialized_binding", "GetInitializedBinding"),
-    ("asm_slow_path_initialize_lexical_binding", "InitializeLexicalBinding"),
-    ("asm_slow_path_initialize_variable_binding", "InitializeVariableBinding"),
     ("asm_slow_path_get_by_id_from_jit", "GetById"),
     ("asm_slow_path_get_by_value_from_jit", "GetByValue"),
     ("asm_slow_path_put_by_value_from_jit", "PutByValue"),
@@ -275,6 +271,7 @@ fn add_jit_only_slow_paths(
                 abi: layout.abi(record_form_only),
                 layout,
             },
+            handlers: Vec::new(),
         });
     }
 }

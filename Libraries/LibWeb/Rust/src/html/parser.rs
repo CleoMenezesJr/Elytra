@@ -113,6 +113,7 @@ use crate::html::script;
 use crate::html::script::with_parser_changing_children;
 use crate::html::speculative_html_parser::SpeculativeHtmlParser;
 use crate::html::speculative_html_parser::document_base_url;
+use crate::html::style_element;
 use crate::html::template::set_template_contents;
 use crate::html::template::template_contents;
 use crate::html::the_end;
@@ -440,13 +441,15 @@ unsafe extern "C" fn create_an_element_for_the_token(
     );
     release_qualified_name(&mut main_thread, name);
 
-    // NB: C++ sets up a link element, a style element and a media element.
+    // AD-HOC: Let style elements know which document they were originally parsed for.
+    //         This is used for the render-blocking logic.
     let class_id = element.class_id();
-    if class_id == NodeClassId::HTMLLinkElement
-        || class_id == NodeClassId::HTMLStyleElement
-        || class_id == NodeClassId::SVGStyleElement
-        || class_id.is_a(NodeClassId::HTMLMediaElement)
-    {
+    if style_element::is_style_element_class(class_id) {
+        style_element::set_parser_document(&mut main_thread, element, document);
+    }
+
+    // NB: C++ sets up a link element and a media element.
+    if class_id == NodeClassId::HTMLLinkElement || class_id.is_a(NodeClassId::HTMLMediaElement) {
         // SAFETY: The nodes are live.
         unsafe {
             web_html_parser_did_create_element(
@@ -684,7 +687,7 @@ unsafe extern "C" fn insert_text(parent: usize, offset: usize, text: RustFfiHtml
     // 5. Otherwise, create a new Text node whose data is data and whose node document is the same as that of the
     //    element in which the adjusted insertion location finds itself, and insert the newly created node at the
     //    adjusted insertion location.
-    let text = create_text(&mut main_thread, parent.document(), data);
+    let text = create_text(&mut main_thread, parent, data);
     let child = child_at_offset(parent, offset);
     insert_node_for_parser(&mut main_thread, parent, text, child);
 }
@@ -1101,6 +1104,22 @@ unsafe extern "C" fn mark_script_already_started(_parser: *mut c_void, element: 
     }
 }
 
+unsafe extern "C" fn handle_element_popped(element: usize) {
+    // SAFETY: Tree construction calls this on the main thread with a live element.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: As above.
+    let node = unsafe { node_from_handle(element, &main_thread) };
+    // https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block
+    // When a style element is popped off the stack of open elements of an HTML parser or XML parser,
+    // the user agent must run the update a style block algorithm.
+    if style_element::is_style_element_class(node.class_id()) {
+        style_element::did_pop_off_parser_stack_of_open_elements(&mut main_thread, node);
+    }
+
+    // SAFETY: As above.
+    unsafe { ladybird_html_parser_handle_element_popped(element) };
+}
+
 unsafe extern "C" fn set_script_text_from_parser(element: usize) {
     // SAFETY: Tree construction calls this on the main thread with a live script element.
     let mut main_thread = unsafe { main_thread() };
@@ -1123,7 +1142,7 @@ static DOCUMENT_TREE_HOST: TreeHost = TreeHost {
     insert_text,
     add_missing_attribute,
     remove_node,
-    handle_element_popped: ladybird_html_parser_handle_element_popped,
+    handle_element_popped,
     set_script_source_line,
     mark_script_already_started,
     parent_node,
@@ -2100,6 +2119,11 @@ impl HtmlParser {
 
         // 2. Set the parser's aborted to true.
         self.aborted.set(true);
+        if update_readiness {
+            the_end::abort(self.document().cell());
+        } else {
+            script::discard_scripts_waiting_for_parsing(self.document());
+        }
 
         // 3. Throw away any pending content in the input stream, and discard any future content that would have been
         //    added to it.
@@ -2135,8 +2159,6 @@ impl HtmlParser {
         // NB: Run Job delays the service worker jobs of a document until it has dispatched DOMContentLoaded, which the
         //     document of an aborted parser does not do.
         the_end::release_service_worker_jobs(self.document().cell());
-
-        script::discard_scripts_waiting_for_parsing(self.document());
     }
 }
 
@@ -2174,7 +2196,8 @@ pub(crate) fn active_parser(document: NodeRef) -> Option<NonNull<HtmlParser>> {
     document.document_core().parser().filter(|parser| {
         // SAFETY: The document keeps its parser alive.
         let parser = unsafe { parser.as_ref() };
-        !parser.is_aborted() && !parser.is_stopped()
+        !parser.is_aborted()
+            && (!parser.is_stopped() || script::first_script_to_execute_when_parsing_has_finished(document).is_some())
     })
 }
 

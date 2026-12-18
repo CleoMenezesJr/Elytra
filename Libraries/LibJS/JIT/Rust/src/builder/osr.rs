@@ -53,7 +53,6 @@ pub(crate) fn is_loop_back_edge(opcode: OpCode) -> bool {
     matches!(
         opcode,
         O::JumpLoop
-            | O::JumpIfLoop
             | O::JumpTrueLoop
             | O::JumpFalseLoop
             | O::JumpLessThanLoop
@@ -78,15 +77,15 @@ pub(crate) fn is_loop_back_edge(opcode: OpCode) -> bool {
 impl<'a> GraphBuilder<'a, '_> {
     /// Whether the instruction with the given index is a back edge that an on-stack replacement entry can be built at.
     pub(super) fn can_build_osr_entry(&self, index: usize) -> bool {
-        let pc = self.function.instructions[index].pc;
+        let decoded = &self.function.instructions[index];
         // NB: Back edges in unreachable code lead to blocks that are
         //     never built.
-        is_loop_back_edge(self.function.instructions[index].instruction.opcode())
-            && (self.has_run)(pc)
+        is_loop_back_edge(decoded.instruction.opcode())
+            && self.instruction_has_run(decoded)
             && self
                 .function
                 .cfg
-                .block_for_pc(pc)
+                .block_for_pc(decoded.pc)
                 .is_some_and(|block| self.function.cfg.blocks[block].rpo_number.is_some())
     }
 
@@ -157,23 +156,15 @@ impl<'a> GraphBuilder<'a, '_> {
     pub(super) fn build_resume_entries(&mut self) -> Result<(), CompileFailure> {
         debug_assert!(!self.function.is_virtual());
         for index in 0..self.function.instructions.len() {
-            let (Instruction::Yield {
-                continuation_label: Some(continuation),
-                ..
-            }
-            | Instruction::YieldIteratorResult {
-                continuation_label: continuation,
-                ..
-            }
-            | Instruction::Await {
-                continuation_label: continuation,
-                ..
-            }) = self.function.instructions[index].instruction
-            else {
+            let instruction = &self.function.instructions[index];
+            if !matches!(
+                instruction.instruction,
+                Instruction::Yield { .. } | Instruction::YieldIteratorResult { .. } | Instruction::Await { .. }
+            ) {
                 continue;
-            };
-            let pc = continuation.0;
-            let target = self.block_for_label(continuation)?;
+            }
+            let pc = instruction.next_pc();
+            let target = self.block_for_label(Label(pc))?;
             let target_block = &self.function.cfg.blocks[target];
             if target_block.start_pc != pc {
                 return Err(CompileFailure::InvalidBytecode {
@@ -207,7 +198,7 @@ impl<'a> GraphBuilder<'a, '_> {
             if !reachable || catch.instruction.opcode() != OpCode::Catch {
                 continue;
             }
-            if !(self.has_run)(catch.pc) {
+            if !self.instruction_has_run(catch) {
                 self.graph.uncaught_handlers.push(catch.pc);
                 continue;
             }

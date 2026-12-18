@@ -14,6 +14,7 @@
 
 use super::ReplacedContentInput;
 use super::StyleEngine;
+use super::TransitionBaselines;
 use super::bridge::{ElementBoxKind, borrow};
 use super::bridge::{FfiFrameSetBorder, FfiFrameSetDimension};
 use super::engine_calls::with_engine;
@@ -87,6 +88,8 @@ carried! {
     Box<[CssString]>: FfiSpan<usize> as "ReadonlySpan<FlatPtr>" =
         |span| unsafe { borrow(span.data, span.size) }.iter().map(|&raw| unsafe { CssString::from_borrowed_raw(raw) }).collect();
     Box<[u32]>: FfiSpan<u32> as "ReadonlySpan<u32>" = |span| unsafe { borrow(span.data, span.size) }.into();
+    TransitionBaselines: FfiSpan<u64> as "ReadonlySpan<u64>" =
+        |span| TransitionBaselines::for_targets_without_style(unsafe { borrow(span.data, span.size) });
     Box<[u64]>: FfiSpan<u64> as "ReadonlySpan<u64>" = |span| unsafe { borrow(span.data, span.size) }.into();
     Box<[StyleAtomID]>: FfiSpan<u32> as "ReadonlySpan<StyleAtomID>" =
         |span| unsafe { borrow(span.data, span.size) }.iter().copied().map(StyleAtomID).collect();
@@ -317,6 +320,9 @@ style_boundary! {
         set_custom_highlight_observing_elements => SetCustomHighlightObservingElements {
             nodes: Box<[StyleNodeID]>, names: Box<[StyleAtomID]>
         } => engine.set_custom_highlight_observing_elements(&nodes, &names);
+        set_view_transition_classes => SetViewTransitionClasses {
+            document_element: Option<StyleNodeID>, names: Box<[StyleAtomID]>, classes: Box<[StyleAtomID]>
+        } => engine.set_view_transition_classes(document_element, &names, &classes);
         set_fold_id_and_class_name_case => SetFoldIdAndClassNameCase { fold: bool };
         mark_relation_only_style_node => MarkRelationOnlyStyleNode { node: StyleNodeID };
         set_node_dom_paint_facts => SetNodeDomPaintFacts { node: StyleNodeID, facts: u8 };
@@ -339,13 +345,12 @@ style_boundary! {
         record_transition_baseline => RecordTransitionBaseline {
             node: StyleNodeID, pseudo_kind: u8, style_record: HeldHostRecord
         } => engine.record_transition_baseline(node, pseudo_kind, style_record.0);
+        record_empty_transition_baselines => RecordEmptyTransitionBaselines { targets: TransitionBaselines } =>
+            engine.record_empty_transition_baselines(&targets);
         release_transition_baselines => ReleaseTransitionBaselines;
         release_starting_style => ReleaseStartingStyle { node: StyleNodeID };
         begin_style_record_view_epoch => BeginStyleRecordViewEpoch;
         end_style_record_view_epoch => EndStyleRecordViewEpoch;
-        set_element_scroll_state => SetElementScrollState {
-            node: StyleNodeID, stuck: u8, snapped: u8, scrollable: u8, scrolled: u8
-        };
         set_element_size_container_query_facts => SetElementSizeContainerQueryFacts {
             node: StyleNodeID, is_queried_container: bool, depends_on_size_container_query: bool
         };
@@ -355,9 +360,6 @@ style_boundary! {
         record_size_container_query_dependents => RecordSizeContainerQueryDependents { container: StyleNodeID };
         evaluate_size_containers_needing_evaluation_after_layout => @published
             EvaluateSizeContainersNeedingEvaluationAfterLayout;
-        set_counter_style_environment_identity => SetCounterStyleEnvironmentIdentity {
-            tree_scope: TreeScopeID, identity: u64
-        };
         set_held_style_record => SetHeldStyleRecord { node: StyleNodeID, record: HeldHostRecord }
             => engine.set_held_style_record(node, record.0);
         set_held_pseudo_style_record => SetHeldPseudoStyleRecord {
@@ -365,7 +367,7 @@ style_boundary! {
         } => {
             let target = super::pipeline::PseudoElementTarget {
                 kind: pseudo_kind,
-                highlight_name,
+                name: highlight_name,
             };
             engine.set_held_pseudo_style_record(node, target, style_record);
             drop(released);
@@ -374,7 +376,11 @@ style_boundary! {
 
     // NB: The writes that only Rust makes, which the host has no entry for.
     rust_writes {
+        SetElementScrollState { node: StyleNodeID, stuck: u8, snapped: u8, scrollable: u8, scrolled: u8 } =>
+            engine.set_element_scroll_state(node, stuck, snapped, scrollable, scrolled);
         SetHtmlElementNamespace { namespace_atom: StyleAtomID } => engine.set_html_element_namespace(namespace_atom);
+        SetCounterStyleEnvironmentIdentity { tree_scope: TreeScopeID, identity: u64 } =>
+            engine.set_counter_style_environment_identity(tree_scope, identity);
         FinishSheetRulesReplacement { sheet: SheetID, declaration_block: u32 } =>
             engine.finish_sheet_rules_replacement(sheet, declaration_block);
         AttachSheet { sheet: SheetID, tree_scope: TreeScopeID, before_sheet: Option<SheetID> } =>
@@ -450,10 +456,10 @@ impl StyleChange {
         )
     }
 
-    /// Whether the change may move a fact the host knows of the render state. One that keeps records alive never does:
-    /// it stages no style input and touches no layout box.
+    /// Neither keeping a record alive nor unlinking a node from DOM order stages a style
+    /// input or touches a layout box. The change to the style tree is published separately.
     pub(crate) fn may_move_facts(&self) -> bool {
-        !self.only_keeps_records_alive()
+        !self.only_keeps_records_alive() && !matches!(self, Self::UnlinkStyleNodeFromDomOrder { .. })
     }
 }
 

@@ -12,11 +12,13 @@
 #include <LibGC/Function.h>
 #include <LibGC/Heap.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -50,6 +52,7 @@ EnvironmentSettingsObject* web_html_script_settings_object(Script&);
 void web_html_script_base_url(Script&, void* base_url, void (*on_url)(void*, URL::FFI::RustUrl const*));
 void web_html_run_on_fetch_script_complete(GC::Function<void(GC::Ptr<Script>)>&, Script*);
 void web_html_run_perform_fetch(PerformTheFetchHookFunction&, Fetch::Infrastructure::Request&, bool is_top_level, GC::Cell& process_response_consume_body);
+bool web_html_settings_object_fails_stopped_script_fetches(EnvironmentSettingsObject&);
 void web_html_wait_for_classic_worker_imported_script(EnvironmentSettingsObject&, bool spin, GC::Cell& fetch);
 Fetch::Infrastructure::Request* web_html_create_potential_cors_request(URL::FFI::RustUrl const*, bool has_destination, u8 destination, u8 cors_attribute_state);
 void web_html_set_up_module_script_request_of_world_realm(Fetch::Infrastructure::Request&, EnvironmentSettingsObject&);
@@ -146,6 +149,16 @@ void web_html_remote_environment_settings_unref(RemoteEnvironmentSettings const&
     settings.unref();
 }
 
+bool web_html_settings_object_fails_stopped_script_fetches(EnvironmentSettingsObject& settings_object)
+{
+    auto document = settings_object.responsible_document();
+    if (!document || document->has_been_destroyed() || !document->is_fully_active() || document->unload_counter() > 0)
+        return false;
+    if (auto navigable = document->navigable(); !navigable || !navigable->ongoing_navigation().has<Empty>())
+        return false;
+    return DOM::RustFFI::rust_html_document_script_inserted_scripts_wait_for_parsing(document.ptr());
+}
+
 void web_html_run_perform_fetch(PerformTheFetchHookFunction& perform_fetch, Fetch::Infrastructure::Request& request, bool is_top_level, GC::Cell& process_response_consume_body)
 {
     perform_fetch.function()(request, is_top_level ? TopLevelModule::Yes : TopLevelModule::No, Fetch::Fetching::create_process_response_consume_body(process_response_consume_body));
@@ -229,12 +242,6 @@ WebIDL::ExceptionOr<GC::Ref<ClassicScript>> fetch_a_classic_worker_imported_scri
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-worker-script-tree
 void fetch_module_worker_script_graph(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete, Fetch::Infrastructure::Request::CredentialsMode credentials_mode)
-{
-    fetch_worklet_module_worker_script_graph(url, fetch_client, destination, settings_object, perform_fetch, on_complete, credentials_mode);
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-worklet/module-worker-script-graph
-void fetch_worklet_module_worker_script_graph(URL::URL const& url, FetchClient const& fetch_client, Fetch::Infrastructure::Request::Destination destination, EnvironmentSettingsObject& settings_object, PerformTheFetchHook perform_fetch, OnFetchScriptComplete on_complete, Fetch::Infrastructure::Request::CredentialsMode credentials_mode)
 {
     web_html_fetch_a_worklet_module_worker_script_graph(url.to_rust(), raw_fetch_client(fetch_client), static_cast<u8>(destination), static_cast<u8>(credentials_mode), settings_object, perform_fetch.ptr(), on_complete);
 }

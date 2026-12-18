@@ -31,6 +31,8 @@ for (const event of [
 }
 
 const answers = {
+    script: "data:text/javascript,window.script=%27data%27",
+    chain: "data:text/plain,chain-end",
     json: 'data:application/json,{"answer":42}',
     head: 'data:application/json,{"answer":44}',
     coep: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='3' height='2'/>",
@@ -63,6 +65,8 @@ browser.webRequest.onBeforeRequest.addListener(
 browser.runtime.onMessage.addListener(token => {
     const lines = [];
     for (const kind of [
+        "script",
+        "chain",
         "json",
         "head",
         "fetch",
@@ -80,8 +84,5 @@ browser.runtime.onMessage.addListener(token => {
     for (const error of errors) {
         if (error.includes(token)) lines.push(`error: ${error.replace(/[a-z-]+:\/\/\S*/, "<url>")}`);
     }
-    // NB: This error names no request, so the copies of the test that run at the same time cannot tell theirs apart.
-    const withoutBody = "A redirect to a data: URL without a body is not allowed";
-    lines.push(`error without a body: ${errors.includes(withoutBody)}`);
     return Promise.resolve(lines);
 });

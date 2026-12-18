@@ -20,6 +20,7 @@ use libgc_api::Trace;
 use smallvec::SmallVec;
 
 use super::character_data::substring_of_data;
+use super::direct_getters::{Field, FieldKind};
 use super::hooks;
 use super::node::Node;
 use super::node::NodeCell;
@@ -68,6 +69,15 @@ pub struct RangeCore {
     end_offset: Cell<u32>,
     /// The RANGE_* flags.
     flags: Cell<u8>,
+}
+
+impl super::direct_getters::Fields {
+    pub const ABSTRACT_RANGE_START_OFFSET: Field = Field::new(
+        RANGE_CORE_OFFSET + offset_of!(RangeCore, start_offset),
+        FieldKind::Uint32,
+    );
+    pub const ABSTRACT_RANGE_END_OFFSET: Field =
+        Field::new(RANGE_CORE_OFFSET + offset_of!(RangeCore, end_offset), FieldKind::Uint32);
 }
 
 impl RangeCore {
@@ -858,6 +868,27 @@ fn compare_boundary_points(
         //     Return 1.
         RelativeBoundaryPointPosition::After => 1,
     })
+}
+
+/// The start node of `range`.
+pub fn start_container(cx: impl OnMainThread, range: &RangeCell) -> &NodeCell {
+    let main_thread = MainThread::of(cx);
+    let (start, _) = range.core().start(&main_thread);
+    // SAFETY: The range keeps its start node alive for as long as it is borrowed.
+    unsafe { &*core::ptr::from_ref(start.cell()) }
+}
+
+/// The start node of `range` and its common ancestor.
+pub(crate) fn start_node_and_common_ancestor(main_thread: &MainThread<'_>, range: &RangeCell) -> (NodeRef, NodeRef) {
+    let (start, _) = range.core().start(main_thread);
+    let common_ancestor = get_the_common_ancestor(main_thread, range.core());
+    // SAFETY: The range keeps its start node, and so its ancestors, alive.
+    unsafe {
+        (
+            NodeRef::from_cell(start.cell(), main_thread),
+            NodeRef::from_cell(common_ancestor.cell(), main_thread),
+        )
+    }
 }
 
 /// https://dom.spec.whatwg.org/#get-the-common-ancestor

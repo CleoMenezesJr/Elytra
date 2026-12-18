@@ -212,6 +212,7 @@ public:
     bool is_shadow_root() const { return fast_is<ShadowRoot>(); }
 
     bool is_svg_element() const { return fast_is<SVG::SVGElement>(); }
+    bool is_svg_marker_element() const { return fast_is<SVG::SVGMarkerElement>(); }
     bool is_svg_mask_element() const { return fast_is<SVG::SVGMaskElement>(); }
     bool is_svg_script_element() const { return fast_is<SVG::SVGScriptElement>(); }
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
@@ -460,8 +461,7 @@ public:
     // at once, so a read far away from the page's animations never looks at an animation.
     [[nodiscard]] u32 associated_animation_count_in_subtree() const { return m_associated_animation_count_in_subtree; }
 
-    CSS::StyleScope& style_scope();
-    CSS::StyleScope const& style_scope() const { return const_cast<Node*>(this)->style_scope(); }
+    CSS::StyleScope style_scope() const;
 
     // Whether the node is of class T, or of a class that descends from it, which its class id tells. See
     // DOM/NodeClassId.h.
@@ -507,9 +507,6 @@ public:
 
     void replace_all(GC::Ptr<Node>);
 
-    void string_replace_all(Utf16View);
-    void string_replace_all(Utf16String);
-
     bool is_uninteresting_whitespace_node() const;
 
     Utf16String debug_description() const;
@@ -548,8 +545,7 @@ public:
         return nullptr;
     }
 
-    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes, bool* used_title = nullptr) const;
-    ErrorOr<Utf16String> accessible_description(Document const&, bool name_used_title) const;
+    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes) const;
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
@@ -564,8 +560,6 @@ public:
     }
 
 protected:
-    friend class HTMLCollection;
-
     struct RareData {
         AK_ALLOC_WITH_KMALLOC;
 
@@ -640,8 +634,6 @@ protected:
     // The slot of the node directory that names the node by its unique id, or 0 before anything asked for the id.
     // NB: libweb_rust keeps the directory and the slot, see Rust/src/dom/node_directory.rs.
     u32 m_node_directory_slot { 0 };
-
-    void build_accessibility_tree(AccessibilityTreeNode& parent);
 
     // The first ID token of an aria-labelledby or aria-describedby value that names an element in the document.
 

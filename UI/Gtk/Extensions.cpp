@@ -5,6 +5,7 @@
  */
 
 #include <AK/ByteString.h>
+#include <AK/HashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <UI/Gtk/Extensions.h>
@@ -113,7 +114,7 @@ static void answer_install(u64 request_id, bool accepted)
 
 void show_install_prompt(Hub::ExtensionInstallPrompt const& prompt, GtkWidget* parent)
 {
-    auto heading = prompt.is_update ? "Update Extension?"sv : "Add Extension?"sv;
+    auto heading = prompt.is_reapproval ? "Review Extension?"sv : prompt.is_update ? "Update Extension?"sv : "Add Extension?"sv;
     auto* dialog = adw_alert_dialog_new(ByteString(heading).characters(), nullptr);
 
     auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -142,13 +143,24 @@ void show_install_prompt(Hub::ExtensionInstallPrompt const& prompt, GtkWidget* p
     if (prompt.replaces_folder_copy)
         gtk_box_append(GTK_BOX(content), plain_label("Replaces the copy loaded from a folder and erases its data."_string));
     gtk_box_append(GTK_BOX(content), plain_label(prompt.notice, "caption"));
-    adw_alert_dialog_set_extra_child(ADW_ALERT_DIALOG(dialog), content);
 
     adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog),
         "cancel", "_Cancel",
-        "install", prompt.is_update ? "_Update" : "_Add",
+        "install", prompt.is_reapproval ? "_Allow" : prompt.is_update ? "_Update" : "_Add",
         nullptr);
     adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "install", ADW_RESPONSE_SUGGESTED);
+
+    // NB: Nobody vouches for an unsigned extension, so the user does, before it can be added.
+    if (!prompt.is_signed) {
+        auto* trust = gtk_check_button_new_with_mnemonic("I _trust this extension");
+        gtk_box_append(GTK_BOX(content), trust);
+        adw_alert_dialog_set_response_enabled(ADW_ALERT_DIALOG(dialog), "install", FALSE);
+        g_signal_connect(trust, "toggled", G_CALLBACK(+[](GtkCheckButton* button, gpointer dialog) {
+            adw_alert_dialog_set_response_enabled(ADW_ALERT_DIALOG(dialog), "install", gtk_check_button_get_active(button));
+        }),
+            dialog);
+    }
+    adw_alert_dialog_set_extra_child(ADW_ALERT_DIALOG(dialog), content);
     // NB: The default answer installs nothing, so that a key pressed by mistake as the prompt appears adds nothing.
     adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "cancel");
     adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
@@ -161,6 +173,50 @@ void show_install_prompt(Hub::ExtensionInstallPrompt const& prompt, GtkWidget* p
         answer_install(request_id, response && !strcmp(response, "install"));
     },
         reinterpret_cast<gpointer>(static_cast<uintptr_t>(prompt.request_id)));
+}
+
+// The permission prompts on display, by the Hub's request, which the Hub can take back before the user answers.
+static HashMap<u64, AdwDialog*> s_permission_prompts;
+
+void show_permission_prompt(Hub::ExtensionPermissionPrompt const& prompt, GtkWidget* parent)
+{
+    auto* dialog = adw_alert_dialog_new(prompt.title.to_byte_string().characters(), nullptr);
+
+    auto* permissions = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_append(GTK_BOX(permissions), plain_label(prompt.intro));
+    add_permission_groups(GTK_BOX(permissions), prompt.groups);
+    auto* scrolled_window = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scrolled_window), TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrolled_window), 320);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled_window), permissions);
+    adw_alert_dialog_set_extra_child(ADW_ALERT_DIALOG(dialog), scrolled_window);
+
+    adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog),
+        "deny", "_Deny",
+        "allow", "_Allow",
+        nullptr);
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "allow", ADW_RESPONSE_SUGGESTED);
+    // NB: The default answer grants nothing, so that a key pressed by mistake as the prompt appears grants nothing.
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "deny");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "deny");
+
+    s_permission_prompts.set(prompt.request_id, ADW_DIALOG(dialog));
+    // NB: A prompt that goes away unanswered denies. The Hub ignores the answer to a prompt that was answered already.
+    adw_alert_dialog_choose(ADW_ALERT_DIALOG(dialog), parent, nullptr, [](GObject* source, GAsyncResult* result, gpointer data) {
+        auto request_id = static_cast<u64>(reinterpret_cast<uintptr_t>(data));
+        auto const* response = adw_alert_dialog_choose_finish(ADW_ALERT_DIALOG(source), result);
+        s_permission_prompts.remove(request_id);
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_answer_extension_permission_prompt(request_id, response && !strcmp(response, "allow"));
+    },
+        reinterpret_cast<gpointer>(static_cast<uintptr_t>(prompt.request_id)));
+}
+
+void close_permission_prompt(u64 request_id)
+{
+    if (auto dialog = s_permission_prompts.get(request_id); dialog.has_value())
+        adw_dialog_force_close(*dialog);
 }
 
 static Vector<ByteString> s_packages_to_install;
@@ -200,11 +256,19 @@ void choose_file_to_install(GtkWindow* parent)
     gtk_file_filter_set_name(filter, "Extensions");
     gtk_file_filter_add_pattern(filter, "*.xpi");
     gtk_file_filter_add_pattern(filter, "*.zip");
+    // NB: A file picker of the desktop can hide an extension that it does not know the type of, so the user can turn
+    //     the filter off. The Hub checks what the file holds, whatever its name.
+    auto* all_files = gtk_file_filter_new();
+    gtk_file_filter_set_name(all_files, "All Files");
+    gtk_file_filter_add_pattern(all_files, "*");
     auto* filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
     g_list_store_append(filters, filter);
+    g_list_store_append(filters, all_files);
     gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+    gtk_file_dialog_set_default_filter(dialog, filter);
     g_object_unref(filters);
     g_object_unref(filter);
+    g_object_unref(all_files);
 
     gtk_file_dialog_open(dialog, parent, nullptr, +[](GObject* source, GAsyncResult* result, gpointer) {
         auto* file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, nullptr);

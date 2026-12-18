@@ -16,7 +16,7 @@ use crate::css::style_value_arc::StyleValueArc;
 use std::ffi::c_void;
 
 use crate::css::css_tokenizer::{ParserSource, ParserTokenKind, SourcePosition, TokenizerInput};
-use crate::css::parser::arbitrary_substitution::SubstitutionFunctionsPresence;
+use crate::css::parser::arbitrary_substitution::{SubstitutionFunctionsPresence, may_substitute_an_attribute_value};
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList,
 };
@@ -2356,12 +2356,12 @@ pub struct ColorSchemePayload {
 }
 
 /// What an unresolved value's text holds, found once when the value is made from the components it
-/// tokenizes to: which substitution functions it uses (bits 0-5, in the order of
-/// `SubstitutionFunctionsPresence`'s fields), whether it is a lone CSS-wide keyword (bit 6), whether
-/// it calls a tree-counting function (bit 7), whether it references a custom property by name (bit
-/// 8), whether a reference names its property by anything but a plain identifier (bit 9), and
-/// whether the engine serialized the text from tokens, so that its comments only keep tokens apart
-/// (bit 10).
+/// tokenizes to: which substitution functions it uses (bits 0-7, in the order of
+/// `SubstitutionFunctionsPresence`'s fields), whether it is a lone CSS-wide keyword (bit 8), whether
+/// it calls a tree-counting function (bit 9), whether it references a custom property by name (bit
+/// 10), whether a reference names its property by anything but a plain identifier (bit 11), whether
+/// the engine serialized the text from tokens, so that its comments only keep tokens apart (bit 12),
+/// and whether an `attr()` may substitute what its attribute's value holds (bit 13).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct UnresolvedFacts(u16);
@@ -2369,11 +2369,12 @@ pub struct UnresolvedFacts(u16);
 const _: () = assert!(size_of::<UnresolvedFacts>() == 2);
 
 impl UnresolvedFacts {
-    const LONE_CSS_WIDE_KEYWORD: u16 = 1 << 6;
-    const CALLS_TREE_COUNTING_FUNCTION: u16 = 1 << 7;
-    const NAMES_CUSTOM_PROPERTIES: u16 = 1 << 8;
-    const HIDES_A_REFERENCE: u16 = 1 << 9;
-    const SERIALIZED_BY_THE_ENGINE: u16 = 1 << 10;
+    const LONE_CSS_WIDE_KEYWORD: u16 = 1 << 8;
+    const CALLS_TREE_COUNTING_FUNCTION: u16 = 1 << 9;
+    const NAMES_CUSTOM_PROPERTIES: u16 = 1 << 10;
+    const HIDES_A_REFERENCE: u16 = 1 << 11;
+    const SERIALIZED_BY_THE_ENGINE: u16 = 1 << 12;
+    const SUBSTITUTES_AN_ATTRIBUTE_VALUE: u16 = 1 << 13;
 
     /// The facts of a value whose text tokenizes to `values` and uses the substitution functions
     /// `presence` says, beside those of the custom properties it references.
@@ -2382,8 +2383,10 @@ impl UnresolvedFacts {
             presence.attr,
             presence.dashed_function,
             presence.env,
+            presence.ident,
             presence.if_,
             presence.inherit,
+            presence.random_item,
             presence.var,
         ]
         .iter()
@@ -2395,6 +2398,9 @@ impl UnresolvedFacts {
         }
         if crate::css::parser::value_parser::contains_tree_counting_function(values) {
             bits |= Self::CALLS_TREE_COUNTING_FUNCTION;
+        }
+        if presence.attr && may_substitute_an_attribute_value(values) {
+            bits |= Self::SUBSTITUTES_AN_ATTRIBUTE_VALUE;
         }
         Self(bits)
     }
@@ -2417,10 +2423,17 @@ impl UnresolvedFacts {
             attr: bit(0),
             dashed_function: bit(1),
             env: bit(2),
-            if_: bit(3),
-            inherit: bit(4),
-            var: bit(5),
+            ident: bit(3),
+            if_: bit(4),
+            inherit: bit(5),
+            random_item: bit(6),
+            var: bit(7),
         }
+    }
+
+    /// Whether the text may use substitution functions that the value of an attribute holds.
+    pub(crate) fn may_substitute_an_attribute_value(self) -> bool {
+        self.0 & Self::SUBSTITUTES_AN_ATTRIBUTE_VALUE != 0
     }
 
     /// Whether the text is one CSS-wide keyword, beside whitespace.
@@ -3798,19 +3811,16 @@ impl StyleValueData {
                     ..
                 } = unresolved_payload;
                 let source_text = unresolved_payload.source_text();
-                let presence_attr = &unresolved_payload.presence().attr;
-                let presence_dashed_function = &unresolved_payload.presence().dashed_function;
-                let presence_env = &unresolved_payload.presence().env;
-                let presence_if = &unresolved_payload.presence().if_;
-                let presence_inherit = &unresolved_payload.presence().inherit;
-                let presence_var = &unresolved_payload.presence().var;
+                let presence = unresolved_payload.presence();
                 source_text.hash(hasher);
-                write_bool(hasher, *presence_attr);
-                write_bool(hasher, *presence_dashed_function);
-                write_bool(hasher, *presence_env);
-                write_bool(hasher, *presence_if);
-                write_bool(hasher, *presence_inherit);
-                write_bool(hasher, *presence_var);
+                write_bool(hasher, presence.attr);
+                write_bool(hasher, presence.dashed_function);
+                write_bool(hasher, presence.env);
+                write_bool(hasher, presence.ident);
+                write_bool(hasher, presence.if_);
+                write_bool(hasher, presence.inherit);
+                write_bool(hasher, presence.random_item);
+                write_bool(hasher, presence.var);
                 write_bool(hasher, *contains_attr_tainted_values);
             }
             StyleValueData::Url(url_payload) => {
@@ -4511,18 +4521,6 @@ pub(crate) fn value_depends_on_color_scheme(value: &StyleValueData) -> bool {
     }
 }
 
-/// Whether a retained specified value may read font metrics while computing.
-pub(crate) fn value_may_depend_on_font_metrics(value: &StyleValueData) -> bool {
-    !crate::css::style_compute::value_is_computationally_independent(value)
-        .expect("font dependency requested for an unsupported value")
-}
-
-pub(crate) fn style_value_dependency_flags(value: &StyleValueData) -> u8 {
-    u8::from(value_depends_on_current_color(value))
-        | (u8::from(value_depends_on_color_scheme(value)) << 1)
-        | (u8::from(value_may_depend_on_font_metrics(value)) << 2)
-}
-
 pub(crate) fn retained_value_depends_on_current_color(value: &RetainedStyleValueData) -> bool {
-    style_value_dependency_flags(value.data()) & 1 != 0
+    value_depends_on_current_color(value.data())
 }

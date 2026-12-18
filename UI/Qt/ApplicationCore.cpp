@@ -21,6 +21,7 @@
 #include <LibWebView/BrowserProcess.h>
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportStore.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/NoOpNotificationBackend.h>
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/ReportSubmission.h>
@@ -35,7 +36,10 @@
 #    include <LibIPC/TransportBootstrapMach.h>
 #endif
 
-#if !defined(AK_OS_WINDOWS)
+#if defined(AK_OS_WINDOWS)
+#    include <LibFileSystem/FileSystem.h>
+#    include <LibIPC/HandleBroker.h>
+#else
 #    include <signal.h>
 #endif
 
@@ -90,6 +94,7 @@ Hub::UIInfo ApplicationCore::current_ui_info() const
     info.prefers_more_contrast = platform_prefers_more_contrast();
     info.preferred_languages = platform_preferred_languages();
     info.presentation_gpu_device = platform_presentation_gpu_device();
+    info.presentation_render_node = platform_presentation_render_node();
     info.presentation_drm_format_modifiers = platform_presentation_drm_format_modifiers();
     return info;
 }
@@ -138,19 +143,23 @@ void ApplicationCore::application_did_become_active()
         m_default_browser->refresh();
 }
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
 // What the Hub gets its end of the connection from. The thread that answers the Hub can outlive connecting.
 struct HubBootstrap : public AtomicRefCounted<HubBootstrap> {
     IPC::TransportBootstrapMachServer server;
 };
-#    endif
+#endif
 
 ErrorOr<ByteString> ApplicationCore::hub_executable_path()
 {
     for (auto const& path : TRY(WebView::get_paths_for_helper_process("ladybird-hub"sv))) {
+#if defined(AK_OS_WINDOWS)
+        if (FileSystem::exists(path))
+            return path;
+#else
         if (!Core::System::access(path, X_OK).is_error())
             return path;
+#endif
     }
     return Error::from_string_literal("Unable to find the Hub");
 }
@@ -158,6 +167,9 @@ ErrorOr<ByteString> ApplicationCore::hub_executable_path()
 ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
 {
     auto hub_path = TRY(hub_executable_path());
+#if defined(AK_OS_LINUX)
+    auto hub_executable = WebView::open_helper_executable(hub_path);
+#endif
 
     create_platform_services();
 
@@ -173,7 +185,7 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
     hub_arguments.append(ByteString::formatted("--ui-info={}", encode_hex(ui_info_buffer.data().span())));
     hub_arguments.append(ByteString::formatted("--ui-pid={}", Core::System::getpid()));
 
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
     // NB: This must answer while the main thread waits for the Hub to initialize, so it answers on its own thread.
     //     Every round uses the same server, as its name cannot be registered again right after it was let go of.
     auto hub_bootstrap = adopt_ref(*new HubBootstrap);
@@ -185,7 +197,7 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
             dbgln("Unable to bootstrap the Hub: {}", result.error());
     };
     hub_arguments.append(ByteString::formatted("--ui-mach-server={}", bootstrap_listener.server_port_name()));
-#    endif
+#endif
 
     // NB: A browser that is already running for the profile takes what we were asked to open. One that does not answer
     //     can be ended to start in its place, which is for the user to decide.
@@ -206,8 +218,12 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
             .executable = hub_path,
             .arguments = round_arguments,
         };
+#if defined(AK_OS_LINUX)
+        if (hub_executable.is_valid())
+            spawn_options.executable_fd = hub_executable.fd();
+#endif
 
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
         auto port_a_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
         auto port_a_send = TRY(port_a_recv.insert_right(Core::MachPort::MessageRight::MakeSend));
         auto port_b_recv = TRY(Core::MachPort::create_with_right(Core::MachPort::PortRight::Receive));
@@ -225,7 +241,26 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
             hub_bootstrap->server.register_child_transport(spawned_process->pid(), IPC::TransportBootstrapMachPorts { move(port_b_recv), move(port_a_send) });
         }
         auto process = spawned_process.release_value();
-#    else
+#elif defined(AK_OS_WINDOWS)
+        auto channel = TRY(Core::System::duplex_pipe());
+        auto broker_channel = TRY(Core::System::duplex_pipe());
+
+        spawn_options.inherited_handles.append({ "ipc"sv, channel[1] });
+        spawn_options.inherited_handles.append({ "ui-handle-broker"sv, broker_channel[0] });
+        spawn_options.new_process_group = true;
+        spawn_options.without_console = GetConsoleWindow() == nullptr;
+        auto process = TRY(Core::Process::spawn(spawn_options));
+        channel[1].close();
+        broker_channel[0].close();
+
+        IPC::HandleBroker::install(TRY(IPC::HandleBrokerClient::create(move(broker_channel[1]))));
+        auto transport_or_error = IPC::Transport::adopt_pipe(move(channel[0]));
+        if (transport_or_error.is_error()) {
+            m_exit_status_if_done = TRY(process.wait_for_termination());
+            return {};
+        }
+        auto transport = transport_or_error.release_value();
+#else
         auto sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
 
         spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
@@ -233,7 +268,7 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
         sockets[1].close();
 
         auto transport = TRY(IPC::Transport::adopt_socket(move(sockets[0])));
-#    endif
+#endif
         m_hub_connection = adopt_ref(*new HubConnection(move(transport)));
 
         // The Hub can find that there is nothing for us to do, as when another process has this profile and takes our
@@ -247,7 +282,7 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
 
         m_hub_connection = nullptr;
         auto exit_status = TRY(process.wait_for_termination());
-#    if !defined(AK_OS_WINDOWS)
+#if !defined(AK_OS_WINDOWS)
         // FIXME: Ask on Windows as well, once the Hub can end an unresponsive browser there.
         if (exit_status == WebView::BrowserProcess::unresponsive_browser_exit_status) {
             if (user_wants_to_replace_unresponsive_browser()) {
@@ -255,7 +290,7 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
                 continue;
             }
         }
-#    endif
+#endif
         m_exit_status_if_done = exit_status;
         return {};
     }
@@ -300,7 +335,7 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
         };
     });
 
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
     // NB: The system tells of this through the run loop, and only this process has one.
     if (!Core::Environment::has("TZ"sv)) {
         m_time_zone_watcher = TRY(Core::TimeZoneWatcher::create());
@@ -309,7 +344,7 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
                 hub->async_system_time_zone_changed();
         };
     }
-#    endif
+#endif
 
     // The user can choose another default browser in the system settings at any time, and comes back to the browser
     // after doing it. The frontend calls application_did_become_active() then.
@@ -326,7 +361,6 @@ ErrorOr<void> ApplicationCore::connect_to_hub(Main::Arguments const& arguments)
     send_ui_info();
     return {};
 }
-#endif
 
 void ApplicationCore::create_session_store(ByteString const& data_directory, bool persists_sessions)
 {
@@ -351,7 +385,7 @@ void ApplicationCore::create_session_store(ByteString const& data_directory, boo
         on_recently_closed_entries_changed();
     };
 
-#if !defined(AK_OS_WINDOWS) && defined(LADYBIRD_HUB_IN_OWN_PROCESS)
+#if !defined(AK_OS_WINDOWS)
     // A run stopped by SIGINT or SIGTERM ends like a quit, rather than like a crash: It saves the session, leaves its
     // windows for the next launch to recover, and records a clean exit. The Hub hears of a signal sent to it alone, and
     // passes it on.
@@ -463,7 +497,18 @@ SessionStore& ApplicationCore::session_store(WebView::IsPrivate is_private)
 
 void ApplicationCore::did_clear_history_since(UnixDateTime since)
 {
+    // NB: Extensions hear which pages went, or for too many, that all did.
+    auto removed = m_history_store->list_entries({}, 0, WebView::ExtensionPlaces::max_removed_history_urls + 1, { .visited_since = since, .with_favicons = false });
     m_history_store->remove_entries_accessed_since(since);
+    if (removed.size() > WebView::ExtensionPlaces::max_removed_history_urls) {
+        HubConnection::the().async_history_pages_removed(true, {});
+    } else if (!removed.is_empty()) {
+        Vector<String> removed_urls;
+        removed_urls.ensure_capacity(removed.size());
+        for (auto& entry : removed)
+            removed_urls.unchecked_append(move(entry.url));
+        HubConnection::the().async_history_pages_removed(false, removed_urls);
+    }
     for (auto* store : { m_session_store.ptr(), m_private_session_store.ptr() }) {
         if (!store)
             continue;

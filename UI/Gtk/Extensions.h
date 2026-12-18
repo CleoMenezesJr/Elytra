@@ -28,6 +28,9 @@ GdkTexture* icon_texture(Hub::ExtensionActionState const&);
 // Asks the user whether to add or update the extension, with what it may do, as GNOME Web asks before it installs one.
 void show_install_prompt(Hub::ExtensionInstallPrompt const&, GtkWidget* parent);
 void choose_file_to_install(GtkWindow* parent);
+// Asks the user whether an extension may have the optional permissions that it requested, and answers the Hub.
+void show_permission_prompt(Hub::ExtensionPermissionPrompt const&, GtkWidget* parent);
+void close_permission_prompt(u64 request_id);
 
 // Takes out the extension packages among URLs the browser was asked to open, such as an .xpi file opened with it from
 // the file manager, and returns the rest. The packages are installed once install_taken_out_packages() is called,

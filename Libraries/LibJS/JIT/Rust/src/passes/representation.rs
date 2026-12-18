@@ -20,13 +20,10 @@
 //! The boxings feeding it are left for dead code elimination.
 
 use super::edit;
-use super::edit::Constants;
 use super::edit::Replacements;
 use crate::code::Repr;
 use crate::ir::BlockId;
-use crate::ir::FrameStateId;
 use crate::ir::Graph;
-use crate::ir::Node;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use crate::ir::value;
@@ -88,8 +85,50 @@ const UNBOXED: [Unboxed; 3] = [
 ];
 
 pub fn run(graph: &mut Graph, work: &Zone) {
+    let mut phis = ZoneVec::from_iter_in(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| block.phis.iter().copied())
+            .filter(|phi| graph.node(*phi).repr == Some(Repr::Tagged)),
+        work,
+    );
+    if phis.is_empty() {
+        return;
+    }
+    // Only the first input of a check or branch can make unboxing
+    // worthwhile. Find these uses of tagged phis once for all representations.
+    let uses_phi = |graph: &Graph, node: NodeId| {
+        graph
+            .node(node)
+            .inputs
+            .first()
+            .is_some_and(|&input| graph.node(input).op == Op::Phi)
+    };
+    let mut users = ZoneVec::new_in(work);
+    for block in &graph.blocks {
+        for &user in block.body.iter().chain(&block.control) {
+            if uses_phi(graph, user) {
+                users.push(user);
+            }
+        }
+    }
     for unboxed in &UNBOXED {
-        unbox_phis(graph, unboxed, work);
+        let start = graph.nodes.len();
+        if unbox_phis(graph, unboxed, &phis, &users, work) {
+            phis.retain(|phi| graph.node(*phi).repr == Some(Repr::Tagged));
+            if phis.is_empty() {
+                return;
+            }
+            // Existing nodes can only gain uses of phis we just unboxed,
+            // which aren't candidates anymore. A new check at the end of
+            // a predecessor can use a phi that's still tagged.
+            users.extend(
+                (start..graph.nodes.len())
+                    .map(NodeId::from_index)
+                    .filter(|&node| uses_phi(graph, node)),
+            );
+        }
     }
 }
 
@@ -158,17 +197,10 @@ fn checkable_inputs<'w>(
     };
     let mut entering = ZoneVec::new_in(work);
     for (index, block) in graph.blocks.iter().enumerate() {
-        if block.phis.is_empty() {
-            continue;
-        }
-        let Some(state) = block.start_frame_state else {
-            continue;
-        };
-        let state = graph.frame_state(state);
-        if graph.exit_sites.contains(&(state.executable, state.pc, kind)) {
-            continue;
-        }
         let block_id = BlockId::from_index(index);
+        if block.phis.is_empty() || !edit::can_check_at_entry(graph, block_id, kind) {
+            continue;
+        }
         // OPTIMIZATION: The frame state entering the block from a predecessor is the same for every phi, and blocks of
         //               large functions can have hundreds of phis with as many values in that frame state.
         entering.clear();
@@ -198,21 +230,11 @@ fn checkable_inputs<'w>(
     checkable
 }
 
-fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
-    let phis = ZoneVec::from_iter_in(
-        graph
-            .blocks
-            .iter()
-            .flat_map(|block| block.phis.iter().copied())
-            .filter(|phi| graph.node(*phi).repr == Some(Repr::Tagged)),
-        work,
-    );
-    if phis.is_empty() {
-        return;
-    }
+/// Returns whether any phis were unboxed.
+fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, phis: &[NodeId], users: &[NodeId], work: &Zone) -> bool {
     let count = graph.nodes.len();
     let mut candidates = ZoneBitSet::new_in(count, work);
-    for phi in &phis {
+    for phi in phis {
         candidates.insert(phi.index());
     }
     // NB: Phis that benefit from being unboxed: those of boxed values, and
@@ -228,25 +250,21 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
         }
     }
     let mut checked = ZoneBitSet::new_in(count, work);
-    for block in &graph.blocks {
-        for node in block.body.iter().chain(&block.control) {
-            let data = graph.node(*node);
-            let Some(&input) = data.inputs.first() else {
-                continue;
-            };
-            if !is_candidate(&candidates, input) {
-                continue;
-            }
-            if (unboxed.wants_unboxed)(&data.op) {
-                benefiting.insert(input.index());
-            }
-            if unboxed.check_op.as_ref() == Some(&data.op) {
-                checked.insert(input.index());
-            }
+    for &user in users {
+        let data = graph.node(user);
+        let input = data.inputs[0];
+        if !is_candidate(&candidates, input) {
+            continue;
+        }
+        if (unboxed.wants_unboxed)(&data.op) {
+            benefiting.insert(input.index());
+        }
+        if unboxed.check_op.as_ref() == Some(&data.op) {
+            checked.insert(input.index());
         }
     }
     if benefiting.is_empty() {
-        return;
+        return false;
     }
     // A check of a phi is a reason to check the inputs of all phis
     // connected to it. Checking them once where they enter can save
@@ -259,7 +277,7 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
     let mut changed = true;
     while changed {
         changed = false;
-        for phi in &phis {
+        for phi in phis {
             if candidates.contains(phi.index())
                 && graph.node(*phi).inputs.iter().enumerate().any(|(index, input)| {
                     unboxed_input(graph, unboxed, *input, &candidates).is_none()
@@ -280,11 +298,10 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
     spread_over_phis(graph, &candidates, &mut useful);
     let candidates = useful;
     if candidates.is_empty() {
-        return;
+        return false;
     }
 
     // Unbox the phis in place.
-    let mut constants = Constants::new(graph, work);
     let mut conversions = ZoneMap::new_in(work);
     let mut checks = ZoneMap::new_in(work);
     let mut phi_inputs = ZoneVec::new_in(work);
@@ -296,11 +313,11 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
         for (index, input) in phi_inputs.iter().copied().enumerate() {
             let value = match unboxed_input(graph, unboxed, input, &candidates) {
                 Some(UnboxedInput::Value(value)) => value,
-                Some(UnboxedInput::Constant(bits)) => constants.get_typed(graph, bits, unboxed.repr),
+                Some(UnboxedInput::Constant(bits)) => graph.typed_constant(bits, unboxed.repr),
                 Some(UnboxedInput::Converted(integer)) => match graph.constant_value(integer) {
                     Some(bits) => {
                         let number = f64::from((bits as u32).cast_signed());
-                        constants.get_typed(graph, number.to_bits(), unboxed.repr)
+                        graph.typed_constant(number.to_bits(), unboxed.repr)
                     }
                     None => *conversions
                         .entry(integer)
@@ -310,9 +327,14 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
                     let (block, states) = *checkable.get(&phi_id).expect("the input can be checked");
                     let predecessor = graph.block(block).predecessors[index];
                     let (template, values) = states[index].expect("candidate phis only have unboxable inputs");
-                    *checks
-                        .entry((predecessor, input))
-                        .or_insert_with(|| check_at_end(graph, unboxed, predecessor, input, template, values))
+                    *checks.entry((predecessor, input)).or_insert_with(|| {
+                        let op = unboxed
+                            .check_op
+                            .clone()
+                            .expect("only checked representations check inputs");
+                        let state = edit::frame_state_with_values(graph, template, values);
+                        edit::check_at_end(graph, predecessor, input, op, unboxed.repr, state)
+                    })
                 }
             };
             inputs.push(value);
@@ -326,71 +348,41 @@ fn unbox_phis(graph: &mut Graph, unboxed: &Unboxed, work: &Zone) {
     // need a tagged value get one boxing per phi.
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);
-    let mut boxes = ZoneMap::new_in(work);
-    let mut nodes = ZoneVec::new_in(work);
-    for block in 0..graph.blocks.len() {
-        let block_data = &graph.blocks[block];
-        nodes.clear();
-        nodes.extend(
-            block_data
-                .phis
-                .iter()
-                .chain(&block_data.body)
-                .chain(&block_data.control)
-                .copied(),
-        );
-        for user in nodes.iter().copied() {
+    let mut uses = ZoneVec::new_in(work);
+    for block in &graph.blocks {
+        for &user in block.phis.iter().chain(&block.body).chain(&block.control) {
             let user_node = graph.node(user);
-            if unboxed.check_op.as_ref() == Some(&user_node.op) && is_candidate(&candidates, user_node.inputs[0]) {
-                replacements.replace(user, user_node.inputs[0]);
-                removed.insert(user.index());
-                continue;
-            }
-            if (user_node.op == Op::Phi && is_candidate(&candidates, user))
-                || user_node.op == unboxed.box_op
-                || matches!(user_node.op, Op::StoreSlot { .. })
-            {
-                continue;
-            }
-            for index in 0..graph.node(user).inputs.len() {
-                let input = graph.node(user).inputs[index];
+            for (index, &input) in user_node.inputs.iter().enumerate() {
                 if !is_candidate(&candidates, input) {
                     continue;
                 }
-                let boxed = *boxes.entry(input).or_insert_with(|| box_phi(graph, unboxed, input));
-                graph.nodes[user.index()].inputs[index] = boxed;
+                if unboxed.check_op.as_ref() == Some(&user_node.op) {
+                    debug_assert_eq!(user_node.inputs.len(), 1);
+                    replacements.replace(user, input);
+                    removed.insert(user.index());
+                    break;
+                }
+                if (user_node.op == Op::Phi && is_candidate(&candidates, user))
+                    || user_node.op == unboxed.box_op
+                    || matches!(user_node.op, Op::StoreSlot { .. })
+                {
+                    break;
+                }
+                uses.push((user, index, input));
             }
         }
     }
-    replacements.apply(graph);
-    edit::remove_nodes(graph, &removed);
-}
 
-/// Adds a check that unboxes `value` at the end of `predecessor`, exiting
-/// with the frame state `template` with `values` where it fails.
-fn check_at_end(
-    graph: &mut Graph,
-    unboxed: &Unboxed,
-    predecessor: BlockId,
-    value: NodeId,
-    template: FrameStateId,
-    values: &[(u32, NodeId)],
-) -> NodeId {
-    let state = edit::frame_state_with_values(graph, template, values);
-    let pc = state.pc;
-    let frame_state = Some(graph.add_frame_state(state));
-    let check = graph.add_node(Node {
-        op: unboxed
-            .check_op
-            .clone()
-            .expect("only checked representations check inputs"),
-        inputs: graph.list(&[value]),
-        repr: Some(unboxed.repr),
-        frame_state,
-        pc,
-    });
-    graph.blocks[predecessor.index()].body.push(check);
-    check
+    // Adding a box inserts it at the start of the block holding the phi, which may be
+    // the block of the use itself. Wait until we are done walking the blocks.
+    let mut boxes = ZoneMap::new_in(work);
+    for &(user, index, input) in &uses {
+        let boxed = *boxes.entry(input).or_insert_with(|| box_phi(graph, unboxed, input));
+        graph.nodes[user.index()].inputs[index] = boxed;
+    }
+    replacements.apply(graph);
+    edit::remove_body_nodes(graph, &removed);
+    true
 }
 
 /// Adds the `Repr::Float64` conversion of the `Repr::Int32` `integer` right
@@ -411,12 +403,7 @@ fn convert_int32(graph: &mut Graph, integer: NodeId) -> NodeId {
                 .map(|position| (index, position + 1))
         })
         .expect("values are in blocks");
-    let converted = graph.add(
-        Op::Int32ToFloat64,
-        &[integer],
-        Some(Repr::Float64),
-        graph.node(integer).pc,
-    );
+    let converted = graph.add(Op::Int32ToFloat64, &[integer], Some(Repr::Float64));
     graph.blocks[block].body.insert(position, converted);
     converted
 }
@@ -428,7 +415,7 @@ fn box_phi(graph: &mut Graph, unboxed: &Unboxed, phi: NodeId) -> NodeId {
         .iter()
         .position(|block| block.phis.contains(&phi))
         .expect("phis are in blocks");
-    let boxed = graph.add(unboxed.box_op.clone(), &[phi], Some(Repr::Tagged), graph.node(phi).pc);
+    let boxed = graph.add(unboxed.box_op.clone(), &[phi], Some(Repr::Tagged));
     graph.blocks[block].body.insert(0, boxed);
     boxed
 }

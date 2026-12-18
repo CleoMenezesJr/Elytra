@@ -65,7 +65,8 @@ extern "C" {
 void* web_bindings_wrapper_world(HostDefined*, bool* is_main_world);
 void web_bindings_deferred_invoke(void* cell, void (*steps)(void*));
 void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*));
-u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, void* cell, void (*steps)(void*));
+u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, u8 priority, void* cell, void (*steps)(void*));
+void web_bindings_queue_a_timer_task(HTML::EnvironmentSettingsObject& global_settings_object, u32 timer_nesting_level, void* cell, void (*steps)(void*));
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject*, ReadonlySpan<u64> task_ids);
 u64 web_bindings_currently_running_task(HTML::EnvironmentSettingsObject*);
 void web_bindings_spin_until(GC::Cell* cell, bool (*condition)(GC::Cell*));
@@ -146,6 +147,7 @@ HTML::WorkerGlobalScope* web_bindings_wrappable_as_worker_global_scope(Wrappable
 HTML::EnvironmentSettingsObject* web_bindings_principal_realm_settings_object(HostDefined*);
 double web_bindings_environment_settings_object_time_origin(HTML::EnvironmentSettingsObject*);
 bool web_bindings_environment_settings_object_is_secure_context(HTML::EnvironmentSettingsObject*);
+bool web_bindings_environment_settings_object_cross_origin_isolated_capability(HTML::EnvironmentSettingsObject*);
 bool web_bindings_environment_settings_object_agent_cluster(HTML::EnvironmentSettingsObject*, u64* agent_cluster);
 void web_bindings_environment_settings_object_id(HTML::EnvironmentSettingsObject*, void* ctx, void (*on_id)(void*, ReadonlyBytes));
 bool web_bindings_worker_global_scope_is_closing(HTML::WorkerGlobalScope*);
@@ -483,6 +485,11 @@ bool web_bindings_environment_settings_object_is_secure_context(HTML::Environmen
     return HTML::is_secure_context(*settings_object);
 }
 
+bool web_bindings_environment_settings_object_cross_origin_isolated_capability(HTML::EnvironmentSettingsObject* settings_object)
+{
+    return settings_object->cross_origin_isolated_capability() == HTML::CanUseCrossOriginIsolatedAPIs::Yes;
+}
+
 void web_bindings_environment_settings_object_id(HTML::EnvironmentSettingsObject* settings_object, void* ctx, void (*on_id)(void*, ReadonlyBytes))
 {
     on_id(ctx, settings_object->id.to_string().bytes());
@@ -651,13 +658,30 @@ void web_bindings_queue_a_task(u8 task_source, void* cell, void (*steps)(void*))
     }));
 }
 
-u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, void* cell, void (*steps)(void*))
+u64 web_bindings_queue_a_global_task(HTML::EnvironmentSettingsObject& global_settings_object, u8 task_source, u8 priority, void* cell, void (*steps)(void*))
 {
     // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
     auto task_id = HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), global_settings_object, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
         steps(cell.ptr());
-    }));
+    }),
+        static_cast<HTML::Task::Priority>(priority));
     return task_id.value();
+}
+
+// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
+// NB: Steps 12 and 13 of the timer initialization steps: the task that queue_global_task() queues on the timer task
+//     source, which carries the timer nesting level.
+void web_bindings_queue_a_timer_task(HTML::EnvironmentSettingsObject& global_settings_object, u32 timer_nesting_level, void* cell, void (*steps)(void*))
+{
+    GC::Ptr<DOM::Document const> document;
+    if (auto* window = as_if<HTML::Window>(global_settings_object.global_object_impl()))
+        document = &window->associated_document();
+    // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
+    auto task = HTML::Task::create(HTML::Task::Source::TimerTask, document, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *static_cast<GC::Cell*>(cell) }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
+    }));
+    task->set_timer_nesting_level(timer_nesting_level);
+    HTML::relevant_agent(global_settings_object).event_loop->task_queue().add(task);
 }
 
 void web_bindings_remove_tasks(HTML::EnvironmentSettingsObject* settings_object, ReadonlySpan<u64> task_ids)

@@ -386,7 +386,6 @@ impl BranchKey {
             BranchCondition::Float64(comparison) => 2 << 32 | comparison as u64,
             BranchCondition::TaggedEquals { equal } => 3 << 32 | u64::from(equal),
             BranchCondition::Builtin(builtin) => 4 << 32 | u64::from(builtin),
-            BranchCondition::BindingMutable { index } => 5 << 32 | u64::from(index),
             _ => return None,
         };
         let input = |index: usize| match inputs.get(index) {
@@ -492,6 +491,13 @@ impl Kinds {
 pub(super) enum Location {
     /// The named property at `offset` of `object`.
     Named { object: NodeId, offset: u32 },
+    /// Two accesses to the same getter may use different snapshot lists. Use the checked function as the
+    /// key, since different getters can interpret the same bytes differently (e.g. two flags in a byte).
+    DirectGetter {
+        object: NodeId,
+        getter: CellId,
+        immutable: bool,
+    },
     /// Binding `index` of the global declarative environment `environment`.
     GlobalBinding { environment: CellId, index: u32 },
     /// Binding `index` of the declarative environment at `environment`, a
@@ -539,6 +545,8 @@ impl Location {
     fn locations(self) -> Locations {
         match self {
             Location::Named { .. } => Locations::NAMED_SLOTS,
+            Location::DirectGetter { immutable: true, .. } => Locations::NONE,
+            Location::DirectGetter { .. } => Locations::HOST_FIELDS,
             Location::GlobalBinding { .. } => Locations::GLOBAL_BINDINGS,
             Location::Binding { .. } => Locations::BINDINGS.union(Locations::GLOBAL_BINDINGS),
             Location::ElementCount {
@@ -557,9 +565,12 @@ impl Location {
             Location::Named { object, .. }
             | Location::ElementCount { object, .. }
             | Location::TypedArrayDataOffset { object } => Some(object),
-            // NB: Typed arrays may share their buffers, so every write of
-            //     elements may change the elements of any storage.
-            Location::GlobalBinding { .. } | Location::Binding { .. } | Location::Element { .. } => None,
+            // NB: Typed arrays may share their buffers. Likewise a call may change a host field through
+            //     another object, e.g. removing a node changes its siblings.
+            Location::GlobalBinding { .. }
+            | Location::Binding { .. }
+            | Location::Element { .. }
+            | Location::DirectGetter { .. } => None,
         }
     }
 }
@@ -1373,7 +1384,6 @@ mod tests {
                 inputs: ak::ZoneVec::new_in(crate::test_zone()),
                 repr: Some(repr),
                 frame_state: None,
-                pc: 0,
             });
         }
         let value = NodeId(1);

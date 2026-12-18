@@ -31,7 +31,7 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{
-    DomNode, check_validity, dom_exception, hook_exception, validate_and_extract_exception, wrap_wrappable,
+    DomNode, check_validity, dom_exception, hook_exception, validate_and_extract_exception,
 };
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Interface, Ref, allocate, cell_from_abi, cell_into_abi};
@@ -47,6 +47,8 @@ use crate::css::css::{
 };
 use crate::css::style_property_map_read_only::StylePropertyMapReadOnly;
 use crate::dom::dom_token_list::DOMTokenList;
+use crate::dom::html_collection::HTMLCollection;
+use crate::dom::named_node_map::NamedNodeMap;
 use crate::dom::shadow_root::{ShadowRootMode, SlotAssignmentMode};
 use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
@@ -58,6 +60,7 @@ use crate::html::html_insertion::{
     fragment_serializing_algorithm_steps, get_trusted_type_compliant_input_for_legacy_sink,
     html_fragment_serialization, insert, is_in_xml_document, target_for_html_insertion,
 };
+use crate::html::navigable_scrolling::scroll_into_view::scroll_element_into_view;
 use crate::html::sanitizer::SetHTMLOptions;
 use crate::trusted_types::require_trusted_types_for_directive::does_sink_require_trusted_types;
 use crate::trusted_types::trusted_html::{TrustedHTML, TrustedHTMLOrDOMString};
@@ -77,12 +80,20 @@ use libweb_rust::dom::bindings::{
     TreeLink,
 };
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::dom::node_class::{NodeClassId, node_classes};
 use libweb_rust::dom::qualified_name;
+use libweb_rust::html::scroll_into_view::{ScrollIntoViewAlignment, ScrollIntoViewMode};
 
 /// https://dom.spec.whatwg.org/#concept-element
 #[derive(Clone, Trace)]
 pub(crate) struct CppElement(CppCell);
+
+impl From<DomNode<node_classes::Element>> for CppElement {
+    fn from(node: DomNode<node_classes::Element>) -> Self {
+        // SAFETY: The node is an Element.
+        unsafe { Self::from_raw(node.as_ptr()) }
+    }
+}
 
 impl CppElement {
     pub(crate) fn from_lent(element: &LentCppCell<cpp_class::Element>) -> Self {
@@ -520,11 +531,10 @@ fn create_attribute_map(this: &DomNode) -> NonNull<c_void> {
 
 /// https://dom.spec.whatwg.org/#dom-element-attributes
 #[inline(always)]
-pub(crate) fn attributes(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn attributes(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<NamedNodeMap>> {
     let map = attribute_map(this, cx);
-    // SAFETY: The element keeps its NamedNodeMap alive, a Bindings::GCAllocatedWrappable whose wrapper is a wrapper of
-    //         a NamedNodeMap.
-    Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, map)) })
+    // SAFETY: The element keeps its NamedNodeMap alive, the cell of an interface implemented in Rust.
+    Ok(unsafe { cell_from_abi(map.as_ptr()) })
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-getattributenode
@@ -770,14 +780,6 @@ unsafe extern "C" {
         result: *mut *mut c_void,
     ) -> bool;
     fn web_dom_element_check_visibility(element: *mut c_void, flags: u8) -> bool;
-    fn web_dom_element_scroll_into_view(
-        element: *mut c_void,
-        behavior: u8,
-        block: u8,
-        inline: u8,
-        container: u8,
-        promise: *mut c_void,
-    );
     fn web_dom_element_attach_shadow(
         exception: *mut HookException,
         element: *mut c_void,
@@ -934,35 +936,29 @@ pub(crate) fn matches(this: &DomNode, cx: &BrandedCallContext<'_>, selectors: Ut
 /// https://dom.spec.whatwg.org/#dom-element-getelementsbytagname
 pub(crate) fn get_elements_by_tag_name(
     this: &DomNode,
-    cx: &BrandedCallContext<'_>,
+    _: &BrandedCallContext<'_>,
     qualified_name: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(this, cx, NodeCollection::TagName, Some(&qualified_name), None)
+) -> WebIdlResult<Ref<HTMLCollection>> {
+    node_collection(this, NodeCollection::TagName, Some(&qualified_name), None)
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-getelementsbytagnamens
 pub(crate) fn get_elements_by_tag_name_ns(
     this: &DomNode,
-    cx: &BrandedCallContext<'_>,
+    _: &BrandedCallContext<'_>,
     namespace: Option<Utf16String>,
     local_name: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(
-        this,
-        cx,
-        NodeCollection::TagNameNS,
-        namespace.as_ref(),
-        Some(&local_name),
-    )
+) -> WebIdlResult<Ref<HTMLCollection>> {
+    node_collection(this, NodeCollection::TagNameNS, namespace.as_ref(), Some(&local_name))
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-getelementsbyclassname
 pub(crate) fn get_elements_by_class_name(
     this: &DomNode,
-    cx: &BrandedCallContext<'_>,
+    _: &BrandedCallContext<'_>,
     class_names: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(this, cx, NodeCollection::ClassName, Some(&class_names), None)
+) -> WebIdlResult<Ref<HTMLCollection>> {
+    node_collection(this, NodeCollection::ClassName, Some(&class_names), None)
 }
 
 fn insert_adjacent(
@@ -1075,7 +1071,14 @@ pub(crate) fn scroll_into_view(
     promise: StoredPromise,
     arg: BooleanOrScrollIntoViewOptions,
 ) -> WebIdlResult<()> {
-    let promise = promise.raw();
+    // 1. Let behavior be "auto".
+    // 2. Let block be "start".
+    // 3. Let inline be "nearest".
+    // 5. If arg is a ScrollIntoViewOptions dictionary, then:
+    //    1. Set behavior to the behavior dictionary member of options.
+    //    2. Set block to the block dictionary member of options.
+    //    3. Set inline to the inline dictionary member of options.
+    // 6. Otherwise, if arg is false, then set block to "end".
     let (behavior, block, inline, container) = match arg {
         BooleanOrScrollIntoViewOptions::Boolean(align_to_top) => (
             ScrollBehavior::Auto,
@@ -1094,17 +1097,21 @@ pub(crate) fn scroll_into_view(
             options.container,
         ),
     };
-    // SAFETY: The node is a live element, and the promise is live.
-    unsafe {
-        web_dom_element_scroll_into_view(
-            this.as_ptr(),
-            behavior as u8,
-            block as u8,
-            inline as u8,
-            container as u8,
-            promise.as_ptr().cast(),
-        );
-    }
+    let alignment = |position| match position {
+        ScrollLogicalPosition::Start => ScrollIntoViewAlignment::Start,
+        ScrollLogicalPosition::Center => ScrollIntoViewAlignment::Center,
+        ScrollLogicalPosition::End => ScrollIntoViewAlignment::End,
+        ScrollLogicalPosition::Nearest => ScrollIntoViewAlignment::Nearest,
+    };
+    scroll_element_into_view(
+        this.cell(),
+        behavior.into(),
+        alignment(block),
+        alignment(inline),
+        matches!(container, ScrollIntoViewContainer::Nearest),
+        Some(promise),
+        ScrollIntoViewMode::Always,
+    );
     Ok(())
 }
 

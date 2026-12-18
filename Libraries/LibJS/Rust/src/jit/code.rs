@@ -261,17 +261,16 @@ fn entry_at(memory: &ExecutableMemory, offset: u32) -> JitEntry {
 }
 
 impl JitCode {
-    /// Code in `memory` with its entry point at `entry_offset`, and with `tables`, which have `layout`.
+    /// Code in `memory` with its entry point at the start, and with `tables`, which have `layout`.
     pub fn new(
         memory: ExecutableMemory,
-        entry_offset: u32,
         tables: DataMemory,
         layout: Layout,
         embedded_cells: Vec<Gc<CellHeader>>,
         mut snapshot_executables: Vec<SnapshotExecutable>,
         defer_gc: &DeferGc<'_>,
     ) -> Self {
-        let entry = entry_at(&memory, entry_offset);
+        let entry = entry_at(&memory, 0);
         let addresses: Vec<u64> = embedded_cells.iter().map(|cell| cell.as_ptr() as u64).collect();
         let mut slots = addresses.iter().map(|&address| (address, None)).collect();
         let (embedded_cells, function_cells) = split_function_cells(embedded_cells, &mut slots, defer_gc);
@@ -797,9 +796,10 @@ pub struct ExecutableJitState {
     /// Why the discarded code is discarded, if for a reason that says nothing about the code, which does not count as
     /// a discard.
     uncounted_discard: Cell<Option<UncountedDiscard>>,
-    /// The loads and stores of bindings of the environments of the executable's closure (see `jit::snapshot`). The
-    /// bytecode never changes, so snapshots find them once.
-    pub(crate) captured_binding_accesses: OnceCell<CapturedBindingAccesses>,
+    /// The bytecode never changes, so snapshots find the loads of captured bindings once.
+    pub(crate) captured_binding_loads: OnceCell<Box<[(EnvironmentCoordinate, u32)]>>,
+    /// The same, for the imports of a module.
+    pub(crate) import_loads: OnceCell<ImportLoads>,
     /// How the executable finds the hint of its function and what it learns for it, unless the "no-hints" option is given (see
     /// `jit::hints`).
     pub(crate) hint: OnceCell<Box<super::hints::ExecutableHint>>,
@@ -818,14 +818,13 @@ unsafe impl Trace for ExecutableJitState {
     }
 }
 
-/// The loads and stores of bindings of the environments of an executable's closure, which are none if its code may
-/// change its lexical environment.
+/// The imports that an executable reads, each once.
 #[derive(Default)]
-pub(crate) struct CapturedBindingAccesses {
-    /// The coordinate and pc of each load of a binding.
-    pub loads: Box<[(EnvironmentCoordinate, u32)]>,
-    /// The coordinate of each store to a binding of a lexical environment.
-    pub stores: Box<[EnvironmentCoordinate]>,
+pub(crate) struct ImportLoads {
+    /// The import indices that its GetImport instructions read.
+    pub(crate) imports: Vec<u32>,
+    /// The import index and the property key index of the GetById instructions that read a property of an import.
+    pub(crate) members: Vec<(u32, u32)>,
 }
 
 /// After this many exits, JIT code is discarded so that the executable can be recompiled with what the exits taught

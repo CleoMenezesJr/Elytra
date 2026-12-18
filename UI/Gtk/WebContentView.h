@@ -84,7 +84,10 @@ private:
     void update_texture(Gfx::Bitmap const&, Gfx::IntSize);
 
     // Shows a menu at a point of the page, given in device pixels, as a popover of the view's widget.
-    GtkWidget* show_popover_menu(GMenuModel*, GActionGroup*, char const* prefix, Gfx::IntPoint, int minimum_width = 0);
+    GtkWidget* show_popover_menu(GMenuModel*, GActionGroup*, char const* prefix, Gfx::IntPoint);
+    // The menu points at the rect, below it where it fits and above it otherwise, as wide as the rect if it takes its
+    // width.
+    GtkWidget* show_popover_menu(GMenuModel*, GActionGroup*, char const* prefix, Gfx::IntRect, bool takes_width);
     void close_popover_menu(GtkWidget*&);
 
     void show_validation_message(Gfx::IntPoint device_position, Utf16String const& message);
@@ -96,7 +99,7 @@ private:
     void give_up_pointer_lock();
     void enqueue_locked_pointer_event(Web::MouseEvent, double dx, double dy);
 
-    void show_select_dropdown(u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> const&);
+    void show_select_dropdown(u64 request_id, Gfx::IntRect select_rect, Vector<Web::HTML::SelectItem> const&);
     void select_dropdown_did_close();
 
     LadybirdWebView* m_widget { nullptr };

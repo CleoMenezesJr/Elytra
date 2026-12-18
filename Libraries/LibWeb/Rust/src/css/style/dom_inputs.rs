@@ -16,7 +16,7 @@ use super::dom_tree_relations::{
     PreviousSiblings, arrived_element_at_or_after, arrived_element_at_or_before, dom_order_link_of, relations_of,
     tree_scope_of,
 };
-use super::engine_calls::{EngineWrite, TextArrival};
+use super::engine_calls::EngineWrite;
 use super::host_atoms;
 use super::index::{AttributeFact, StyleAtomID};
 use super::projection_writes::ElementArrivalFacts;
@@ -32,30 +32,6 @@ use crate::html::custom_states;
 use crate::html::directionality;
 use crate::render_state::{ArenaChange, DocumentHost};
 use crate::stage::MainThread;
-
-/// A text node of an arriving subtree, and its identity and what it is beyond the characters it holds.
-pub(crate) struct ArrivingText {
-    pub(crate) text: NodeRef,
-    pub(crate) node: StyleNodeID,
-    pub(crate) is_in_user_agent_shadow_tree: bool,
-    pub(crate) is_password_input: bool,
-}
-
-/// Writes each text node of an arriving subtree, with the characters it holds, in one write.
-pub(crate) fn stage_text_arrivals(host: &DocumentHost, main_thread: &MainThread<'_>, texts: &[ArrivingText]) {
-    let texts: Box<[TextArrival]> = texts
-        .iter()
-        .map(|text| TextArrival {
-            node: text.node,
-            data: text.text.read(main_thread).data().to_utf16_string(),
-            is_in_user_agent_shadow_tree: text.is_in_user_agent_shadow_tree,
-            is_password_input: text.is_password_input,
-        })
-        .collect();
-    if !texts.is_empty() {
-        host.queue_change(ArenaChange::Engine(EngineWrite::TextArrivals(texts)));
-    }
-}
 
 /// The host of the style engine that tracks the tree `node` is connected in, and the identity the engine gave the node,
 /// where it gave it one.
@@ -117,6 +93,11 @@ pub(crate) fn stage_element_arrival_rows(
 
     let memo = host.engine_memo();
     let mut backing_elements = Vec::new();
+    let mut ids = Vec::new();
+    let mut id_names = Vec::new();
+    if rows.first().is_some_and(|row| row.has_relations) {
+        ids.reserve_exact(rows.len());
+    }
     {
         let mut projection = memo.projection.borrow_mut();
         let mut writes = projection.writes();
@@ -138,6 +119,7 @@ pub(crate) fn stage_element_arrival_rows(
                 attributes: &arriving_names.attributes[names.attributes.clone()],
             };
             let relations = row.has_relations.then(|| {
+                ids.push((node, row.unique_node_id.cast_signed()));
                 let element = row
                     .element
                     .read(main_thread)
@@ -149,32 +131,23 @@ pub(crate) fn stage_element_arrival_rows(
             if arrival.associated_pseudo_kind_plus_one != 0 {
                 backing_elements.push(node);
             }
+            if let Some(name) = names.id_name {
+                id_names.push((node, name));
+            }
         }
     }
     for node in backing_elements {
         memo.note_backing_element(node);
     }
 
-    let ids: Box<[(StyleNodeID, i64)]> = rows
-        .iter()
-        .filter(|row| row.has_relations)
-        .filter_map(|row| {
-            Some((
-                StyleNodeID::from_raw(row.arrival.node)?,
-                row.unique_node_id.cast_signed(),
-            ))
-        })
-        .collect();
     if !ids.is_empty() {
-        host.queue_change(ArenaChange::Engine(EngineWrite::ElementUniqueNodeIds(ids)));
+        host.queue_change(ArenaChange::Engine(EngineWrite::ElementUniqueNodeIds(
+            ids.into_boxed_slice(),
+        )));
     }
     // NB: The engine finds an element by its ID as it is written, in every mode.
-    for (row, names) in rows.iter().zip(&elements) {
-        if let Some(name) = names.id_name
-            && let Some(node) = StyleNodeID::from_raw(row.arrival.node)
-        {
-            host.queue_change(ArenaChange::Engine(EngineWrite::ElementIdName { node, name }));
-        }
+    for (node, name) in id_names {
+        host.queue_change(ArenaChange::Engine(EngineWrite::ElementIdName { node, name }));
     }
 }
 
@@ -225,9 +198,9 @@ pub(crate) fn stage_element_arrivals(
 /// the engine's tree, after the nearest previous sibling that has an identity. The nodes come in tree order, so each
 /// previous sibling among them takes its place first.
 pub(crate) fn link_nodes_in_dom_order(host: &DocumentHost, main_thread: &MainThread<'_>, nodes: &[NodeRef]) {
-    let links: Box<[u32]> = nodes
+    let links = nodes
         .iter()
-        .flat_map(|node| dom_order_link_of(node.read(main_thread)))
+        .map(|node| dom_order_link_of(node.read(main_thread)))
         .collect();
     host.queue_change(ArenaChange::Engine(EngineWrite::DomOrderLinks(links)));
 }
@@ -347,7 +320,7 @@ fn stage_local_feature(host: &DocumentHost, is_published: bool, delta: &FfiLocal
         return false;
     }
     let memo = host.engine_memo();
-    let first = !memo.has_unpublished_writes();
+    let first = !memo.has_unpublished_element_writes();
     memo.projection.borrow_mut().writes().record_ffi_local_feature(delta);
     first
 }
@@ -433,8 +406,13 @@ pub(crate) fn record_element_emptiness(element: NodeRef, is_empty: bool) {
         });
 }
 
-/// Publishes the directionality `element` now has, where its initial features are published.
-pub(crate) fn record_element_directionality(main_thread: &mut MainThread<'_>, element: NodeRef) {
+/// Publishes and returns the directionality of an element whose initial features are published.
+/// Where the caller just published its parent's directionality, inherit that atom directly.
+pub(super) fn record_element_directionality(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    parent: Option<StyleAtomID>,
+) -> Option<StyleAtomID> {
     let host = match element.is_connected() {
         true => element.document_core().style_engine_host(),
         false => None,
@@ -443,20 +421,27 @@ pub(crate) fn record_element_directionality(main_thread: &mut MainThread<'_>, el
         .element_core()
         .is_some_and(|core| core.flags() & ELEMENT_INITIAL_STYLE_FEATURES_PENDING == 0);
     let (Some(host), Some(node), true) = (host, element.style_node_id(), published) else {
-        return;
+        return None;
     };
-    let name = match directionality::directionality(main_thread, element) {
-        DIRECTIONALITY_RTL => "rtl",
-        _ => "ltr",
+    let intern = |direction| {
+        let name = match direction {
+            DIRECTIONALITY_RTL => "rtl",
+            _ => "ltr",
+        };
+        let name = ak::Utf16FlyString::from_utf8(name);
+        // SAFETY: The name is live for the call.
+        unsafe { host_atoms::intern(host, name.raw_identity()) }
     };
-    let name = ak::Utf16FlyString::from_utf8(name);
-    // SAFETY: The name is live for the call.
-    let atom = unsafe { host_atoms::intern(host, name.raw_identity()) };
+    let atom = match parent {
+        Some(parent) => directionality::directionality_unless_from_parent(main_thread, element).map_or(parent, intern),
+        None => intern(directionality::directionality(main_thread, element)),
+    };
     host.engine_memo()
         .projection
         .borrow_mut()
         .writes()
         .set_element_directionality(node, atom);
+    Some(atom)
 }
 
 /// Publishes the custom states `element` is now in, where its initial features are published.
@@ -671,6 +656,15 @@ struct ElementNames {
     attributes: core::ops::Range<usize>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ArrivingAttributeName {
+    name: StyleAtomID,
+    is_known_unread: bool,
+    /// The last value interned under this name. The host's atoms keep the string
+    /// alive, and what reads its text cannot change while the block is interned.
+    last_value: Option<(usize, StyleAtomID)>,
+}
+
 /// What the names of one block of arriving elements are published as, with what is found out by name along the way.
 /// Names repeat, so what one element answers holds for the next one asking.
 struct ArrivingNames<'h> {
@@ -678,8 +672,8 @@ struct ArrivingNames<'h> {
     fold_ids_and_classes: bool,
     /// The tag, folded tag and namespace atoms of each qualified name of an element.
     kinds: TableByName<(StyleAtomID, StyleAtomID, StyleAtomID), 64>,
-    /// The atom of each qualified name of an attribute, and whether nothing of the engine reads it.
-    attribute_names: TableByName<(StyleAtomID, bool), 32>,
+    attribute_names: TableByName<ArrivingAttributeName, 32>,
+    class_names: TableByName<StyleAtomID, 32>,
     classes: Vec<StyleAtomID>,
     attributes: Vec<AttributeFact>,
 }
@@ -691,6 +685,7 @@ impl<'h> ArrivingNames<'h> {
             fold_ids_and_classes,
             kinds: TableByName::default(),
             attribute_names: TableByName::default(),
+            class_names: TableByName::default(),
             classes: Vec::new(),
             attributes: Vec::new(),
         }
@@ -699,7 +694,7 @@ impl<'h> ArrivingNames<'h> {
     fn of(&mut self, element: Element<'_>) -> ElementNames {
         let host = self.host;
         let name = element.core().qualified_name();
-        let (tag, folded_tag, namespace) = self.kinds.get_or_insert(name.identity(), || {
+        let (tag, folded_tag, namespace) = *self.kinds.get_or_insert(name.identity(), || {
             // SAFETY: The element's name lives for the call, and its parts with it.
             unsafe {
                 let tag = host_atoms::intern(host, name.local_name().raw_identity());
@@ -732,15 +727,19 @@ impl<'h> ArrivingNames<'h> {
 
         let classes_start = self.classes.len();
         for class in element.classes() {
-            // SAFETY: The class lives for the call.
-            let atom = unsafe { host_atoms::intern_id_or_class(host, class.raw_identity(), self.fold_ids_and_classes) };
+            // Class names are nonempty tokens. The elements hold them throughout the block.
+            let identity = class.raw_identity();
+            let atom = *self.class_names.get_or_insert(identity, || {
+                // SAFETY: The class is live.
+                unsafe { host_atoms::intern_id_or_class(host, identity, self.fold_ids_and_classes) }
+            });
             self.classes.push(atom);
         }
 
         let attributes_start = self.attributes.len();
         for attribute in element.attributes() {
             let attribute_name = attribute.name();
-            let (name, is_known_unread) = self.attribute_names.get_or_insert(attribute_name.identity(), || {
+            let entry = self.attribute_names.get_or_insert(attribute_name.identity(), || {
                 let local_name = attribute_name.local_name().raw_identity();
                 let namespace = attribute_name
                     .namespace()
@@ -753,15 +752,30 @@ impl<'h> ArrivingNames<'h> {
                     // SAFETY: As above.
                     unsafe { host_atoms::note_attribute_withheld(host, local_name, namespace) };
                 }
-                (name, is_known_unread)
+                ArrivingAttributeName {
+                    name,
+                    is_known_unread,
+                    last_value: None,
+                }
             });
-            if is_known_unread {
+            if entry.is_known_unread {
                 continue;
             }
             let value = attribute.value().to_fly_string();
-            // SAFETY: The value lives for the call.
-            let value = unsafe { host_atoms::intern_attribute_value(host, name, value.raw_identity()) };
-            self.attributes.push(AttributeFact { name, value });
+            let identity = value.raw_identity();
+            let atom = match entry.last_value {
+                Some((last, atom)) if last == identity => atom,
+                _ => {
+                    // SAFETY: The value lives for the call.
+                    let atom = unsafe { host_atoms::intern_attribute_value(host, entry.name, identity) };
+                    entry.last_value = Some((identity, atom));
+                    atom
+                }
+            };
+            self.attributes.push(AttributeFact {
+                name: entry.name,
+                value: atom,
+            });
         }
 
         ElementNames {
@@ -797,13 +811,13 @@ impl<T: Copy + Default, const SLOTS: usize> Default for TableByName<T, SLOTS> {
 impl<T: Copy, const SLOTS: usize> TableByName<T, SLOTS> {
     /// What the table holds for the name named by `identity`, which is never zero, found out by `find` where it holds
     /// nothing for it.
-    fn get_or_insert(&mut self, identity: usize, find: impl FnOnce() -> T) -> T {
+    fn get_or_insert(&mut self, identity: usize, find: impl FnOnce() -> T) -> &mut T {
         // Fibonacci hashing: the high bits of the product depend on all of an allocation's address.
         let hash = identity.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - SLOTS.trailing_zeros());
         let slot = &mut self.slots[hash];
         if slot.0 != identity {
             *slot = (identity, find());
         }
-        slot.1
+        &mut slot.1
     }
 }

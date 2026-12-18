@@ -7,7 +7,7 @@
 //! The core of a DOM node: the tree state of a node, whose layout is defined here, and which C++ embeds in DOM::Node and
 //! reads and writes in place.
 
-use crate::css::style::scope_sheets::StyleScopeField;
+use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
 use core::cell::Cell;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
@@ -16,6 +16,7 @@ use libgc_api::Trace;
 use libgc_api::capi::GCHeap;
 use libgc_api::member::write_barrier;
 
+use super::direct_getters::Field;
 use super::element_tree_positions::ElementTreePositionsField;
 use super::event_target::EventTargetMember;
 use super::id_map::IdMapField;
@@ -379,6 +380,13 @@ pub struct DocumentFragmentCore {
     style_engine_tree_scope: TreeScopeField,
 }
 
+impl super::direct_getters::Fields {
+    pub const SHADOW_ROOT_HOST: Field = super::direct_getters::member(
+        core::mem::offset_of!(super::prefix::DocumentFragmentPrefix, core)
+            + core::mem::offset_of!(DocumentFragmentCore, host),
+    );
+}
+
 impl DocumentFragmentCore {
     /// The core of a new DocumentFragment, which has no host, and the tree scope number 0, as the constructor of
     /// DOM::DocumentFragment makes it.
@@ -490,6 +498,8 @@ pub const DOCUMENT_EXTRA_HAD_USER_EDITS: u8 = 1 << 1;
 /// Whether the areas of the image maps of the document's images need to be published again before its next hit test,
 /// which Rust keeps.
 const DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION: u8 = 1 << 2;
+/// Whether a scroll-state() query asked about a container of the document, which Rust keeps.
+pub const DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS: u8 = 1 << 6;
 /// Whether the document was created by the algorithm for the appropriate template contents owner document of a document,
 /// which C++ sets as it creates it. It never changes.
 /// https://html.spec.whatwg.org/multipage/scripting.html#appropriate-template-contents-owner-document
@@ -498,6 +508,9 @@ pub const DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS: u8 = 1 << 3;
 pub const DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE: u8 = 1 << 4;
 /// Whether the counter style registries of the document's style scopes need to be settled again.
 pub const DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE: u8 = 1 << 5;
+/// Whether a form or fieldset element has ever connected to the document. Its insertion steps set this
+/// before those of the controls inside it. Disconnecting the element leaves the bit set.
+pub const DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT: u8 = 1 << 7;
 
 // The flags of a document's core that concern its style engine, a bit each in its style flags byte, which C++ keeps but
 // where noted.
@@ -550,6 +563,7 @@ pub enum DocumentLoadingFlag {
     NavigationParserIsPending = 1 << 5,
     /// https://dom.spec.whatwg.org/#document-allow-declarative-shadow-roots
     AllowDeclarativeShadowRoots = 1 << 6,
+    XmlParserActive = 1 << 7,
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#documentreadystate
@@ -599,12 +613,9 @@ pub struct DocumentCore {
     /// The stamp of the last change to the children of a node whose node document is the document that added or
     /// removed an element.
     element_tree_version: Cell<u64>,
-    /// The stamps the last changes to the attributes of the elements whose node document is the document that the
-    /// filters of collections read took, one for each HTMLCollection::AttributeInvalidationType but None.
+    /// The stamps the last changes to the state of the elements whose node document is the document that the filters
+    /// of collections read took, one for each CollectionAttributeType but None.
     collection_attribute_versions: [Cell<u64>; COLLECTION_ATTRIBUTE_TYPE_COUNT],
-    /// The DOM tree version of the document that the tree positions of its elements, which sorting its animations
-    /// reads, were taken at. An attribute change moves no element, so it keeps them, see attributes.rs.
-    element_tree_positions_dom_tree_version: Cell<u64>,
     /// The version counters of the trees whose root is an element whose node document is the document, see
     /// tree_version.rs.
     element_rooted_tree_versions: TreeVersions,
@@ -633,6 +644,10 @@ pub struct DocumentCore {
     focused_area: NodeMember,
     /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
     sequential_focus_navigation_starting_point: NodeMember,
+    /// The editing host that has the focus, whose selection the user edits, see html/key_input.rs.
+    active_editing_host: NodeMember,
+    /// When the cursor last restarted its blink cycle, in nanoseconds of the monotonic clock.
+    cursor_blink_cycle_start_time_ns: Cell<i64>,
     /// The tree positions of the document's elements, see element_tree_positions.rs.
     #[gc(untraced = "the positions hold no cells")]
     element_tree_positions: ElementTreePositionsField,
@@ -643,6 +658,8 @@ pub struct DocumentCore {
     readiness: Cell<DocumentReadyState>,
     /// The flags of DocumentLoadingFlag.
     loading_flags: Cell<u8>,
+    /// The flags of the style scope of the document, see css/style/scope_sheets.rs.
+    style_scope_flags: Cell<u16>,
     /// The generation of the document's parser, which changes whenever a parser is associated with the document.
     parser_generation: Cell<u64>,
     /// The HTML parser associated with the document, or null.
@@ -661,7 +678,7 @@ pub struct DocumentCore {
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
-pub const COLLECTION_ATTRIBUTE_TYPE_COUNT: usize = 5;
+pub const COLLECTION_ATTRIBUTE_TYPE_COUNT: usize = 6;
 
 // NB: The style flags and the count of registered observers appended take what was padding, so the core keeps its size.
 const _: () = assert!(core::mem::offset_of!(DocumentCore, window) == 4);
@@ -694,7 +711,6 @@ impl DocumentCore {
             node_tree_version: Cell::new(0),
             element_tree_version: Cell::new(0),
             collection_attribute_versions: Default::default(),
-            element_tree_positions_dom_tree_version: Cell::new(0),
             element_rooted_tree_versions: TreeVersions::new(),
             ids: IdMapField::empty(),
             style_engine_host: StyleEngineHostField::null(),
@@ -705,6 +721,8 @@ impl DocumentCore {
             custom_element_registry: CustomElementRegistryMember::null(),
             focused_area: NodeMember::null(),
             sequential_focus_navigation_starting_point: NodeMember::null(),
+            active_editing_host: NodeMember::null(),
+            cursor_blink_cycle_start_time_ns: Cell::new(0),
             element_tree_positions: ElementTreePositionsField::empty(),
             throw_on_dynamic_markup_insertion_counter: Cell::new(0),
             // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness
@@ -715,6 +733,7 @@ impl DocumentCore {
             //            or Documents without a browsing context.
             readiness: Cell::new(DocumentReadyState::Complete),
             loading_flags: Cell::new(0),
+            style_scope_flags: Cell::new(STYLE_SCOPE_INITIAL_FLAGS),
             parser_generation: Cell::new(0),
             parser: HtmlParserMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
@@ -942,6 +961,12 @@ impl DocumentCore {
         self.style_flags.get() & DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET != 0
     }
 
+    /// Whether the document's top layer contains an element.
+    #[inline(always)]
+    pub(super) fn has_top_layer_elements(&self) -> bool {
+        self.style_flags.get() & DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS != 0
+    }
+
     /// Sets whether the document's top layer contains an element, see DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS.
     #[inline(always)]
     pub(super) fn set_has_top_layer_elements(&self, value: bool) {
@@ -957,6 +982,10 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn style_scope(&self) -> &StyleScopeField {
         &self.style_scope
+    }
+
+    pub(crate) fn style_scope_flags(&self) -> &Cell<u16> {
+        &self.style_scope_flags
     }
 
     pub fn style_engine_host(&self) -> Option<&DocumentHost> {
@@ -1038,6 +1067,33 @@ impl DocumentCore {
             .set(self.extra_flags.get() | DOCUMENT_EXTRA_IMAGE_MAP_AREAS_NEED_PUBLICATION);
     }
 
+    pub(crate) fn set_needs_registered_properties_cache_update(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE);
+    }
+
+    pub(crate) fn set_has_scroll_state_query_containers(&self, value: bool) {
+        let flags = self.extra_flags.get() & !DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS;
+        self.extra_flags.set(match value {
+            true => flags | DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS,
+            false => flags,
+        });
+    }
+
+    pub(crate) fn set_counter_style_scopes_need_update(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE);
+    }
+
+    pub(super) fn has_form_or_fieldset_element(&self) -> bool {
+        self.extra_flags.get() & DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT != 0
+    }
+
+    pub(crate) fn set_has_form_or_fieldset_element(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT);
+    }
+
     /// Whether the document is to publish the areas of the image maps of its images again, which it then no longer is.
     #[inline(always)]
     pub(crate) fn take_image_map_areas_need_publication(&self) -> bool {
@@ -1085,6 +1141,22 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn set_focused_area(&self, focused_area: Option<NodeRef>) {
         self.focused_area.set(focused_area.map(NodeRef::pointer));
+    }
+
+    /// The editing host that has the focus, if any.
+    #[inline(always)]
+    pub(crate) fn active_editing_host(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its active editing host alive.
+        unsafe { NodeRef::from_member(&self.active_editing_host) }
+    }
+
+    pub(crate) fn set_active_editing_host(&self, host: Option<NodeRef>) {
+        self.active_editing_host.set(host.map(NodeRef::pointer));
+    }
+
+    pub(crate) fn reset_cursor_blink_cycle(&self) {
+        self.cursor_blink_cycle_start_time_ns
+            .set(ak::time::MonotonicTime::now().nanoseconds());
     }
 
     /// The sequential focus navigation starting point of the document, if it has one.
@@ -1147,11 +1219,6 @@ impl DocumentCore {
     #[inline(always)]
     pub(super) fn set_collection_attribute_version(&self, attribute_type: usize, stamp: u64) {
         self.collection_attribute_versions[attribute_type].set(stamp);
-    }
-
-    #[inline(always)]
-    pub(super) fn element_tree_positions_dom_tree_version(&self) -> &Cell<u64> {
-        &self.element_tree_positions_dom_tree_version
     }
 
     #[inline(always)]
@@ -1323,8 +1390,10 @@ pub struct NodeCore {
 }
 
 impl NodeCore {
-    // The offsets of the compressed tree links in the core, which the engine follows itself for the direct getters of
-    // Node's attributes.
+    // The fields in the core that the engine reads for the direct getters of Node's attributes.
+    pub(super) const NODE_TYPE_OFFSET: usize = core::mem::offset_of!(NodeCore, node_type);
+    pub(super) const FLAGS_OFFSET: usize = core::mem::offset_of!(NodeCore, flags);
+    pub(super) const DOCUMENT_OFFSET: usize = core::mem::offset_of!(NodeCore, document);
     pub(super) const PARENT_OFFSET: usize = core::mem::offset_of!(NodeCore, parent);
     pub(super) const FIRST_CHILD_OFFSET: usize = core::mem::offset_of!(NodeCore, first_child);
     pub(super) const LAST_CHILD_OFFSET: usize = core::mem::offset_of!(NodeCore, last_child);

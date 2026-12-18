@@ -11,6 +11,7 @@
 //! An extension sees the URL, the title and the favicon of a tab only if it has the tabs permission or the host
 //! permission for the tab's URL.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use liburl_rust::url::ExtensionFlavor;
@@ -19,10 +20,34 @@ use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
 use serde_json::{Map, Value, json};
 
 use super::api::{self, MAX_ARGUMENTS_LENGTH};
+use super::cookies::{DEFAULT_STORE_ID, PRIVATE_STORE_ID};
 use super::manifest::{ContentScriptWorld, Manifest, RunAt};
 use super::parse_url;
 use super::window_model::{Window, WindowState};
 use super::windows::{self, WINDOW_ID_CURRENT};
+
+/// How a request failed: its message, and the tabs that it named that the Hub knows no such tab for.
+#[derive(Debug, PartialEq)]
+pub struct RequestError {
+    pub message: String,
+    pub unknown_tab_ids: Vec<u64>,
+}
+
+thread_local! {
+    /// The tab IDs of the "Invalid tab ID" errors of the request that runs, each once.
+    static UNKNOWN_TAB_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The error of a request that names a tab that the Hub does not know, which it keeps for the RequestError.
+pub(super) fn invalid_tab_id(tab_id: u64) -> String {
+    UNKNOWN_TAB_IDS.with_borrow_mut(|ids| {
+        // NB: A request names at most MAX_TAB_IDS tabs in a list, and a few more one by one.
+        if !ids.contains(&tab_id) && ids.len() < MAX_TAB_IDS {
+            ids.push(tab_id);
+        }
+    });
+    format!("Invalid tab ID: {tab_id}")
+}
 
 /// The longest URL that an extension may open in a tab.
 const MAX_URL_LENGTH: usize = 2 * 1024 * 1024;
@@ -30,6 +55,33 @@ const MAX_URL_LENGTH: usize = 2 * 1024 * 1024;
 /// The most tabs that one call may remove, and the most URL patterns of a query.
 const MAX_TAB_IDS: usize = 1024;
 const MAX_QUERY_URL_PATTERNS: usize = 1024;
+
+pub(super) const QUERY_KEYS: &[&str] = &[
+    "active",
+    "attention",
+    "audible",
+    "autoDiscardable",
+    "camera",
+    "cookieStoreId",
+    "currentWindow",
+    "discarded",
+    "frozen",
+    "groupId",
+    "hidden",
+    "highlighted",
+    "index",
+    "lastFocusedWindow",
+    "microphone",
+    "muted",
+    "pinned",
+    "screen",
+    "splitViewId",
+    "status",
+    "title",
+    "url",
+    "windowId",
+    "windowType",
+];
 
 /// The most characters of the title of a tab that extensions see, and of a pattern that a query matches titles with.
 pub const MAX_TITLE_LENGTH: usize = 4096;
@@ -56,6 +108,8 @@ pub struct Tab<'a> {
     pub pinned: bool,
     pub audible: bool,
     pub muted: bool,
+    pub camera: bool,
+    pub microphone: bool,
     pub loading: bool,
     /// The zoom factor of the tab, where 1 is no zoom.
     pub zoom: f64,
@@ -64,6 +118,14 @@ pub struct Tab<'a> {
     pub url: &'a str,
     pub title: &'a str,
     pub fav_icon_url: Option<&'a str>,
+    /// Whether the tab is in a private window.
+    pub incognito: bool,
+}
+
+impl Tab<'_> {
+    fn sharing_state(&self) -> Value {
+        json!({ "camera": self.camera, "microphone": self.microphone })
+    }
 }
 
 /// The left, top, width and height of a window, each if it is given.
@@ -101,6 +163,7 @@ pub enum UiRequest {
         state: Option<WindowState>,
         is_popup: bool,
         bounds: PartialBounds,
+        is_private: bool,
     },
     /// windows.update(): resolves with the window.
     ChangeWindow {
@@ -233,6 +296,19 @@ pub enum Action {
         tab_id: u64,
         injection: Injection,
     },
+    /// search.query() and search.search(): searches for the text with the search engine with the name, or the default
+    /// one, in the tab with the ID, or in a new window opened from the window with the key, or in a new tab, and
+    /// resolves with nothing. With `opens_window`, as windows.create() does from a window that no UI knows, the
+    /// search in a new tab is refused where a UI places tabs in windows.
+    Search {
+        text: String,
+        engine: Option<String>,
+        tab_id: Option<u64>,
+        opens_window: bool,
+        window_key: Option<u64>,
+    },
+    /// search.get(): resolves with the search engines of the browser.
+    ListSearchEngines,
 }
 
 /// What an injection does.
@@ -287,6 +363,7 @@ pub struct Changes {
     pub pinned: bool,
     pub audible: bool,
     pub muted: bool,
+    pub sharing_state: bool,
 }
 
 /// What an extension may see of tabs and open in them.
@@ -294,6 +371,7 @@ pub struct Changes {
 pub struct TabAccess {
     has_tabs_permission: bool,
     pub(super) has_scripting_permission: bool,
+    has_search_permission: bool,
     host_permissions: MatchPatternSet,
     has_active_tab_permission: bool,
     /// The tabs that the user invoked the extension in, with the activeTab permission, by the origin that each showed
@@ -302,6 +380,8 @@ pub struct TabAccess {
     uuid: String,
     flavor: ExtensionFlavor,
     own_base_url: String,
+    /// Whether the extension runs in private windows, which decides whether it may open them.
+    pub private_browsing_allowed: bool,
 }
 
 /// The origin of the URL, if it is one of a web page, which is the only kind that activeTab grants.
@@ -444,7 +524,7 @@ fn move_steps(
         let from = strips
             .iter()
             .position(|(_, strip)| strip.contains(&tab_id))
-            .ok_or_else(|| format!("Invalid tab ID: {tab_id}"))?;
+            .ok_or_else(|| invalid_tab_id(tab_id))?;
         let from_window = strips[from].0;
         let to_window = target.unwrap_or(from_window);
         let to = strips
@@ -455,6 +535,11 @@ fn move_steps(
         if is_same_window && strips[to].1.len() == 1 {
             last_insertions.retain(|(window_id, _)| *window_id != to_window);
             last_insertions.push((to_window, 0));
+            continue;
+        }
+        // NB: As other browsers do, a tab does not move between a private and a non-private window, and the call goes on.
+        let is_private = |window_id: u64| windows.iter().any(|window| window.id == window_id && window.is_private);
+        if !is_same_window && is_private(from_window) != is_private(to_window) {
             continue;
         }
         let (Some(from_key), Some(to_key)) = (
@@ -526,18 +611,33 @@ fn title_matches(pattern: &str, title: &str) -> bool {
 impl TabAccess {
     /// What the extension with the manifest, the flavor and the UUID may do with tabs.
     pub fn new(manifest: &Manifest, flavor: ExtensionFlavor, uuid: &str) -> Self {
-        // NB: The manifest parser left out each host permission that is not a valid match pattern.
-        let host_permissions =
-            MatchPatternSet::parse(manifest.permissions.hosts.iter().map(String::as_str)).unwrap_or_default();
-        Self {
-            has_tabs_permission: manifest.permissions.has("tabs"),
-            has_scripting_permission: manifest.permissions.has("scripting"),
-            host_permissions,
-            has_active_tab_permission: manifest.permissions.has("activeTab"),
+        let mut access = Self {
+            has_tabs_permission: false,
+            has_scripting_permission: false,
+            has_search_permission: false,
+            host_permissions: MatchPatternSet::default(),
+            has_active_tab_permission: false,
             active_tabs: HashMap::new(),
             uuid: uuid.to_owned(),
             flavor,
             own_base_url: format!("{}://{uuid}/", flavor.scheme()),
+            private_browsing_allowed: false,
+        };
+        access.permissions_did_change(manifest);
+        access
+    }
+
+    /// Takes the permissions of the manifest as they are now, as after the user granted or took away some.
+    pub fn permissions_did_change(&mut self, manifest: &Manifest) {
+        // NB: The manifest parser left out each host permission that is not a valid match pattern.
+        self.host_permissions =
+            MatchPatternSet::parse(manifest.permissions.hosts.iter().map(String::as_str)).unwrap_or_default();
+        self.has_tabs_permission = manifest.permissions.has("tabs");
+        self.has_scripting_permission = manifest.permissions.has("scripting");
+        self.has_search_permission = manifest.permissions.has("search");
+        self.has_active_tab_permission = manifest.permissions.has("activeTab");
+        if !self.has_active_tab_permission {
+            self.active_tabs.clear();
         }
     }
 
@@ -588,6 +688,12 @@ impl TabAccess {
         self.has_tabs_permission || self.sees_page(url, Some(tab_id))
     }
 
+    /// Whether the extension sees the URL of a closed tab, as of an open one, see sees_details_of(). A closed tab has no
+    /// activeTab grant.
+    pub fn sees_closed_tab_url(&self, url: &str) -> bool {
+        self.has_tabs_permission || self.sees_page(url, None)
+    }
+
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/Tab
     pub fn tab_json(&self, tab: &Tab) -> Value {
         let mut object = Map::new();
@@ -599,6 +705,7 @@ impl TabAccess {
         object.insert("pinned".to_owned(), json!(tab.pinned));
         object.insert("audible".to_owned(), json!(tab.audible));
         object.insert("mutedInfo".to_owned(), json!({ "muted": tab.muted }));
+        object.insert("sharingState".to_owned(), tab.sharing_state());
         // NB: The browser hides no tab, has no reader mode, draws no attention to a tab, and keeps no successor of one.
         object.insert("hidden".to_owned(), json!(false));
         object.insert("isArticle".to_owned(), json!(false));
@@ -606,7 +713,15 @@ impl TabAccess {
         object.insert("attention".to_owned(), json!(false));
         object.insert("successorTabId".to_owned(), json!(-1));
         object.insert("discarded".to_owned(), json!(false));
-        object.insert("incognito".to_owned(), json!(false));
+        object.insert("incognito".to_owned(), json!(tab.incognito));
+        object.insert(
+            "cookieStoreId".to_owned(),
+            json!(if tab.incognito {
+                PRIVATE_STORE_ID
+            } else {
+                DEFAULT_STORE_ID
+            }),
+        );
         object.insert(
             "status".to_owned(),
             json!(if tab.loading { "loading" } else { "complete" }),
@@ -639,6 +754,9 @@ impl TabAccess {
         }
         if changes.muted {
             change_info.insert("mutedInfo".to_owned(), json!({ "muted": tab.muted }));
+        }
+        if changes.sharing_state {
+            change_info.insert("sharingState".to_owned(), tab.sharing_state());
         }
         if self.sees_details_of(tab.url, tab.id) {
             if changes.url {
@@ -756,14 +874,19 @@ impl TabAccess {
         tabs: &[Tab],
         windows: &[Window],
         caller: impl Into<Caller>,
-    ) -> Result<Action, String> {
+    ) -> Result<Action, RequestError> {
+        UNKNOWN_TAB_IDS.take();
+        let error = |message: String| RequestError {
+            message,
+            unknown_tab_ids: UNKNOWN_TAB_IDS.take(),
+        };
         if arguments_json.len() > MAX_ARGUMENTS_LENGTH {
-            return Err("The arguments are too long".to_owned());
+            return Err(error("The arguments are too long".to_owned()));
         }
         let Ok(Value::Array(arguments)) = serde_json::from_str::<Value>(arguments_json) else {
-            return Err("The arguments are not a list".to_owned());
+            return Err(error("The arguments are not a list".to_owned()));
         };
-        self.handle(function, &arguments, tabs, windows, caller)
+        self.handle(function, &arguments, tabs, windows, caller).map_err(error)
     }
 
     /// Runs the function of the tabs API, or of the windows API under its qualified name, that a page of the extension
@@ -784,11 +907,7 @@ impl TabAccess {
             return self.handle_windows(function, arguments, tabs, windows, caller);
         }
         let current_window = windows::current_window_id(tabs, windows, caller);
-        let find = |id: u64| {
-            tabs.iter()
-                .find(|tab| tab.id == id)
-                .ok_or_else(|| format!("Invalid tab ID: {id}"))
-        };
+        let find = |id: u64| tabs.iter().find(|tab| tab.id == id).ok_or_else(|| invalid_tab_id(id));
         // NB: A function that takes an optional tab ID acts on the active tab of the current window without one.
         let tab_or_current = |id: &Value| -> Result<u64, String> {
             if id.is_null() {
@@ -810,21 +929,24 @@ impl TabAccess {
                 Value::Array(_) => return Err("There are too many tab IDs".to_owned()),
                 id => vec![tab_id_of(id)?],
             };
+            // NB: Every unknown ID is looked up, so that the error names all of them, and the Hub can tell at once
+            //     whether each is a tab that is not placed yet.
             let mut tab_ids = Vec::with_capacity(ids.len());
+            let mut first_error = None;
             for id in ids {
-                find(id)?;
-                if !tab_ids.contains(&id) {
+                if let Err(error) = find(id) {
+                    first_error.get_or_insert(error);
+                } else if !tab_ids.contains(&id) {
                     tab_ids.push(id);
                 }
             }
-            Ok(tab_ids)
+            first_error.map_or(Ok(tab_ids), Err)
         };
         match (function, arguments) {
             ("query", [query_info]) => {
                 let query_info = properties(query_info, "query properties")?;
                 let empty = Map::new();
-                let last_focused_window = windows::last_focused_window_id(windows);
-                let matching = self.query(query_info.unwrap_or(&empty), tabs, current_window, last_focused_window)?;
+                let matching = self.query(query_info.unwrap_or(&empty), tabs, windows, current_window)?;
                 Ok(Action::Result(Value::Array(matching).to_string()))
             }
             ("get", [id]) => Ok(Action::Result(self.tab_json(find(tab_id_of(id)?)?).to_string())),
@@ -984,6 +1106,65 @@ impl TabAccess {
                     _ => Ok(Action::Result(self.window_json(window, tabs, populate).to_string())),
                 }
             }
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/query
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/search
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/search/get
+            ("search.get", _) => {
+                if !self.has_search_permission {
+                    return Err("The extension does not have the search permission".to_owned());
+                }
+                Ok(Action::ListSearchEngines)
+            }
+            ("search.query" | "search.search", [search_properties]) => {
+                if !self.has_search_permission {
+                    return Err("The extension does not have the search permission".to_owned());
+                }
+                let is_query = function == "search.query";
+                let object = properties(search_properties, "search properties")?
+                    .ok_or("The search properties are not an object")?;
+                let text_key = if is_query { "text" } else { "query" };
+                let text = optional_string(object, text_key)?.ok_or_else(|| format!("{text_key} is not a string"))?;
+                // NB: Each byte of the text may take three in the URL.
+                if text.len() > MAX_URL_LENGTH / 3 {
+                    return Err("The search text is too long".to_owned());
+                }
+                let engine = if is_query {
+                    None
+                } else {
+                    optional_string(object, "engine")?.map(str::to_owned)
+                };
+                let disposition = optional_string(object, "disposition")?;
+                let tab_id = match object.get("tabId") {
+                    None | Some(Value::Null) => None,
+                    Some(_) if disposition.is_some() => {
+                        return Err("Cannot set both 'disposition' and 'tabId'".to_owned());
+                    }
+                    Some(id) => Some(find(tab_id_of(id)?)?.id),
+                };
+                // NB: As in other browsers, a query goes into the current tab and a search into a new one by default.
+                let tab_id = match (tab_id, disposition) {
+                    (Some(tab_id), _) => Some(tab_id),
+                    (None, None) if is_query => Some(tab_or_current(&Value::Null)?),
+                    (None, Some("CURRENT_TAB")) => Some(tab_or_current(&Value::Null)?),
+                    (None, None | Some("NEW_TAB" | "NEW_WINDOW")) => None,
+                    (None, Some(_)) => return Err("disposition is not CURRENT_TAB, NEW_TAB or NEW_WINDOW".to_owned()),
+                };
+                // NB: As windows.create() does, a new window opens from the window that the caller acts from. Where no UI
+                //     places tabs in windows, a new tab is a window of its own.
+                let opens_window = disposition == Some("NEW_WINDOW");
+                let window_key = if opens_window {
+                    current_window.and_then(|id| windows::key_of(id, windows))
+                } else {
+                    None
+                };
+                Ok(Action::Search {
+                    text: text.to_owned(),
+                    engine,
+                    tab_id,
+                    opens_window,
+                    window_key,
+                })
+            }
             ("remove", [ids]) => Ok(Action::Remove(tab_ids_of(ids)?)),
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/discard
             // FIXME: Unload the tabs once a tab that the browser unloaded keeps its ID, rather than being replaced by one
@@ -1134,9 +1315,15 @@ impl TabAccess {
         &self,
         query_info: &Map<String, Value>,
         tabs: &[Tab],
+        windows: &[Window],
         current_window_id: Option<u64>,
-        last_focused_window_id: Option<u64>,
     ) -> Result<Vec<Value>, String> {
+        for key in query_info.keys() {
+            if !QUERY_KEYS.contains(&key.as_str()) {
+                return Err(format!("Unknown tab query property: {key}"));
+            }
+        }
+        let last_focused_window_id = windows::last_focused_window_id(windows);
         let active = optional_bool(query_info, "active")?;
         let highlighted = optional_bool(query_info, "highlighted")?;
         let current_window = optional_bool(query_info, "currentWindow")?;
@@ -1144,7 +1331,8 @@ impl TabAccess {
         let pinned = optional_bool(query_info, "pinned")?;
         let audible = optional_bool(query_info, "audible")?;
         let muted = optional_bool(query_info, "muted")?;
-        let discarded = optional_bool(query_info, "discarded")?;
+        let camera = optional_bool(query_info, "camera")?;
+        let microphone = optional_bool(query_info, "microphone")?;
         let title = optional_string(query_info, "title")?;
         if title.is_some_and(|title| title.chars().nth(MAX_TITLE_LENGTH).is_some()) {
             return Err("title is too long".to_owned());
@@ -1178,6 +1366,21 @@ impl TabAccess {
             .map(|urls| MatchPatternSet::parse_tab_query(urls, &self.uuid))
             .transpose()?;
 
+        let window_type = match optional_string(query_info, "windowType")? {
+            None => None,
+            Some(kind @ ("normal" | "popup" | "panel" | "app" | "devtools" | "custom-tab")) => Some(kind),
+            Some(kind) => return Err(format!("{kind} is not a window type")),
+        };
+        if !matches_shared_tab_properties(query_info)? {
+            return Ok(Vec::new());
+        }
+        let matching_windows = window_type.map(|kind| {
+            windows
+                .iter()
+                .filter(|window| windows::type_name(window) == kind)
+                .map(|window| window.id)
+                .collect::<HashSet<_>>()
+        });
         let is_in_current_window = |tab: &Tab| Some(tab.window_id) == current_window_id;
         let is_in_window = |tab: &Tab, id: i64| {
             if id == WINDOW_ID_CURRENT {
@@ -1195,11 +1398,12 @@ impl TabAccess {
                 last_focused_window.is_none_or(|focused| (Some(tab.window_id) == last_focused_window_id) == focused)
             })
             .filter(|tab| window_id.is_none_or(|id| is_in_window(tab, id)))
+            .filter(|tab| matching_windows.as_ref().is_none_or(|ids| ids.contains(&tab.window_id)))
             .filter(|tab| pinned.is_none_or(|pinned| tab.pinned == pinned))
             .filter(|tab| audible.is_none_or(|audible| tab.audible == audible))
             .filter(|tab| muted.is_none_or(|muted| tab.muted == muted))
-            // FIXME: Tell extensions which tabs are discarded.
-            .filter(|_| discarded.is_none_or(|discarded| !discarded))
+            .filter(|tab| camera.is_none_or(|camera| tab.camera == camera))
+            .filter(|tab| microphone.is_none_or(|microphone| tab.microphone == microphone))
             .filter(|tab| index.is_none_or(|index| u64::from(tab.index) == index))
             .filter(|tab| loading.is_none_or(|loading| tab.loading == loading))
             // NB: A tab whose URL and title the extension does not see matches no query for them.
@@ -1214,6 +1418,34 @@ impl TabAccess {
             .map(|tab| self.tab_json(tab))
             .collect())
     }
+}
+
+fn matches_shared_tab_properties(query: &Map<String, Value>) -> Result<bool, String> {
+    let mut matches = optional_bool(query, "autoDiscardable")? != Some(false);
+    // FIXME: Tell extensions which tabs are discarded.
+    for key in ["attention", "discarded", "frozen", "hidden"] {
+        matches &= optional_bool(query, key)? != Some(true);
+    }
+    for key in ["groupId", "splitViewId"] {
+        if let Some(value) = query.get(key).filter(|value| !value.is_null()) {
+            let id = value
+                .as_i64()
+                .filter(|id| *id >= -1)
+                .ok_or_else(|| format!("{key} is not an integer of at least -1"))?;
+            matches &= id == -1;
+        }
+    }
+    matches &= match query.get("screen") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(sharing)) => !sharing,
+        Some(Value::String(kind)) if matches!(kind.as_str(), "Screen" | "Window" | "Application") => false,
+        Some(_) => return Err("screen is not a boolean or a screen sharing type".to_owned()),
+    };
+    matches &= match query.get("cookieStoreId") {
+        Some(Value::String(id)) => id == DEFAULT_STORE_ID,
+        _ => optional_strings(query, "cookieStoreId")?.is_none_or(|ids| ids.contains(&DEFAULT_STORE_ID)),
+    };
+    Ok(matches)
 }
 
 #[cfg(test)]
@@ -1299,6 +1531,27 @@ mod tests {
     }
 
     #[test]
+    fn an_error_names_the_unknown_tab_of_the_request() {
+        let access = access(&["tabs"]);
+        let request = |function: &str, arguments: &str| {
+            access
+                .handle_request(function, arguments, &tabs(), &windows(), None)
+                .unwrap_err()
+        };
+        let unknown = request("get", "[7]");
+        assert_eq!(unknown.message, "Invalid tab ID: 7");
+        assert_eq!(unknown.unknown_tab_ids, [7]);
+        assert_eq!(request("move", "[[1, 9], {\"index\": 0}]").unknown_tab_ids, [9]);
+        // NB: A list names each of its unknown tabs, once, though the message names the first.
+        let unknown = request("remove", "[[8, 1, 9, 8]]");
+        assert_eq!(unknown.message, "Invalid tab ID: 8");
+        assert_eq!(unknown.unknown_tab_ids, [8, 9]);
+        assert_eq!(request("move", "[[9, 1, 8], {\"index\": 0}]").unknown_tab_ids, [9, 8]);
+        // NB: An error of a later request names no tab that an earlier one named.
+        assert!(request("get", "[\"one\"]").unknown_tab_ids.is_empty());
+    }
+
+    #[test]
     fn details_need_the_tabs_permission_or_a_host_permission() {
         let tab = &tabs()[0];
         let without = access(&[]).tab_json(tab);
@@ -1372,6 +1625,99 @@ mod tests {
         assert!(query(&with_tabs, json!({"status": "done"})).is_err());
         assert!(query(&with_tabs, json!({"active": 1})).is_err());
         assert!(query(&with_tabs, json!([])).is_err());
+    }
+
+    #[test]
+    fn every_query_key_given_to_the_binding_is_checked() {
+        let access = access(&[]);
+        for &key in QUERY_KEYS {
+            assert_eq!(ids(&query(&access, json!({(key): null})).unwrap()), [1, 2, 3], "{key}");
+            assert!(query(&access, json!({(key): {}})).is_err(), "{key}");
+        }
+        assert!(query(&access, json!({"openerTabId": 5})).is_err());
+    }
+
+    #[test]
+    fn queries_match_tab_and_window_state() {
+        let mut tabs = tabs();
+        tabs[0].pinned = true;
+        tabs[1].audible = true;
+        tabs[2].muted = true;
+        tabs[0].camera = true;
+        tabs[1].microphone = true;
+        tabs[2].camera = true;
+        tabs[2].microphone = true;
+        let mut windows = windows();
+        windows[1].is_popup = true;
+        let access = access(&["tabs"]);
+        for (filter, expected) in [
+            (json!({"highlighted": false}), vec![2]),
+            (json!({"pinned": true}), vec![1]),
+            (json!({"audible": true}), vec![2]),
+            (json!({"muted": true}), vec![3]),
+            (json!({"camera": true}), vec![1, 3]),
+            (json!({"microphone": true}), vec![2, 3]),
+            (json!({"camera": false, "microphone": true}), vec![2]),
+            (json!({"camera": true, "microphone": false}), vec![1]),
+            (json!({"camera": true, "microphone": true}), vec![3]),
+            (json!({"lastFocusedWindow": false}), vec![3]),
+            (json!({"windowType": "normal"}), vec![1, 2]),
+            (json!({"windowType": "popup"}), vec![3]),
+            (json!({"windowType": "popup", "windowId": 1}), vec![]),
+            (json!({"windowType": "panel"}), vec![]),
+        ] {
+            let result = access
+                .query(filter.as_object().unwrap(), &tabs, &windows, Some(1))
+                .unwrap();
+            assert_eq!(ids(&result), expected, "{filter}");
+        }
+    }
+
+    #[test]
+    fn queries_match_properties_shared_by_all_tabs() {
+        let access = access(&[]);
+        for key in [
+            "attention",
+            "discarded",
+            "frozen",
+            "hidden",
+            "screen",
+            "autoDiscardable",
+        ] {
+            let value = key == "autoDiscardable";
+            assert_eq!(ids(&query(&access, json!({(key): value})).unwrap()), [1, 2, 3], "{key}");
+            assert!(query(&access, json!({(key): !value})).unwrap().is_empty(), "{key}");
+        }
+        for key in ["groupId", "splitViewId"] {
+            assert_eq!(ids(&query(&access, json!({(key): -1})).unwrap()), [1, 2, 3]);
+            assert!(query(&access, json!({(key): 0})).unwrap().is_empty());
+            assert!(query(&access, json!({(key): -2})).is_err());
+            assert!(query(&access, json!({(key): 1.5})).is_err());
+        }
+        for kind in ["Screen", "Window", "Application"] {
+            assert!(query(&access, json!({"screen": kind})).unwrap().is_empty());
+        }
+        for stores in [json!("firefox-default"), json!(["other", "firefox-default"])] {
+            assert_eq!(
+                ids(&query(&access, json!({"cookieStoreId": stores})).unwrap()),
+                [1, 2, 3]
+            );
+        }
+        for stores in [json!("other"), json!(["other"]), json!([])] {
+            assert!(query(&access, json!({"cookieStoreId": stores})).unwrap().is_empty());
+        }
+        for invalid in [
+            json!({"cookieStoreId": ["firefox-default", 1]}),
+            json!({"windowType": "unknown"}),
+            json!({"screen": "screen"}),
+            json!({"hidden": true, "microphone": 1}),
+            json!({"hidden": true, "status": "unknown"}),
+            json!({"hidden": true, "windowId": "x"}),
+            json!({"hidden": true, "index": "x"}),
+            json!({"hidden": true, "url": 1}),
+        ] {
+            assert!(query(&access, invalid.clone()).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -1944,6 +2290,30 @@ mod tests {
         );
         assert!(moves(json!([2]), json!({ "index": -2 })).is_err());
         assert!(moves(json!([2]), json!({ "index": 0, "windowId": 9 })).is_err());
+
+        let (mut tabs, mut windows) = reported_tabs();
+        tabs.push(Tab {
+            id: 6,
+            window_id: 4,
+            incognito: true,
+            ..Tab::default()
+        });
+        windows.push(Window {
+            id: 4,
+            key: Some(40),
+            is_private: true,
+            ..Window::default()
+        });
+        let moves = |ids: Value, properties: Value| access.handle("move", &[ids, properties], &tabs, &windows, None);
+        // NB: A tab never moves between a private and a non-private window.
+        assert_eq!(
+            moves(json!([2, 6]), json!({ "index": 0, "windowId": 4 })),
+            Ok(Action::Result("[]".to_owned()))
+        );
+        assert_eq!(
+            moves(json!([6]), json!({ "index": 0, "windowId": 1 })),
+            Ok(Action::Result("[]".to_owned()))
+        );
     }
 
     #[test]

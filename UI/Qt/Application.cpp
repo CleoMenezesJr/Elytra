@@ -18,6 +18,7 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
+#include <LibURL/ExtensionScheme.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
@@ -29,6 +30,7 @@
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportStore.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/NotificationBackend.h>
@@ -37,6 +39,7 @@
 #include <LibWebView/ReportSubmission.h>
 #include <UI/Qt/BackgroundTabLoader.h>
 #include <UI/Qt/BookmarksPage.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/SystemAppearance.h>
 #if defined(AK_OS_MACOS)
 #    include <AK/AtomicRefCounted.h>
@@ -64,6 +67,7 @@
 #include <UI/Qt/CompositorLayersWindow.h>
 #include <UI/Qt/DownloadsPage.h>
 #include <UI/Qt/EventLoopImplementationQt.h>
+#include <UI/Qt/ExtensionWindow.h>
 #include <UI/Qt/ExternalURLHandler.h>
 #include <UI/Qt/HistoryPage.h>
 #include <UI/Qt/Menu.h>
@@ -76,6 +80,8 @@
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/ExtensionInstall.h>
 #include <UI/Qt/ExtensionPopover.h>
+#include <UI/Qt/ExtensionSidePanel.h>
+#include <UI/Qt/PageHost.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/Theme.h>
@@ -108,7 +114,11 @@
 #endif
 
 #if defined(AK_OS_WINDOWS)
+#    include <LibFileSystem/FileSystem.h>
+#    include <LibIPC/HandleBroker.h>
+#    include <LibWebView/MediaSessionPlatformBackendWindows.h>
 #    include <UI/Qt/DefaultBrowserWindows.h>
+#    include <UI/Qt/SpellCheckerWindows.h>
 #endif
 
 #if !defined(AK_OS_WINDOWS)
@@ -145,7 +155,7 @@
 #    include <QUtiMimeConverter>
 #endif
 
-#if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
+#if defined(AK_OS_MACOS)
 #    include <LibCore/TimeZoneWatcher.h>
 #endif
 
@@ -274,24 +284,16 @@ static void install_orca_scripts()
 #if defined(AK_OS_WINDOWS)
 class NativeWindowsTimeChangeEventFilter : public QAbstractNativeEventFilter {
 public:
-    NativeWindowsTimeChangeEventFilter(Core::TimeZoneWatcher& time_zone_watcher)
-        : m_time_zone_watcher(time_zone_watcher)
-    {
-    }
-
     bool nativeEventFilter(QByteArray const& event_type, void* message, qintptr*) override
     {
-        if (event_type == QByteArrayLiteral("windows_generic_MSG")) {
-            auto msg = static_cast<MSG*>(message);
-            if (msg->message == WM_TIMECHANGE) {
-                m_time_zone_watcher.on_time_zone_changed();
-            }
-        }
+        if (event_type != QByteArrayLiteral("windows_generic_MSG"))
+            return false;
+        if (static_cast<MSG const*>(message)->message != WM_TIMECHANGE)
+            return false;
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_system_time_zone_changed();
         return false;
     }
-
-private:
-    Core::TimeZoneWatcher& m_time_zone_watcher;
 };
 
 // While a window is resized or moved, or a menu or a native dialog is open, Windows runs a message loop of its own. Qt's
@@ -365,6 +367,8 @@ public:
 #if defined(AK_OS_WINDOWS)
         installNativeEventFilter(&m_dispatcher_event_filter);
         installNativeEventFilter(&m_accessibility_request_event_filter);
+        if (!Core::Environment::has("TZ"sv))
+            installNativeEventFilter(&m_time_change_event_filter);
 #endif
 
         // Suppress some warnings that end up flooding the console when Orca is in use. QSpiAccessibleBridge logs both
@@ -391,14 +395,6 @@ public:
 
         auto& application = Application::the();
         auto const event_type = event->type();
-
-#if defined(AK_OS_WINDOWS)
-        static Optional<NativeWindowsTimeChangeEventFilter> time_change_event_filter {};
-        if (auto time_zone_watcher = Application::hub().time_zone_watcher(); !time_change_event_filter.has_value() && time_zone_watcher.has_value()) {
-            time_change_event_filter.emplace(time_zone_watcher.value());
-            installNativeEventFilter(&time_change_event_filter.value());
-        }
-#endif
 
         switch (event_type) {
         case QEvent::FileOpen: {
@@ -479,6 +475,7 @@ public:
 #if defined(AK_OS_WINDOWS)
     NativeWindowsDispatcherEventFilter m_dispatcher_event_filter;
     NativeWindowsAccessibilityRequestEventFilter m_accessibility_request_event_filter;
+    NativeWindowsTimeChangeEventFilter m_time_change_event_filter;
 #endif
 
 #if defined(AK_OS_MACOS)
@@ -519,15 +516,7 @@ public:
 
 Application* Application::s_the = nullptr;
 
-#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-static void refresh_default_browser_when_activated(Qt::ApplicationState state)
-{
-    if (state == Qt::ApplicationActive)
-        Application::hub().default_browser().refresh();
-}
-#endif
-
-ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments, [[maybe_unused]] Optional<ByteString> ladybird_binary_path)
+ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments, Optional<ByteString> ladybird_binary_path)
 {
     auto application = adopt_own(*new Application);
     application->m_command_line = MUST(String::join(' ', arguments.strings));
@@ -538,41 +527,15 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
             application->m_restart_command.arguments.append(argument);
     }
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     WebView::platform_init(move(ladybird_binary_path));
     application->m_arguments_for_qt = arguments;
     application->will_create_event_loop(application->m_arguments_for_qt);
     application->m_event_loop = &Core::EventLoop::initialize_for_current_thread();
     application->did_create_event_loop(*application->m_event_loop);
     TRY(application->connect_to_hub(arguments));
-#else
-    application->m_hub = TRY(Hub::Application::create(arguments, static_cast<Hub::ApplicationHost*>(application.ptr())));
-    if (hub().should_exit_after_profile_coordination())
-        return application;
-    s_browser_has_started = true;
-
-    // Headless mode has no UI to connect to the Hub.
-    if (browser_options().headless_mode.has_value())
-        return application;
-
-    auto transports = TRY(IPC::TransportHandle::create_pair());
-    application->m_connection_from_ui = Hub::ConnectionFromUI::construct(TRY(transports.first.create_transport()));
-    application->m_hub_connection = adopt_ref(*new HubConnection(TRY(transports.second.create_transport())));
-
-    // The Hub reads the platform's preferences from us when it needs them, but open pages only learn of a change once
-    // the Hub sends the preference again.
-    QObject::connect(&SystemAppearance::the(), &SystemAppearance::reduced_motion_changed, [] {
-        hub().platform_motion_preference_changed();
-    });
-    QObject::connect(&SystemAppearance::the(), &SystemAppearance::contrast_changed, [] {
-        hub().platform_contrast_preference_changed();
-    });
-    QObject::connect(qGuiApp, &QGuiApplication::applicationStateChanged, refresh_default_browser_when_activated);
-#endif
     return application;
 }
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
 bool Application::user_wants_to_replace_unresponsive_browser()
 {
     QMessageBox dialog;
@@ -594,7 +557,7 @@ bool Application::user_wants_to_replace_unresponsive_browser()
 
 void Application::create_platform_services()
 {
-#    if defined(LADYBIRD_HAS_TRANSLATOR)
+#if defined(LADYBIRD_HAS_TRANSLATOR)
     m_translator = create_platform_translator();
     // The Hub decides what to offer for each page, so it hears whenever a language's download starts or finishes.
     if (m_translator) {
@@ -603,28 +566,30 @@ void Application::create_platform_services()
                 hub->async_translator_languages_changed();
         };
     }
-#    endif
-#    if defined(AK_OS_MACOS)
+#endif
+#if defined(AK_OS_MACOS)
     m_spell_checker = create_platform_spell_checker();
     m_capture_authorizer = make<CaptureAuthorizerMacOS>();
     m_default_browser = make<DefaultBrowserMacOS>();
-#    elif defined(AK_OS_LINUX)
+#elif defined(AK_OS_LINUX)
     auto desktop_id = ByteString::formatted("{}.desktop", ak_byte_string_from_qstring(QGuiApplication::desktopFileName()));
     m_default_browser = make<DefaultBrowserLinux>(move(desktop_id));
-#    endif
-
+#elif defined(AK_OS_WINDOWS)
+    m_spell_checker = create_platform_spell_checker();
+    m_default_browser = make<DefaultBrowserWindows>();
+#endif
 }
 
 Vector<ByteString> Application::platform_urls_to_open()
 {
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
     // NB: When macOS launches the browser to open a URL or a file, such as a link clicked in another app, the URL is in a
     //     launch Apple event to this process, never in argv. The Hub opens it like a URL from the command line, and
     //     hands it to the browser already running for the profile, if there is one.
     return take_urls_from_launch_apple_events();
-#    else
+#else
     return {};
-#    endif
+#endif
 }
 
 Vector<ByteString> Application::urls_opened_before_browser_started() const
@@ -639,9 +604,9 @@ void Application::did_spawn_hub(Core::Process process)
 
 void Application::did_receive_initial_state(Hub::InitialState& state)
 {
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
     set_profile_application_icon(state.profile_identifier, state.profile_identity, state.profile_is_temporary);
-#    endif
+#endif
 
     initialize_platform_actions({
         .user_agent = move(state.user_agent),
@@ -681,11 +646,11 @@ Vector<WebView::ProcessSnapshot> Application::process_snapshots()
     // NB: The Hub knows the processes that it launched. Only this one can always tell how it is doing itself.
     if (m_ui_process_statistics.processes.is_empty()) {
         auto process_info = make<Core::Platform::ProcessInfo>(Core::System::getpid());
-#    if defined(AK_OS_MACH)
+#if defined(AK_OS_MACH)
         mach_port_t task_name_port = MACH_PORT_NULL;
         VERIFY(task_get_special_port(mach_task_self(), TASK_NAME_PORT, &task_name_port) == KERN_SUCCESS);
         process_info->task_name_port = Core::MachPort::adopt_right(task_name_port, Core::MachPort::PortRight::Send);
-#    endif
+#endif
         m_ui_process_statistics.processes.append(move(process_info));
     }
     if (auto result = Core::Platform::update_process_statistics(m_ui_process_statistics); result.is_error())
@@ -708,22 +673,6 @@ ErrorOr<int> Application::execute()
 {
     return m_event_loop->exec();
 }
-#else
-bool Application::has_translator() const { return WebView::Application::the().translator() != nullptr; }
-Optional<int> Application::exit_status_if_done() const
-{
-    if (!hub().should_exit_after_profile_coordination())
-        return {};
-    if (hub().browser_is_unresponsive()) {
-        // FIXME: Offer to end the unresponsive browser, as is done when the Hub is in its own process.
-        warnln("Ladybird is already running with this profile, but it is not responding");
-        return WebView::BrowserProcess::unresponsive_browser_exit_status;
-    }
-    outln("Opening in existing process");
-    return 0;
-}
-ErrorOr<int> Application::execute() { return hub().execute(); }
-#endif
 
 class Application::ActionSettingsObserver final : public WebView::SettingsObserver {
     AK_ALLOC_WITH_KMALLOC;
@@ -758,6 +707,11 @@ private:
         case WebView::ConfigVariableID::ShowTabPerformanceMonitor:
             m_application.m_show_tab_performance_monitor_action->setChecked(settings.config_variable_as_bool(WebView::ConfigVariableID::ShowTabPerformanceMonitor));
             break;
+#if defined(AK_OS_MACOS)
+        case WebView::ConfigVariableID::IgnorePointerInBackgroundWindows:
+            appkit_background_window_pointer_setting_changed();
+            break;
+#endif
         default:
             break;
         }
@@ -802,10 +756,6 @@ Application::~Application()
         }
 
         // NB: The views go along with the windows that showed them, and their timers need the QApplication.
-#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-        if (m_hub)
-            m_hub->destroy_all_views();
-#endif
         m_media_session_platform_backend = nullptr;
         m_action_settings_observer = nullptr;
         m_application_menu_owner = nullptr;
@@ -818,12 +768,6 @@ Application::~Application()
         if (m_hub_connection)
             m_hub_connection->transport().close();
         m_hub_connection = nullptr;
-#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-        m_connection_from_ui = nullptr;
-        if (m_hub)
-            m_hub->detach_from_host();
-        m_hub = nullptr;
-#endif
         s_the = nullptr;
     };
 
@@ -832,10 +776,10 @@ Application::~Application()
     //     their widgets.
     if (!m_application)
         return;
-    Vector<QPointer<BrowserWindow>> windows;
+    Vector<QPointer<QWidget>> windows;
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
-            windows.append(window);
+        if (is<HubWindow>(widget))
+            windows.append(widget);
     }
     for (auto& window : windows)
         delete window.data();
@@ -916,13 +860,8 @@ void Application::show_process_manager()
 {
     if (!m_process_manager_window) {
         m_process_manager_window = make<ProcessManagerWindow>(ProcessManagerWindow::Source {
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
             .take_snapshots = [this] { return process_snapshots(); },
             .end_process = [](u64 child_id) { return HubConnection::the().terminate_process(child_id); },
-#else
-            .take_snapshots = [] { return WebView::process_snapshots(WebView::Application::process_manager()); },
-            .end_process = [](u64 child_id) { return WebView::end_process(WebView::Application::process_manager(), child_id); },
-#endif
             .favicon_hash = [](WebView::ProcessPageSnapshot const& page) -> Optional<String> {
                 if (auto* view = RemoteView::find(page.view_id))
                     return view->favicon_hash();
@@ -948,32 +887,6 @@ void Application::show_process_manager()
     m_process_manager_window->show();
     m_process_manager_window->raise();
     m_process_manager_window->activateWindow();
-}
-
-void Application::create_platform_actions()
-{
-#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-    auto& hub = WebView::Application::the();
-
-    m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(WebView::Application::settings().serialize_json()));
-    m_profile_is_temporary = WebView::Application::profile().is_temporary();
-    create_session_store(WebView::Application::profile().paths().data, hub.persists_sessions());
-    create_history_store(WebView::Application::profile().paths().data, WebView::Application::browser_options().disable_sql_database == WebView::DisableSQLDatabase::No);
-    m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(WebView::Application::profile().paths().config, "Bookmarks.json"sv).string(), *m_favicon_store));
-
-    if (hub.devtools_enabled())
-        m_devtools_port = WebView::Application::browser_options().devtools_port;
-    m_gpu_painting_enabled = hub.compositor_gpu_painting_enabled();
-    RemoteDownloads::the().set_downloads(Hub::ConnectionFromUI::downloads());
-
-    initialize_platform_actions({
-        .user_agent = hub.user_agent_string(),
-        .navigator_compatibility_mode = hub.navigator_compatibility_mode(),
-        .scripting_enabled = hub.scripting_enabled(),
-        .blocks_pop_ups = hub.blocks_pop_ups(),
-        .devtools_enabled = hub.devtools_enabled(),
-    });
-#endif
 }
 
 void Application::initialize_platform_actions(PageOptions const& options)
@@ -1025,15 +938,6 @@ void Application::initialize_platform_actions(PageOptions const& options)
         qapplication.create_dock_menu();
 #endif
     }
-}
-
-OwnPtr<WebView::DefaultBrowser> Application::create_default_browser()
-{
-#if defined(AK_OS_WINDOWS)
-    return make<DefaultBrowserWindows>();
-#else
-    return {};
-#endif
 }
 
 void Application::will_create_event_loop(Main::Arguments& arguments)
@@ -1167,7 +1071,16 @@ Vector<String> Application::platform_preferred_languages() const
 Optional<Gfx::GpuDeviceIdentity> Application::platform_presentation_gpu_device() const
 {
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    return WebContentView::presentation_gpu_device();
+    return PageHost::presentation_gpu_device();
+#else
+    return {};
+#endif
+}
+
+Optional<Gfx::DrmRenderNode> Application::platform_presentation_render_node() const
+{
+#ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
+    return PageHost::presentation_render_node();
 #else
     return {};
 #endif
@@ -1176,7 +1089,7 @@ Optional<Gfx::GpuDeviceIdentity> Application::platform_presentation_gpu_device()
 Vector<u64> Application::platform_presentation_drm_format_modifiers() const
 {
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    return WebContentView::presentation_drm_format_modifiers();
+    return PageHost::presentation_drm_format_modifiers();
 #else
     return {};
 #endif
@@ -1227,6 +1140,20 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
     return *window;
 }
 
+static void show_in_front(HubWindow& window, WindowConfiguration const& configuration)
+{
+    auto& widget = window.widget();
+    close_popups_of_other_windows(widget);
+
+    if (configuration.maximized == true)
+        widget.showMaximized();
+    else
+        widget.show();
+
+    widget.activateWindow();
+    widget.raise();
+}
+
 void Application::present_window(BrowserWindow& window, WindowConfiguration const& configuration, ShowWindow show_window)
 {
     set_active_window(window);
@@ -1237,17 +1164,20 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
 
     window.set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
     if (show_window == ShowWindow::Yes) {
-        if (configuration.maximized == true)
-            window.showMaximized();
-        else
-            window.show();
-
-        window.activateWindow();
-        window.raise();
+        show_in_front(window, configuration);
 
         if (m_openssl_mismatch_awaiting_window.has_value())
             show_openssl_mismatch_card(window);
     }
+}
+
+ExtensionWindow& Application::open_extension_window(URL::URL const& url, String const& extension_name, WindowConfiguration const& configuration)
+{
+    auto* window = new ExtensionWindow(qstring_from_ak_string(extension_name), url);
+    window->set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
+    show_in_front(*window, configuration);
+    window->view().load_from_user_input(url);
+    return *window;
 }
 
 void Application::quit_for_signal()
@@ -1528,17 +1458,17 @@ void Application::focus_location_editor()
         tab->focus_location_editor();
 }
 
-void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
+Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
 {
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
     auto& session = target_window ? target_window->session() : session_store(WebView::IsPrivate::No);
     auto closed_unit = unit_id.has_value() ? session.take_closed_unit(*unit_id) : session.take_most_recently_closed();
     if (closed_unit.is_error()) {
         dbgln("Unable to reopen the most recently closed session unit: {}", closed_unit.error());
-        return;
+        return nullptr;
     }
     if (!closed_unit.value().has_value())
-        return;
+        return nullptr;
 
     auto unit = closed_unit.value().release_value();
 
@@ -1597,6 +1527,9 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
     }
 
     update_reopen_recently_closed_actions();
+    if (auto* hub = HubConnection::the_if_connected(); hub && is_private == WebView::IsPrivate::No)
+        hub->async_closed_tabs_changed();
+    return tab_to_activate;
 }
 
 void Application::crash_reports_changed()
@@ -1637,6 +1570,19 @@ static Vector<BrowserWindow*> visible_browser_windows_active_first(BrowserWindow
     return windows;
 }
 
+// The windows that a quit asks and closes. The browser window that the user looked at last is asked first.
+static Vector<HubWindow*> windows_to_quit(BrowserWindow* active_window)
+{
+    Vector<HubWindow*> windows;
+    for (auto* window : visible_browser_windows_active_first(active_window))
+        windows.append(window);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<ExtensionWindow>(widget); window && window->isVisible())
+            windows.append(window);
+    }
+    return windows;
+}
+
 void Application::quit()
 {
     // A quit is already asking the pages, so a repeated one does nothing.
@@ -1649,20 +1595,19 @@ void Application::quit()
     m_quit_in_progress = true;
     m_windows_awaiting_quit_preflight.clear();
 
-    // The window the user is looking at gets asked first.
-    for (auto* window : visible_browser_windows_active_first(m_active_window))
-        m_windows_awaiting_quit_preflight.append(window);
+    for (auto* window : windows_to_quit(m_active_window))
+        m_windows_awaiting_quit_preflight.append(&window->widget());
     ask_next_window_to_close_for_quit();
 }
 
 void Application::ask_next_window_to_close_for_quit()
 {
     while (!m_windows_awaiting_quit_preflight.is_empty()) {
-        auto window = m_windows_awaiting_quit_preflight.take_first();
-        if (!window)
+        auto widget = m_windows_awaiting_quit_preflight.take_first();
+        if (!widget)
             continue;
 
-        window->request_close_preflight([this](bool approved) {
+        as<HubWindow>(*widget).request_close_preflight([this](bool approved) {
             if (approved)
                 ask_next_window_to_close_for_quit();
             else
@@ -1680,9 +1625,9 @@ void Application::ask_next_window_to_close_for_quit()
 
 bool Application::ask_windows_yet_to_agree_to_quit()
 {
-    for (auto* window : visible_browser_windows_active_first(m_active_window)) {
+    for (auto* window : windows_to_quit(m_active_window)) {
         if (!window->is_window_close_approved())
-            m_windows_awaiting_quit_preflight.append(window);
+            m_windows_awaiting_quit_preflight.append(&window->widget());
     }
     if (m_windows_awaiting_quit_preflight.is_empty())
         return false;
@@ -1714,9 +1659,9 @@ void Application::finish_quit()
     session_store(WebView::IsPrivate::No).application_quitting();
 
     // Each window's pages agreed, so it closes at once; the active window goes last, so no close activates another.
-    auto windows = visible_browser_windows_active_first(m_active_window);
+    auto windows = windows_to_quit(m_active_window);
     for (auto* window : windows.in_reverse())
-        window->close();
+        window->widget().close();
 
     QApplication::quit();
 }
@@ -1732,7 +1677,7 @@ void Application::cancel_quit()
 
     // The windows whose pages already agreed go back to needing their own close check.
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
+        if (auto* window = as_if<HubWindow>(widget))
             window->cancel_window_close_preflight();
     }
 
@@ -1824,24 +1769,38 @@ static BrowserWindow* window_for_view(RemoteView const& view)
     return nullptr;
 }
 
-// The window that reported to the Hub with the key, which is never a private one.
-static BrowserWindow* window_with_hub_key(u64 key)
+// The window that reported to the Hub with the key.
+HubWindow* Application::window_with_hub_key(u64 key)
 {
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget); window && window->hub_window_key() == key && window->is_private() == WebView::IsPrivate::No)
+        if (auto* window = as_if<HubWindow>(widget); window && window->hub_window_key() == key)
             return window;
     }
     return nullptr;
 }
 
-// The tab that shows the view, with its window, if a window that is not private has it.
+static ExtensionWindow* extension_window_with_view(u64 view_id)
+{
+    auto* view = RemoteView::find(view_id);
+    return view ? ExtensionWindow::find(*view) : nullptr;
+}
+
+// The tab that shows the view, with its window, if a window has it.
 static Tab* tab_with_view(u64 view_id, BrowserWindow*& window)
 {
     auto* view = RemoteView::find(view_id);
     window = view ? window_for_view(*view) : nullptr;
-    if (!window || window->is_private() == WebView::IsPrivate::Yes)
-        return nullptr;
-    return window->tab_for_view(*view);
+    return window ? window->tab_for_view(*view) : nullptr;
+}
+
+// NB: The Hub asks for no move between a private and a non-private window. This refuses one anyway, as a drag does.
+static Optional<String> private_move_error(BrowserWindow const& window, WebView::IsPrivate target_is_private)
+{
+    if (window.is_private() == target_is_private)
+        return {};
+    if (target_is_private == WebView::IsPrivate::Yes)
+        return "Cannot move non-private tabs to private window"_string;
+    return "Cannot move private tabs to non-private window"_string;
 }
 
 static Optional<String> move_tabs_for_extension(Vector<WebView::TabMove> const& moves)
@@ -1850,13 +1809,18 @@ static Optional<String> move_tabs_for_extension(Vector<WebView::TabMove> const& 
     //     nothing.
     for (auto const& tab_move : moves) {
         BrowserWindow* window = nullptr;
-        if (!tab_with_view(tab_move.view_id, window) || !window_with_hub_key(tab_move.window_key))
+        if (extension_window_with_view(tab_move.view_id) || is<ExtensionWindow>(Application::window_with_hub_key(tab_move.window_key)))
+            return "Tabs can only be moved to and from normal windows"_string;
+        auto* target = as_if<BrowserWindow>(Application::window_with_hub_key(tab_move.window_key));
+        if (!tab_with_view(tab_move.view_id, window) || !target)
             return "The tab or the window is gone"_string;
+        if (auto error = private_move_error(*window, target->is_private()); error.has_value())
+            return error;
     }
     for (auto const& tab_move : moves) {
         BrowserWindow* window = nullptr;
         auto* tab = tab_with_view(tab_move.view_id, window);
-        auto* target = window_with_hub_key(tab_move.window_key);
+        auto* target = as_if<BrowserWindow>(Application::window_with_hub_key(tab_move.window_key));
         if (!tab || !target)
             continue;
         auto index = static_cast<int>(min(tab_move.index, static_cast<u32>(NumericLimits<int>::max())));
@@ -1872,7 +1836,7 @@ static Optional<String> move_tabs_for_extension(Vector<WebView::TabMove> const& 
 
 // NB: The bounds are those of the frame, as the window reports them, and the geometry is that of the inside. A bound that
 //     the request does not give stays as it is.
-static void set_window_frame(BrowserWindow& window, WebView::WindowRequest const& request)
+static void set_window_frame(QWidget& window, WebView::WindowRequest const& request)
 {
     auto frame = window.frameGeometry();
     auto inside = window.geometry();
@@ -1883,11 +1847,11 @@ static void set_window_frame(BrowserWindow& window, WebView::WindowRequest const
     window.setGeometry(left, top, max(width, 1), max(height, 1));
 }
 
-static void set_window_state(BrowserWindow& window, WebView::WindowState state)
+static void set_window_state(QWidget& window, WebView::WindowState state)
 {
     // NB: A page in full screen leaves it first, as that gives the window back the state it had before the page.
-    if (window.fullscreen_mode().is_api_fullscreen())
-        window.fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::UI);
+    if (auto* browser_window = as_if<BrowserWindow>(window); browser_window && browser_window->fullscreen_mode().is_api_fullscreen())
+        browser_window->fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::UI);
     switch (state) {
     case WebView::WindowState::Normal:
         window.showNormal();
@@ -1912,6 +1876,18 @@ static Optional<Web::DevicePixels> device_pixels(Optional<i32> value)
 void Application::do_window_request(WebView::WindowRequest const& request, Function<void(Optional<String> error, Optional<u64> window_key)> on_done)
 {
     using Kind = WebView::WindowRequest::Kind;
+
+    if (request.view_id.has_value() && extension_window_with_view(*request.view_id)) {
+        // The window always shows its only tab.
+        if (request.kind == Kind::ActivateTab)
+            on_done({}, {});
+        else if (request.kind == Kind::SetTabPinned)
+            on_done("The tab of a popup window cannot be pinned"_string, {});
+        else
+            on_done("Tabs can only be moved to and from normal windows"_string, {});
+        return;
+    }
+
     BrowserWindow* window = nullptr;
     auto* tab = request.view_id.has_value() ? tab_with_view(*request.view_id, window) : nullptr;
     if (request.view_id.has_value() && !tab) {
@@ -1932,6 +1908,7 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
         on_done({}, {});
         return;
     }
+
     if (request.kind == Kind::OpenWindow) {
         // NB: What the request does not give is as for a window that the user opens.
         auto configuration = configuration_for_new_window();
@@ -1947,35 +1924,59 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
         auto urls = request.urls;
         if (!tab && urls.is_empty())
             urls.append(Application::settings().new_tab_page_url());
-        auto& new_window = this->new_window(tab ? Vector<URL::URL> {} : urls, configuration, is_popup, WebView::IsPrivate::No, {}, ShowWindow::Yes, {}, [&](BrowserWindow& new_window) {
-            if (tab)
-                window->move_tab_to_window(window->tab_index(tab), new_window, 0);
+        auto arrange = [&](QWidget& new_window) {
             if (has_bounds)
                 set_window_frame(new_window, request);
             if (request.state.has_value())
                 set_window_state(new_window, *request.state);
+        };
+
+        // A page of an extension has controls of its own, while the user needs the address of a website. The new tab page
+        // does not count, as the user may have set it to a page of another extension.
+        if (request.is_popup && !request.is_private && !tab && request.urls.size() == 1 && URL::is_extension_scheme(request.urls.first().scheme())) {
+            auto& new_window = open_extension_window(request.urls.first(), request.extension_name, configuration);
+            arrange(new_window);
+            new_window.start_reporting_to_hub();
+            on_done({}, new_window.hub_window_key());
+            return;
+        }
+
+        auto is_private = request.is_private ? WebView::IsPrivate::Yes : WebView::IsPrivate::No;
+        if (tab) {
+            if (auto error = private_move_error(*window, is_private); error.has_value()) {
+                on_done(move(error), {});
+                return;
+            }
+        }
+        auto& new_window = this->new_window(tab ? Vector<URL::URL> {} : urls, configuration, is_popup, is_private, {}, ShowWindow::Yes, {}, [&](BrowserWindow& new_window) {
+            if (tab)
+                window->move_tab_to_window(window->tab_index(tab), new_window, 0);
+            arrange(new_window);
         });
+
         on_done({}, new_window.hub_window_key());
         return;
     }
+
     auto* target = window_with_hub_key(request.window_key);
     if (!target) {
         on_done("The window is gone"_string, {});
         return;
     }
+    auto& widget = target->widget();
     if (request.kind == Kind::ChangeWindow) {
         if (request.state.has_value())
-            set_window_state(*target, *request.state);
+            set_window_state(widget, *request.state);
         // NB: A bound that the request does not give stays as it is. The Hub takes bounds only with the normal state.
         if (request.left.has_value() || request.top.has_value() || request.width.has_value() || request.height.has_value()) {
-            if (!request.state.has_value() && (target->isMaximized() || target->isFullScreen() || target->isMinimized()))
-                target->showNormal();
-            set_window_frame(*target, request);
+            if (!request.state.has_value() && (widget.isMaximized() || widget.isFullScreen() || widget.isMinimized()))
+                widget.showNormal();
+            set_window_frame(widget, request);
         }
         if (request.focused == true)
             target->bring_to_front();
         if (request.draw_attention)
-            QApplication::alert(target);
+            QApplication::alert(&widget);
         on_done({}, {});
         return;
     }
@@ -1984,33 +1985,43 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
         on_done("The window was not closed"_string, {});
         return;
     }
-    target->request_close_preflight([target = QPointer { target }, on_done = move(on_done)](bool approved) mutable {
-        if (approved && target)
-            target->close();
+    target->request_close_preflight([widget = QPointer { &widget }, on_done = move(on_done)](bool approved) mutable {
+        if (approved && widget)
+            widget->close();
         on_done(approved ? Optional<String> {} : "The window was not closed"_string, {});
     });
 }
 
 OwnPtr<WebView::MediaSessionPlatformBackend> Application::create_media_session_platform_backend()
 {
+    OwnPtr<WebView::MediaSessionPlatformBackend> backend;
 #if defined(AK_OS_MACOS)
-    auto backend = make<WebView::MediaSessionPlatformBackendMacOS>();
+    backend = make<WebView::MediaSessionPlatformBackendMacOS>();
+#elif defined(AK_OS_WINDOWS)
+    auto windows_backend = WebView::MediaSessionPlatformBackendWindows::create();
+    if (windows_backend.is_error()) {
+        warnln("Unable to publish media sessions to the system media controls: {}", windows_backend.error());
+        return {};
+    }
+    backend = windows_backend.release_value();
+#endif
+    if (!backend)
+        return {};
     backend->on_action = [](Web::Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek) {
         if (auto* hub = HubConnection::the_if_connected())
             hub->async_media_session_action(action, seek_offset, seek_time, fast_seek);
     };
     return backend;
-#else
-    return {};
-#endif
 }
 
 WebView::MediaSessionPlatformBackend* Application::media_session_platform_backend()
 {
     if (browser_options().headless_mode.has_value())
         return nullptr;
-    if (!m_media_session_platform_backend)
+    if (!m_media_session_platform_backend && !m_media_session_platform_backend_is_unavailable) {
         m_media_session_platform_backend = create_media_session_platform_backend();
+        m_media_session_platform_backend_is_unavailable = !m_media_session_platform_backend;
+    }
     return m_media_session_platform_backend.ptr();
 }
 
@@ -2030,11 +2041,8 @@ void Application::focus_view_from_notification(u64 view_id)
     auto* view = RemoteView::find(view_id);
     if (!view)
         return;
-    auto* window = window_for_view(*view);
-    if (!window)
-        return;
-    window->activate_tab(window->tab_index(window->tab_for_view(*view)));
-    window->bring_to_front();
+    if (view->on_activate_tab_and_window)
+        view->on_activate_tab_and_window();
 }
 
 void Application::open_url_in_new_tab_from_notification(URL::URL const& url, Optional<u64> view_id, WebView::IsPrivate is_private)
@@ -2369,8 +2377,6 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
 #endif
 
 #if defined(AK_OS_LINUX)
-// The system replaces the files of a package that it updates while Ladybird runs from the ones that it started with. The
-// processes that Ladybird starts from then on would be of the new version, so the user is asked to restart it.
 void Application::watch_for_replaced_installation()
 {
     if (!WebView::install_method_traits(WebView::describe_current_system().install_method).is_native_package)
@@ -2532,6 +2538,9 @@ ErrorOr<void> Application::RestartCommand::run()
             usleep(10'000);
         }
 #else
+        static constexpr DWORD milliseconds_for_hub_to_end = 10'000;
+        if (WaitForSingleObject(hub->handle().native(), milliseconds_for_hub_to_end) == WAIT_TIMEOUT)
+            (void)hub->terminate(Core::Process::TerminationMode::Forceful);
         TRY(hub->wait_for_termination());
 #endif
     }
@@ -2929,12 +2938,16 @@ void Application::update_cpu_painting_bars() const
 void Application::on_recently_closed_entries_changed() const
 {
     update_reopen_recently_closed_actions();
+    // NB: Only the closed tabs outside private windows are told of, as only those are given to extensions.
+    // NB: The Hub may be gone by the time a window or tab closes during shutdown.
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_closed_tabs_changed();
 }
 
 void Application::view_state_did_change(RemoteView& view) const
 {
     // NB: The application actions follow the active view only, and background tabs change state often.
-    if (auto* tab = active_tab(); tab && tab->is_loaded() && &tab->view() == &view)
+    if (active_view() == &view)
         update_actions_for_active_view();
 }
 
@@ -2942,13 +2955,65 @@ void Application::extension_actions_changed(Vector<Hub::ExtensionAction> actions
 {
     set_extension_actions(move(actions), has_loaded_extensions);
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
+        if (auto* window = as_if<BrowserWindow>(widget)) {
             window->toolbar().update_extensions_button();
+            window->update_extension_side_panel_header();
+        }
     }
 }
 
-// The popup shows in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
-// moved on before it opened, so it closes.
+static ExtensionSidePanel* extension_side_panel(u64 view_id)
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget)) {
+            if (auto* panel = window->extension_side_panel(view_id))
+                return panel;
+        }
+    }
+    return nullptr;
+}
+
+bool Application::open_extension_sidebar(u64 view_id, u64 window_key, String extension_id)
+{
+    auto* window = as_if<BrowserWindow>(window_with_hub_key(window_key));
+    if (!window)
+        return false;
+    window->open_extension_side_panel(view_id, move(extension_id));
+    return true;
+}
+
+void Application::set_extension_sidebar_visible(u64 view_id, bool visible)
+{
+    if (auto* panel = extension_side_panel(view_id))
+        panel->browser_window().set_extension_side_panel_visible(*panel, visible);
+}
+
+void Application::close_extension_sidebar(u64 view_id)
+{
+    if (auto* panel = extension_side_panel(view_id))
+        panel->browser_window().close_extension_side_panel(*panel);
+}
+
+Optional<u64> Application::reopen_closed_tab_for_extension(SessionWindowId closed_tab_id)
+{
+    // NB: As in other browsers, the tab opens in the window it was closed from, or else in the active window.
+    auto* window = non_private_window_if_any();
+    if (auto* active_window = active_window_if_any(); active_window && active_window->is_private() == WebView::IsPrivate::No)
+        window = active_window;
+    auto* tab = reopen_recently_closed_tab(window, closed_tab_id, ReopenClosedWindow::InNewWindow);
+    if (!tab)
+        return {};
+    return tab->view().view_id();
+}
+
+void Application::page_host_set_remote_layer(u64 page_host_id, Compositing::RemoteLayerHostHandle host_handle)
+{
+    if (auto* page_host = PageHost::find(page_host_id))
+        page_host->did_set_remote_layer(host_handle);
+}
+
+// The popup opens in the window of the tab that it is part of, while that window shows the tab. Otherwise, the user has
+// moved on before it opened, so it closes. It stays hidden until its page is ready to be seen.
 bool Application::show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize size)
 {
     auto* owner_view = RemoteView::find(owner_view_id);
@@ -2963,7 +3028,7 @@ bool Application::show_extension_popup(u64 view_id, u64 owner_view_id, String co
         if (action.extension_id == extension_id)
             extension_name = qstring_from_ak_string(action.display_name);
     }
-    window->toolbar().show_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
+    window->toolbar().open_extension_popup(*owner_view, view_id, extension_id, extension_name, size);
     return true;
 }
 
@@ -2973,15 +3038,31 @@ void Application::resize_extension_popup(u64 view_id, Gfx::IntSize size)
         popover->set_page_size(size);
 }
 
+void Application::extension_popup_ready_to_show(u64 view_id)
+{
+    if (auto* popover = ExtensionPopover::find(view_id); popover && popover->on_ready_to_show)
+        popover->on_ready_to_show();
+}
+
 void Application::close_extension_popup(u64 view_id)
 {
     if (auto* popover = ExtensionPopover::find(view_id))
-        popover->close();
+        popover->dismiss();
 }
 
 void Application::show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt)
 {
     Ladybird::show_extension_install_prompt(prompt);
+}
+
+void Application::show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const& prompt)
+{
+    Ladybird::show_extension_permission_prompt(prompt);
+}
+
+void Application::close_extension_permission_prompt(u64 request_id)
+{
+    Ladybird::close_extension_permission_prompt(request_id);
 }
 
 void Application::show_extension_notice(String const& title, String const& text)

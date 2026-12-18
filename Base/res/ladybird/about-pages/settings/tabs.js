@@ -7,6 +7,7 @@ const showSidebarButtonGroup = document.querySelector("#show-sidebar-button-grou
 const showBookmarksBar = document.querySelector("#show-bookmarks-bar");
 const discardHiddenTabsAfter = document.querySelector("#discard-hidden-tabs-after");
 const tabProcesses = document.querySelector("#tab-processes");
+const keepSpareWebContentProcess = document.querySelector("#keep-spare-web-content-process");
 
 let TAB_SETTINGS = {};
 let SUPPORTS_HORIZONTAL_TAB_MIN_WIDTH = true;
@@ -61,6 +62,7 @@ const loadSettings = settings => {
     }
     discardHiddenTabsAfter.value = discardMinutes;
     tabProcesses.value = TAB_SETTINGS.tabProcesses || "perOrigin";
+    keepSpareWebContentProcess.checked = TAB_SETTINGS.keepSpareWebContentProcess ?? false;
     updateVerticalTabsDependentSettings();
 };
 
@@ -100,6 +102,11 @@ discardHiddenTabsAfter.addEventListener("change", () => {
 
 tabProcesses.addEventListener("change", () => {
     TAB_SETTINGS.tabProcesses = tabProcesses.value;
+    saveTabSettings();
+});
+
+keepSpareWebContentProcess.addEventListener("change", () => {
+    TAB_SETTINGS.keepSpareWebContentProcess = keepSpareWebContentProcess.checked;
     saveTabSettings();
 });
 

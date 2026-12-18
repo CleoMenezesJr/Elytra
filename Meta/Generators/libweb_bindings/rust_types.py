@@ -306,9 +306,9 @@ def cpp_defines_rust_attribute(attribute) -> bool:
     with the functions that rust_attribute_function() names: an unforgeable one, which every object of the interface
     has, without calling into Rust for each, and a [DirectGetter] one whose steps are C++, whose getter the engine
     skips by reading the C++ object at an offset that only C++ knows."""
-    return "LegacyUnforgeable" in attribute.extended_attributes or (
-        "DirectGetter" in attribute.extended_attributes and has_cpp_steps(attribute)
-    )
+    if "DirectGetter" in attribute.extended_attributes:
+        return has_cpp_steps(attribute)
+    return "LegacyUnforgeable" in attribute.extended_attributes
 
 
 def rust_attribute_function(interface: Interface, attribute, kind: str) -> str:
@@ -406,12 +406,6 @@ def cpp_ancestor(interface: Interface, context: GenerationContext) -> Optional[I
     return ancestor
 
 
-# The interfaces implemented in C++, other than those of nodes, ranges and event targets, whose Rust bindings hold the
-# nodes they receive and return as DomNode handles, see dom_node_handles(): the maps and collections of nodes, and the
-# internals of an element.
-NODE_HANDLE_INTERFACES = {"ElementInternals", "HTMLCollection", "NamedNodeMap"}
-
-
 def holds_dom_node_handles(interface: Interface, context: GenerationContext) -> bool:
     """Whether the Rust bindings of the members of an interface implemented in C++ hold the nodes they receive and
     return as DomNode handles, and its ranges as DomRange handles, see dom_node_handles()."""
@@ -420,7 +414,6 @@ def holds_dom_node_handles(interface: Interface, context: GenerationContext) -> 
         or range_interface_name(interface, context) is not None
         or interface.name == "EventTarget"
         or global_scope_event_target_flag(interface) is not None
-        or interface.name in NODE_HANDLE_INTERFACES
     )
 
 
@@ -869,7 +862,13 @@ def idl_type_name(idl_type: IDLType, what: str, context: Optional[GenerationCont
 def member_types_of_interface(interface: Interface) -> List[IDLType]:
     """The types that the attributes, operations and constructors of an interface or a mixin name."""
     types = [attribute.type for attribute in interface.regular_attributes + interface.static_attributes]
-    for operation in interface.regular_operations + interface.static_operations:
+    # NB: A getter with an identifier is an operation as well.
+    getters = [
+        getter
+        for getter in (interface.indexed_property_getter, interface.named_property_getter)
+        if getter is not None and getter.name
+    ]
+    for operation in interface.regular_operations + interface.static_operations + getters:
         types.append(operation.return_type)
         types.extend(parameter.type for parameter in operation.parameters)
     for constructor in interface.constructors:

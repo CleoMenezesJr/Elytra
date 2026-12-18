@@ -47,6 +47,12 @@ public:
         return HeadlessWebView::system_theme();
     }
 
+    // NB: The page reads the clipboard of the browser, which its writes reach too, rather than a copy in this view.
+    virtual void read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> on_read) const override
+    {
+        Application::the().read_clipboard_item(move(on_read));
+    }
+
 private:
     explicit BackgroundPageView(Core::AnonymousBuffer theme)
         : HeadlessWebView(move(theme), { 800, 600 })
@@ -75,6 +81,11 @@ ExtensionBackgroundPage::ExtensionBackgroundPage(Extension& extension, bool fire
 ExtensionBackgroundPage::~ExtensionBackgroundPage()
 {
     did_stop_for_good("The extension unloaded"_string);
+}
+
+bool ExtensionBackgroundPage::is_shown_in(ViewImplementation const& view) const
+{
+    return m_view && m_view.ptr() == &view;
 }
 
 void ExtensionBackgroundPage::browser_system_theme_did_change()

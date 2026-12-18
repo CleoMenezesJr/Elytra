@@ -8,10 +8,12 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/HistoryStore.h>
 #include <UI/Qt/ApplicationCore.h>
 #include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/HistoryPage.h>
+#include <UI/Qt/HubConnection.h>
 
 #include <algorithm>
 
@@ -124,7 +126,11 @@ void HistoryPage::remove_history_entry(JsonValue const& data)
 
     // NB: What was typed to reach a bookmarked page stays, so the omnibox keeps offering it.
     auto remove_engagements = ApplicationCore::bookmark_store().is_bookmarked(*parsed_url) ? WebView::RemoveHistoryEntryEngagements::No : WebView::RemoveHistoryEntryEngagements::Yes;
-    ApplicationCore::history_store().remove_entry_for_url(*parsed_url, remove_engagements);
+    auto& history = ApplicationCore::history_store();
+    auto entry = history.entry_for_url(*parsed_url);
+    history.remove_entry_for_url(*parsed_url, remove_engagements);
+    if (entry.has_value())
+        HubConnection::the().async_history_pages_removed(false, Vector<String> { entry->url });
 }
 
 void HistoryPage::forget_history_site(JsonValue const& data)
@@ -140,7 +146,13 @@ void HistoryPage::forget_history_site(JsonValue const& data)
     if (!parsed_url.has_value())
         return;
 
-    ApplicationCore::history_store().remove_entries_for_same_site(*parsed_url);
+    auto removed_urls = ApplicationCore::history_store().remove_entries_for_same_site(*parsed_url);
+    if (removed_urls.is_empty())
+        return;
+    if (removed_urls.size() > WebView::ExtensionPlaces::max_removed_history_urls)
+        HubConnection::the().async_history_pages_removed(true, {});
+    else
+        HubConnection::the().async_history_pages_removed(false, removed_urls);
 }
 
 }

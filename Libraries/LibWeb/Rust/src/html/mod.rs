@@ -6,6 +6,7 @@
 
 //! The steps of HTML elements that Rust runs, see dom/element_steps.rs.
 
+pub(crate) mod accessibility_tree;
 pub(crate) mod accessible_name;
 pub(crate) mod all_collection;
 pub(crate) mod aria_role;
@@ -36,6 +37,7 @@ pub mod drag_and_drop;
 pub(crate) mod field_set;
 pub(crate) mod focus;
 pub(crate) mod form;
+pub(crate) mod form_associated_custom_element;
 pub(crate) mod form_controls;
 pub(crate) mod form_owner;
 pub(crate) mod form_submission;
@@ -46,6 +48,7 @@ pub(crate) mod html_element;
 pub(crate) mod hyperlink;
 pub mod image;
 pub mod image_provider;
+pub(crate) mod inertness;
 pub(crate) mod inner_text;
 pub(crate) mod input;
 pub(crate) mod input_activation;
@@ -80,13 +83,14 @@ pub(crate) mod radio_node_list;
 pub(crate) mod reflected_token_lists;
 pub mod sanitizer_configuration;
 pub(crate) mod script;
-pub(crate) mod scroll_into_view;
+pub mod scroll_into_view;
 pub(crate) mod select;
 pub(crate) mod select_rendering;
 pub(crate) mod selected_content;
 pub(crate) mod source;
 pub mod source_set;
 pub(crate) mod speculative_html_parser;
+pub mod style_element;
 pub(crate) mod summary;
 pub(crate) mod table;
 pub(crate) mod template;

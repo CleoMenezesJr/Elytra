@@ -37,6 +37,7 @@ use crate::domurl::url::parse_url;
 use crate::fetch::fetching::{
     BodyIntent, FetchAlgorithms, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, UseParallelQueue, fetch,
 };
+use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::mime::legacy_extract_an_encoding;
 use crate::fetch::infrastructure::http::requests::{CppRequest, Destination, InitiatorType, ParserMetadata};
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
@@ -60,6 +61,7 @@ use crate::html::scripts::{
     create_a_javascript_module_script, create_a_javascript_module_script_from_compilation, create_a_json_module_script,
     create_a_text_module_script, create_a_webassembly_module_script,
 };
+use crate::html::worklet::AddModule;
 
 unsafe extern "C" {
     /// The settings object of the HTML::Script.
@@ -67,6 +69,9 @@ unsafe extern "C" {
 
     /// Runs the steps, an HTML::OnFetchScriptComplete, given the HTML::Script, or null.
     fn web_html_run_on_fetch_script_complete(on_complete: *mut c_void, script: *mut c_void);
+
+    /// Whether the scripts of the document of the settings object fail when their fetch is stopped.
+    fn web_html_settings_object_fails_stopped_script_fetches(settings_object: *mut c_void) -> bool;
 
     /// Runs an HTML::PerformTheFetchHook. The last cell is that of a ProcessResponseConsumeBodySteps.
     fn web_html_run_perform_fetch(
@@ -126,7 +131,7 @@ pub(crate) fn base_url_of_script(script: NonNull<c_void>) -> Option<Url> {
 }
 
 /// onComplete of the script fetching algorithms.
-#[derive(Trace)]
+#[derive(Clone, Trace)]
 pub(crate) enum OnFetchScriptComplete {
     /// An HTML::OnFetchScriptComplete.
     Cpp(CppCell),
@@ -134,6 +139,7 @@ pub(crate) enum OnFetchScriptComplete {
     FetchDescendantsAndLink(Gc<EmbedderCell<FetchDescendantsAndLink>>),
     Modulepreload(Gc<EmbedderCell<Modulepreload>>),
     FireEventAtLink(LinkFetch),
+    AddModule(Gc<EmbedderCell<AddModule>>),
     EmptyAlgorithm,
 }
 
@@ -153,6 +159,7 @@ impl OnFetchScriptComplete {
             Self::FetchDescendantsAndLink(steps) => steps.run(vm, script),
             Self::Modulepreload(steps) => steps.run(vm, script),
             Self::FireEventAtLink(fetch) => fetch.modulepreload_complete(script),
+            Self::AddModule(steps) => AddModule::run(*steps, vm, script),
             Self::EmptyAlgorithm => {}
         }
     }
@@ -165,7 +172,7 @@ pub(crate) struct FetchDescendantsAndLink {
     #[gc(untraced)]
     destination: Destination,
     perform_fetch: Option<CppCell>,
-    on_complete: CppCell,
+    on_complete: OnFetchScriptComplete,
 }
 
 static FETCH_DESCENDANTS_AND_LINK_CLASS: EmbedderClass<FetchDescendantsAndLink> =
@@ -177,11 +184,9 @@ impl EmbedderValue for FetchDescendantsAndLink {
 
 impl FetchDescendantsAndLink {
     fn run(&self, vm: &Vm, result: Option<&CppCell>) {
-        let on_complete = OnFetchScriptComplete::Cpp(self.on_complete.clone());
-
         // 1. If result is null, run onComplete with null, and abort these steps.
         let Some(result) = result else {
-            on_complete.run(vm, None);
+            self.on_complete.run(vm, None);
             return;
         };
 
@@ -193,7 +198,7 @@ impl FetchDescendantsAndLink {
             &self.fetch_client,
             self.destination,
             self.perform_fetch.as_ref(),
-            on_complete,
+            self.on_complete.clone(),
         );
     }
 }
@@ -246,7 +251,7 @@ fn perform_fetch_or_fetch(
     process_response_consume_body: ProcessResponseConsumeBodySteps,
     body_intent: BodyIntent,
     use_parallel_queue: UseParallelQueue,
-) {
+) -> Option<CppFetchController> {
     if let Some(perform_fetch) = perform_fetch {
         // SAFETY: The hook, the request and the cell are live.
         unsafe {
@@ -257,13 +262,24 @@ fn perform_fetch_or_fetch(
                 process_response_consume_body.as_ptr(),
             );
         }
-        return;
+        return None;
     }
     let algorithms = FetchAlgorithms {
         body_intent,
         process_response_consume_body: Some(process_response_consume_body),
     };
-    fetch(settings_object, request, &algorithms, use_parallel_queue);
+    Some(fetch(settings_object, request, &algorithms, use_parallel_queue))
+}
+
+// AD-HOC: A document's abort stops the fetches of its scripts, and a stopped fetch never completes, so the end of its
+//         parser waits for ever for a deferred script whose fetch was stopped after the parser reached it. For a
+//         document whose script-inserted scripts wait for that end, such a script completes with no result, so that
+//         the end fires its error event, runs the fetched scripts after it in order and finishes, as other browsers do.
+//         The completion is a task of its own, so that no script runs inside the abort, and it does nothing for a
+//         document that the abort was part of leaving, as by a navigation or as it is destroyed.
+fn stopped_script_fetches_fail(settings_object: &CppEnvironmentSettingsObject) -> bool {
+    // SAFETY: The settings object is live.
+    unsafe { web_html_settings_object_fails_stopped_script_fetches(settings_object.as_ptr()) }
 }
 
 /// The partition and the URL without its fragment that a script compiled from the response is stored under, if it is.
@@ -785,10 +801,25 @@ fn fetch_a_classic_script(
         body_intent: BodyIntent::ConsumeForCallback,
         process_response_consume_body: Some(process_response_consume_body),
     };
-    fetch(settings_object, &request, &algorithms, UseParallelQueue::No);
+    let controller = fetch(settings_object, &request, &algorithms, UseParallelQueue::No);
+    process_response_consume_body.process_stop_if_stopped_first(vm, &controller);
 }
 
 impl ProcessResponseConsumeBody for ClassicScriptFetch {
+    fn process_stop(&self, vm: &Vm, steps: ProcessResponseConsumeBodySteps) {
+        queue_a_global_task(
+            vm,
+            self.settings_object.global_object(),
+            TaskSource::Networking,
+            (self.settings_object.clone(), self.on_complete.clone(), steps),
+            |vm, (settings_object, on_complete, steps)| {
+                if stopped_script_fetches_fail(&settings_object) && steps.complete_stopped() {
+                    OnFetchScriptComplete::Cpp(on_complete).run(vm, None);
+                }
+            },
+        );
+    }
+
     /// Step 5 of https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-classic-script
     fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // NB: Whether response was CORS-cross-origin must be determined before unwrapping it, since the internal
@@ -1183,7 +1214,7 @@ pub unsafe extern "C" fn web_html_fetch_a_classic_worker_imported_script(
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-worklet/module-worker-script-graph
 #[expect(clippy::too_many_arguments, reason = "the algorithm has these arguments")]
-fn fetch_a_worklet_module_worker_script_graph(
+pub(crate) fn fetch_a_worklet_module_worker_script_graph(
     vm: &Vm,
     url: Url,
     fetch_client: &FetchClient,
@@ -1191,7 +1222,7 @@ fn fetch_a_worklet_module_worker_script_graph(
     credentials_mode: RequestCredentials,
     settings_object: &CppEnvironmentSettingsObject,
     perform_fetch: Option<&CppCell>,
-    on_complete: CppCell,
+    on_complete: OnFetchScriptComplete,
 ) {
     // 1. Let options be a script fetch options whose cryptographic nonce is the empty string, integrity metadata is the
     //    empty string, parser metadata is "not-parser-inserted", credentials mode is credentialsMode, referrer policy is
@@ -1251,7 +1282,7 @@ pub unsafe extern "C" fn web_html_fetch_a_worklet_module_worker_script_graph(
         credentials_mode,
         &CppEnvironmentSettingsObject::from_lent(settings_object),
         perform_fetch.map(CppCell::from_lent).as_ref(),
-        CppCell::from_lent(on_complete),
+        OnFetchScriptComplete::Cpp(CppCell::from_lent(on_complete)),
     );
 }
 
@@ -1402,7 +1433,7 @@ fn fetch_a_single_module_script(
             world_realm,
         },
     );
-    perform_fetch_or_fetch(
+    if let Some(controller) = perform_fetch_or_fetch(
         settings_object,
         &request,
         perform_fetch,
@@ -1410,10 +1441,31 @@ fn fetch_a_single_module_script(
         process_response_consume_body,
         BodyIntent::ConsumeForCallback,
         UseParallelQueue::No,
-    );
+    ) {
+        process_response_consume_body.process_stop_if_stopped_first(vm, &controller);
+    }
 }
 
 impl ProcessResponseConsumeBody for SingleModuleScriptFetch {
+    fn process_stop(&self, vm: &Vm, steps: ProcessResponseConsumeBodySteps) {
+        queue_a_global_task(
+            vm,
+            self.settings_object.global_object(),
+            TaskSource::Networking,
+            (
+                self.settings_object.clone(),
+                self.module_map_realm,
+                self.location.clone(),
+                steps,
+            ),
+            |vm, (settings_object, module_map_realm, location, steps)| {
+                if stopped_script_fetches_fail(&settings_object) && steps.complete_stopped() {
+                    complete_fetch(vm, module_map_realm, &location, None);
+                }
+            },
+        );
+    }
+
     /// Step 13 of https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // 1. If any of the following are true:
@@ -1563,7 +1615,7 @@ fn fetch_an_external_module_script_graph(
         fetch_client: fetch_client.clone(),
         destination: Destination::Script,
         perform_fetch: None,
-        on_complete,
+        on_complete: OnFetchScriptComplete::Cpp(on_complete),
     });
     fetch_a_single_module_script(
         vm,

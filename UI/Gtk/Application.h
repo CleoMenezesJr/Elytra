@@ -51,7 +51,8 @@ public:
     size_t window_count() const { return m_windows.size(); }
     BrowserWindow* window_for(GtkWindow*) const;
     // Reopens the tab or window that closed last, from the session of the window that asks.
-    void reopen_recently_closed_tab(BrowserWindow&);
+    // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab it activated.
+    Tab* reopen_recently_closed_tab(BrowserWindow&, Optional<SessionWindowId> = {});
 
     // Brings back the windows that the last run left open, as the session settings say. Returns the frontmost one.
     BrowserWindow* restore_previous_session();
@@ -73,11 +74,10 @@ private:
     void window_became_active(BrowserWindow&);
     void window_was_destroyed(BrowserWindow&);
 
-    // ^Hub::ApplicationHost
-    virtual void will_create_event_loop(Main::Arguments&) override;
-    virtual void did_create_event_loop(Core::EventLoop&) override;
-    virtual void create_platform_actions() override { }
-    virtual OwnPtr<WebView::DefaultBrowser> create_default_browser() override { return {}; }
+    void will_create_event_loop(Main::Arguments&);
+    void did_create_event_loop(Core::EventLoop&);
+
+    // ^ApplicationCore
     virtual Optional<String> ui_font_family() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
     virtual Optional<String> system_font_family() const override { return ui_font_family(); }
@@ -100,6 +100,7 @@ private:
     virtual bool platform_prefers_more_contrast() const override;
     virtual Vector<String> platform_preferred_languages() const override;
     virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const override { return {}; }
+    virtual Optional<Gfx::DrmRenderNode> platform_presentation_render_node() const override { return {}; }
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const override { return {}; }
 
     // ^WebView::AutocompleteHost
@@ -161,6 +162,9 @@ private:
     virtual void resize_extension_popup(u64 view_id, Gfx::IntSize) override;
     virtual void close_extension_popup(u64 view_id) override;
     virtual void show_extension_install_prompt(Hub::ExtensionInstallPrompt const&) override;
+    virtual void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const&) override;
+    virtual void close_extension_permission_prompt(u64 request_id) override;
+    virtual Optional<u64> reopen_closed_tab_for_extension(SessionWindowId) override;
     virtual void do_window_request(WebView::WindowRequest const&, Function<void(Optional<String> error, Optional<u64> window_key)> on_done) override;
     virtual void show_extension_notice(String const& title, String const& text) override;
     virtual void choose_extension_to_install() override;

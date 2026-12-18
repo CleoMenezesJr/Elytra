@@ -11,8 +11,6 @@
 #include <AK/Optional.h>
 #include <AK/Platform.h>
 #include <AK/String.h>
-#include <Hub/Application.h>
-#include <Hub/ConnectionFromUI.h>
 #include <LibCore/Forward.h>
 #include <LibCore/Platform/ProcessStatistics.h>
 #include <LibCore/Process.h>
@@ -47,6 +45,7 @@ class WebUIPages;
 class BackgroundTabLoader;
 class Bookmarks;
 class CompositorLayersWindow;
+class ExtensionWindow;
 class ProcessManagerWindow;
 class SoftwareUpdater;
 class WebContentView;
@@ -86,23 +85,17 @@ public:
 
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&, Optional<ByteString> ladybird_binary_path = {});
     static Application& the() { return *s_the; }
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     static WebView::BrowserOptions const& browser_options() { return s_the->m_browser_options; }
-#else
-    static Hub::Application& hub() { return Hub::Application::the(); }
-    static WebView::BrowserOptions const& browser_options() { return WebView::Application::browser_options(); }
-#endif
 
     URL::URL new_bug_report_url() const;
     bool shows_cpu_painting_bar() const { return !m_gpu_painting_enabled && !m_cpu_painting_bar_dismissed; }
     void dismiss_cpu_painting_bar();
-#ifndef LADYBIRD_HUB_IN_OWN_PROCESS
-    virtual bool has_translator() const override;
-#endif
     // The status to exit with right away, if the browser has nothing for this process to do.
     Optional<int> exit_status_if_done() const;
     ErrorOr<int> execute();
 
+    // Windows can be shown before the settings are known, as the one that asks about an unresponsive browser.
+    static bool has_settings() { return s_the && s_the->m_settings; }
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BackgroundTabLoader& background_tab_loader();
 
@@ -115,6 +108,11 @@ public:
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {}, Function<void(BrowserWindow&)> const& arrange = {});
     WindowConfiguration configuration_for_new_window() const;
+    virtual void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab) override;
+    static HubWindow* window_with_hub_key(u64 key);
+    // Does a request of extensions for the tabs and windows, and answers it once it did, after the windows that changed
+    // reported to the Hub.
+    virtual void do_window_request(WebView::WindowRequest const&, Function<void(Optional<String> error, Optional<u64> window_key)> on_done) override;
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
     BrowserWindow* restore_previous_session(WindowConfiguration const& frontmost_window_configuration);
@@ -128,8 +126,8 @@ public:
         InNewWindow,
         InTargetWindow,
     };
-    // Reopens the given closed tab or window, or else the one closed most recently.
-    void reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
+    // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
+    Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     void open_file();
 
     void restart_private_browsing_session();
@@ -168,6 +166,8 @@ public:
     SoftwareUpdater* software_updater() { return m_software_updater.ptr(); }
 #endif
 
+    // The page that the user looks at, in the current tab of the active window, or in a window of an extension.
+    WebContentView* active_view() const;
     Tab* active_tab() const { return m_active_window ? m_active_window->current_tab() : nullptr; }
     void update_reopen_recently_closed_actions() const;
     void update_actions_for_active_view() const;
@@ -179,6 +179,7 @@ public:
     };
     QMenuBar* create_application_menu_bar(ForBrowserWindow);
     void add_global_application_actions(QWidget& parent);
+    void add_extension_window_actions(QWidget& parent);
 
     QMenu* bookmarks_menu() const { return m_bookmarks_menu; }
     QMenu* history_menu() const { return m_history_menu; }
@@ -227,6 +228,7 @@ private:
     explicit Application();
 
     void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow);
+    ExtensionWindow& open_extension_window(URL::URL const&, String const& extension_name, WindowConfiguration const&);
 
     // The page settings the Hub had in effect when this process started.
     struct PageOptions {
@@ -256,10 +258,8 @@ private:
     void finish_quit();
     void cancel_quit();
 
-    virtual void will_create_event_loop(Main::Arguments&) override;
-    virtual void did_create_event_loop(Core::EventLoop&) override;
-    virtual void create_platform_actions() override;
-    virtual OwnPtr<WebView::DefaultBrowser> create_default_browser() override;
+    void will_create_event_loop(Main::Arguments&);
+    void did_create_event_loop(Core::EventLoop&);
 
     virtual Optional<String> ui_font_family() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
@@ -270,9 +270,6 @@ private:
     OwnPtr<WebView::MediaSessionPlatformBackend> create_media_session_platform_backend();
     virtual WebView::MediaSessionPlatformBackend* media_session_platform_backend() override;
     virtual void focus_view_from_notification(u64 view_id) override;
-    // Does a request of extensions for the tabs and windows, and answers it once it did, after the windows that changed
-    // reported to the Hub.
-    virtual void do_window_request(WebView::WindowRequest const&, Function<void(Optional<String> error, Optional<u64> window_key)> on_done) override;
     virtual void open_url_in_new_tab_from_notification(URL::URL const&, Optional<u64> view_id, WebView::IsPrivate) override;
 
     virtual bool supports_picture_in_picture() const override { return true; }
@@ -287,7 +284,6 @@ private:
 
     BrowserWindow* window_of_view(u64 view_id) const;
     BrowserWindow* window_for_new_tab(Optional<u64> source_view_id, WebView::IsPrivate) const;
-    virtual void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab) override;
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const override;
     virtual void open_urls_in_new_tabs(ReadonlySpan<URL::URL>) const override;
     virtual void open_url_in_new_window(URL::URL const&, WebView::IsPrivate) override;
@@ -307,7 +303,15 @@ private:
     virtual bool show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize) override;
     virtual void resize_extension_popup(u64 view_id, Gfx::IntSize) override;
     virtual void close_extension_popup(u64 view_id) override;
+    virtual void extension_popup_ready_to_show(u64 view_id) override;
+    virtual bool open_extension_sidebar(u64 view_id, u64 window_key, String extension_id) override;
+    virtual void set_extension_sidebar_visible(u64 view_id, bool visible) override;
+    virtual void close_extension_sidebar(u64 view_id) override;
+    virtual Optional<u64> reopen_closed_tab_for_extension(SessionWindowId) override;
+    virtual void page_host_set_remote_layer(u64 page_host_id, Compositing::RemoteLayerHostHandle) override;
     virtual void show_extension_install_prompt(Hub::ExtensionInstallPrompt const&) override;
+    virtual void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const&) override;
+    virtual void close_extension_permission_prompt(u64 request_id) override;
     virtual void show_extension_notice(String const& title, String const& text) override;
     virtual void choose_extension_to_install() override;
     virtual void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version) override;
@@ -347,6 +351,7 @@ private:
     virtual bool platform_prefers_more_contrast() const override;
     virtual Vector<String> platform_preferred_languages() const override;
     virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const override;
+    virtual Optional<Gfx::DrmRenderNode> platform_presentation_render_node() const override;
     virtual Vector<u64> platform_presentation_drm_format_modifiers() const override;
 
     virtual void update_tabs_display() const override;
@@ -369,7 +374,6 @@ private:
 
     bool m_cpu_painting_bar_dismissed { false };
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     // ^ApplicationCore
     virtual void create_platform_services() override;
     virtual Vector<ByteString> platform_urls_to_open() override;
@@ -385,12 +389,8 @@ private:
 
     Core::EventLoop* m_event_loop { nullptr };
     Core::Platform::ProcessStatistics m_ui_process_statistics;
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
-#    endif
-#else
-    OwnPtr<Hub::Application> m_hub;
-    RefPtr<Hub::ConnectionFromUI> m_connection_from_ui;
 #endif
 #if defined(LADYBIRD_HAS_SPARKLE)
     OwnPtr<SoftwareUpdater> m_software_updater;
@@ -473,6 +473,7 @@ private:
 
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
     OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
+    bool m_media_session_platform_backend_is_unavailable { false };
     BrowserWindow* m_active_window { nullptr };
     OwnPtr<ProcessManagerWindow> m_process_manager_window;
     OwnPtr<CompositorLayersWindow> m_compositor_layers_window;
@@ -481,7 +482,7 @@ private:
     bool m_private_session_restart_in_progress { false };
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
-    Vector<QPointer<BrowserWindow>> m_windows_awaiting_quit_preflight;
+    Vector<QPointer<QWidget>> m_windows_awaiting_quit_preflight;
 
 #if defined(AK_OS_LINUX)
     void watch_for_replaced_installation();

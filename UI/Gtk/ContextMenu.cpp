@@ -385,7 +385,8 @@ void add_extension_menu_items(MenuBuilder& menu, u64 view_id, Vector<WebView::Ex
                 continue;
             auto click = [view_id, item_id = item.id] {
                 if (auto* hub = HubConnection::the_if_connected())
-                    hub->async_view_click_extension_menu_item(view_id, item_id);
+                    // FIXME: Pass the modifiers held at the click, which GTK does not give the action of a menu item.
+                    hub->async_view_click_extension_menu_item(view_id, item_id, 0);
             };
             // NB: The titles are the extension's text, in which an underscore must not become a mnemonic.
             auto title = item.title.to_byte_string().replace("_"sv, "__"sv, ReplaceMode::All);

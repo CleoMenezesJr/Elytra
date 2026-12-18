@@ -21,6 +21,7 @@
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/ExtensionSidePanel.h>
 #if defined(USE_DIRECTX)
 #    include <UI/Qt/FloatingSurfaceLayer.h>
 #endif
@@ -3493,6 +3494,7 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_toolbar->installEventFilter(this);
     m_toolbar->sidebar_footer().installEventFilter(this);
     m_stacked_widget = new QStackedWidget(this);
+    m_page_host = make<PageHost>(*m_stacked_widget);
     m_page_column = new QWidget(this);
     m_page_column->installEventFilter(this);
     m_toolbar_placeholder = new QWidget(m_page_column);
@@ -3595,6 +3597,7 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     recreate_icons();
 
     m_tab_bar_row = new QWidget(this);
+    m_tab_bar_row->setProperty(MOVES_WINDOW_ON_PRESS_PROPERTY, true);
     m_tab_bar_row->setObjectName("LadybirdTabStrip");
     m_tab_bar_row->setAcceptDrops(true);
     m_tab_bar_row_layout = new QHBoxLayout(m_tab_bar_row);
@@ -3612,6 +3615,7 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_vertical_tabs_content->installEventFilter(this);
 
     m_vertical_tab_bar_column = new QWidget(this);
+    m_vertical_tab_bar_column->setProperty(MOVES_WINDOW_ON_PRESS_PROPERTY, true);
     m_vertical_tab_bar_column->setObjectName("LadybirdVerticalTabBar");
     m_vertical_tab_bar_column->setAcceptDrops(true);
 #if defined(AK_OS_MACOS)
@@ -3803,13 +3807,9 @@ void TabWidget::insert_tab(int index, Tab* widget, QString const& label)
         // sees the real viewport.
         if (auto* current = as_if<Tab>(m_stacked_widget->currentWidget()); current && current != widget && current->is_loaded())
             size_page_like(*widget, *current);
-        widget->view().installEventFilter(this);
+        did_get_view_of(*widget);
     } else {
-        // A tab that hasn't loaded gets the filter for its view once it has one.
-        auto did_load = [this, widget] {
-            widget->view().installEventFilter(this);
-        };
-        connect(widget, &Tab::loaded, this, did_load, Qt::SingleShotConnection);
+        connect(widget, &Tab::loaded, this, [this, widget] { did_get_view_of(*widget); }, Qt::SingleShotConnection);
     }
 
     m_stacked_widget->insertWidget(index, widget);
@@ -3833,19 +3833,13 @@ Tab* TabWidget::replace_tab(int index, Tab* widget)
     update_all_tabs_entries_soon();
 
     m_stacked_widget->removeWidget(old_widget);
-    if (old_widget->is_loaded())
-        old_widget->view().removeEventFilter(this);
-    disconnect(old_widget, &Tab::loaded, this, nullptr);
+    forget_view_of(*old_widget);
     m_toolbar->release_location_edit(*old_widget);
 
-    if (widget->is_loaded()) {
-        widget->view().installEventFilter(this);
-    } else {
-        auto did_load = [this, widget] {
-            widget->view().installEventFilter(this);
-        };
-        connect(widget, &Tab::loaded, this, did_load, Qt::SingleShotConnection);
-    }
+    if (widget->is_loaded())
+        did_get_view_of(*widget);
+    else
+        connect(widget, &Tab::loaded, this, [this, widget] { did_get_view_of(*widget); }, Qt::SingleShotConnection);
     m_stacked_widget->insertWidget(index, widget);
     if (m_tab_bar->currentIndex() >= 0)
         m_stacked_widget->setCurrentIndex(m_tab_bar->currentIndex());
@@ -3871,10 +3865,7 @@ Tab* TabWidget::take_tab(int index)
 
     m_tab_bar->prepare_for_tab_removal(index);
     m_stacked_widget->removeWidget(widget);
-    if (as<Tab>(widget)->is_loaded()) {
-        as<Tab>(widget)->view().removeEventFilter(this);
-    }
-    disconnect(as<Tab>(widget), &Tab::loaded, this, nullptr);
+    forget_view_of(*as<Tab>(widget));
     m_toolbar->release_location_edit(*as<Tab>(widget));
 
     m_tab_bar->set_tab_close_button(index, nullptr);
@@ -3893,6 +3884,32 @@ void TabWidget::set_current_tab(Tab* widget)
 {
     if (auto index = m_stacked_widget->indexOf(widget); index >= 0)
         set_current_index(index);
+}
+
+// A tab that hasn't loaded has no view, and gets one once it loads.
+void TabWidget::did_get_view_of(Tab& tab)
+{
+    tab.view().installEventFilter(this);
+    m_page_host->add_view(tab.view());
+}
+
+// NB: The view of a tab that leaves stays in the page host, which may still show its page, until it joins the page
+//     host of another window or goes away. The page area would be empty otherwise until another tab is shown in it.
+void TabWidget::forget_view_of(Tab& tab)
+{
+    if (tab.is_loaded())
+        tab.view().removeEventFilter(this);
+    disconnect(&tab, &Tab::loaded, this, nullptr);
+}
+
+void TabWidget::show_page_of(Tab* tab)
+{
+    if (!tab || !tab->is_loaded()) {
+        m_page_host->show_view(nullptr);
+        return;
+    }
+    m_page_host->add_view(tab->view());
+    m_page_host->show_view(&tab->view());
 }
 
 int TabWidget::index_of(Tab* widget) const
@@ -5564,8 +5581,32 @@ void TabWidget::add_page_to_page_column()
     m_page_column_layout->addWidget(m_notification_bar_column);
     if (!m_bookmarks_bar->shows_over_page())
         m_page_column_layout->addWidget(m_bookmarks_bar);
-    m_page_column_layout->addWidget(m_stacked_widget, 1);
+    m_page_row = new QHBoxLayout;
+    m_page_row->setSpacing(0);
+    m_page_column_layout->addLayout(m_page_row, 1);
+    m_page_row->addWidget(m_stacked_widget, 1);
+    if (m_extension_side_panel)
+        m_page_row->addWidget(m_extension_side_panel);
     m_page_column_layout->addWidget(&m_toolbar->performance_monitor_row());
+}
+
+void TabWidget::set_extension_side_panel(ExtensionSidePanel* panel)
+{
+    if (m_extension_side_panel == panel)
+        return;
+    if (m_extension_side_panel) {
+        m_page_row->removeWidget(m_extension_side_panel);
+        m_extension_side_panel->hide();
+    }
+    m_extension_side_panel = panel;
+#ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
+    m_page_host->set_clip_page_window_to_widget(panel != nullptr);
+#endif
+    if (panel) {
+        m_page_row->addWidget(panel);
+        panel->show();
+    }
+    m_page_column_layout->activate();
 }
 
 void TabWidget::update_bookmarks_bar_visibility()
@@ -5576,7 +5617,7 @@ void TabWidget::update_bookmarks_bar_visibility()
     if (m_bookmarks_bar->shows_over_page() && index != -1)
         m_page_column_layout->removeWidget(m_bookmarks_bar);
     else if (!m_bookmarks_bar->shows_over_page() && index == -1)
-        m_page_column_layout->insertWidget(m_page_column_layout->indexOf(m_stacked_widget), m_bookmarks_bar);
+        m_page_column_layout->insertWidget(m_page_column_layout->indexOf(m_page_row), m_bookmarks_bar);
 
     m_bookmarks_bar->update_geometry();
 }

@@ -19,6 +19,7 @@ use libweb_rust::dom::bindings::{
     SetBodyError,
 };
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_class::node_classes;
 use libweb_rust::editing::exec_command::{self, ExecCommandError, QueryCommand};
 use libweb_rust::html::custom_element_registry::RawCustomElementRegistry;
 use libweb_rust::web_animations::TimelineRecordRef;
@@ -57,11 +58,14 @@ use crate::bindings::{Exception, WebIdlResult};
 use crate::css::font_face_set::FontFaceSet;
 use crate::dom::custom_event::create_custom_event_for_create_event;
 use crate::dom::event::create_event_for_create_event;
+use crate::dom::html_collection::HTMLCollection;
+use crate::dom::node_list::NodeList;
 use crate::html::before_unload_event::create_before_unload_event_for_create_event;
 use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::drag_event::initialize_drag_event_for_create_event;
 use crate::html::exports::create_storage_event_for_create_event;
 use crate::html::hash_change_event::create_hash_change_event_for_create_event;
+use crate::html::html_all_collection::HTMLAllCollection;
 use crate::html::html_insertion::is_in_xml_document;
 use crate::html::message_event::MessageEvent;
 use crate::html::navigable::CppNavigable;
@@ -161,6 +165,13 @@ unsafe extern "C" {
 /// https://dom.spec.whatwg.org/#document
 #[derive(Clone, Trace)]
 pub(crate) struct CppDocument(CppCell);
+
+impl From<DomNode<node_classes::Document>> for CppDocument {
+    fn from(node: DomNode<node_classes::Document>) -> Self {
+        // SAFETY: The node is a Document.
+        unsafe { Self::from_raw(node.as_ptr()) }
+    }
+}
 
 #[derive(Clone, Trace)]
 pub(crate) struct WeakCppDocument(WeakCppCell);
@@ -625,55 +636,55 @@ pub(crate) fn release_events(_: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlR
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-images
-pub(crate) fn images(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn images(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The images attribute must return an HTMLCollection rooted at the Document node, whose filter matches only img
     // elements.
     Ok(kept_collection(this, cx, CollectionFilter::ImageElements))
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-embeds
-pub(crate) fn embeds(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn embeds(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The embeds attribute must return an HTMLCollection rooted at the Document node, whose filter matches only embed
     // elements.
     Ok(kept_collection(this, cx, CollectionFilter::EmbedElements))
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-plugins
-pub(crate) fn plugins(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn plugins(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The plugins attribute must return the same object as that returned by the embeds attribute.
     embeds(this, cx)
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-links
-pub(crate) fn links(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn links(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The links attribute must return an HTMLCollection rooted at the Document node, whose filter matches only a
     // elements with href attributes and area elements with href attributes.
     Ok(kept_collection(this, cx, CollectionFilter::LinkElements))
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-forms
-pub(crate) fn forms(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn forms(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The forms attribute must return an HTMLCollection rooted at the Document node, whose filter matches only form
     // elements.
     Ok(kept_collection(this, cx, CollectionFilter::FormElements))
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-scripts
-pub(crate) fn scripts(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn scripts(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The scripts attribute must return an HTMLCollection rooted at the Document node, whose filter matches only script
     // elements.
     Ok(kept_collection(this, cx, CollectionFilter::ScriptElements))
 }
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-anchors
-pub(crate) fn anchors(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn anchors(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The anchors attribute must return an HTMLCollection rooted at the Document node, whose filter matches only a
     // elements with name attributes.
     Ok(kept_collection(this, cx, CollectionFilter::NamedAnchorElements))
 }
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-applets
-pub(crate) fn applets(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
+pub(crate) fn applets(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
     // The applets attribute must return an HTMLCollection rooted at the Document node, whose filter matches nothing.
     Ok(kept_collection(this, cx, CollectionFilter::NoElements))
 }
@@ -981,7 +992,7 @@ unsafe extern "C" {
     fn web_dom_document_document_write_depth(document: *mut c_void, depth: *mut usize, limit_reached: *mut bool);
     fn web_dom_document_set_document_write_depth(document: *mut c_void, depth: usize, limit_reached: bool);
     fn web_dom_document_entry_document() -> *mut c_void;
-    fn web_dom_document_is_same_origin(document: *mut c_void, other: *mut c_void) -> bool;
+    pub(crate) fn web_dom_document_is_same_origin(document: *mut c_void, other: *mut c_void) -> bool;
     fn web_dom_document_node_navigable(document: *mut c_void) -> *mut c_void;
     fn web_dom_document_erase_all_event_listeners_and_handlers_of_shadow_including_inclusive_descendants(
         document: *mut c_void,
@@ -1144,6 +1155,7 @@ pub(crate) use super::document_or_shadow_root::{
     picture_in_picture_element, pointer_lock_element, query_selector, query_selector_all, set_adopted_style_sheets,
     style_sheets,
 };
+pub(crate) use crate::view_transition::document_view_transitions::{active_view_transition, start_view_transition};
 
 /// https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint
 pub(crate) fn caret_position_from_point(
@@ -1188,13 +1200,6 @@ fn run_document_steps(this: &DomNode, steps: impl FnOnce(*mut HookException) -> 
 
 fn registry_pointer(registry: Option<Ref<CustomElementRegistry>>) -> *mut c_void {
     registry.map_or(core::ptr::null_mut(), cell_into_abi)
-}
-
-/// The object of the document, which LibWeb keeps or makes, as its wrapper in the realm of the call.
-fn document_object(this: &DomNode, cx: &BrandedCallContext<'_>, which: DocumentObject) -> Option<CppInterface> {
-    // SAFETY: The node is a live document, and LibWeb returns null or a live wrappable of the interface that the IDL
-    //         names.
-    unsafe { wrapped_cpp_object(cx, web_dom_document_object(document_ptr(this), which)) }
 }
 
 fn set_document_string(this: &DomNode, which: DocumentSetString, value: &Utf16String) -> WebIdlResult<()> {
@@ -1297,8 +1302,11 @@ pub(crate) fn visibility_state(this: &DomNode, _: &BrandedCallContext<'_>) -> We
 }
 
 /// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-all
-pub(crate) fn all(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
-    Ok(document_object(this, cx, DocumentObject::All).expect("a document keeps its HTMLAllCollection"))
+pub(crate) fn all(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLAllCollection>> {
+    // SAFETY: The node is a live document, which keeps its HTMLAllCollection.
+    let all = unsafe { web_dom_document_object(document_ptr(this), DocumentObject::All) };
+    // SAFETY: LibWeb returns the cell of a live HTMLAllCollection.
+    Ok(unsafe { cell_from_abi(all) })
 }
 
 /// https://w3c.github.io/picture-in-picture/#dom-document-pictureinpictureenabled
@@ -1547,10 +1555,10 @@ pub(crate) fn create_range(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdl
 /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-getelementsbyname
 pub(crate) fn get_elements_by_name(
     this: &DomNode,
-    cx: &BrandedCallContext<'_>,
+    _: &BrandedCallContext<'_>,
     element_name: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(this, cx, NodeCollection::Name, Some(&element_name), None)
+) -> WebIdlResult<Ref<NodeList>> {
+    node_collection(this, NodeCollection::Name, Some(&element_name), None)
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open

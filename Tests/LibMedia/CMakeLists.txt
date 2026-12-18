@@ -4,11 +4,12 @@ set(TEST_SOURCES
     LoadBundledFFmpeg.cpp
     TestCICP.cpp
     TestFFmpegAudioConverter.cpp
+    TestFFmpegHelpers.cpp
     TestVideoEncoder.cpp
     TestVideoFramePool.cpp
 )
 
-if (LINUX)
+if (LINUX AND NOT ANDROID)
     # Loads the bundled libavcodec in place of a system one, which needs it to be a shared library.
     find_library(LADYBIRD_BUNDLED_LIBAVCODEC NAMES ${AVCODEC_LIBRARIES} PATHS ${AVCODEC_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
     if (LADYBIRD_BUNDLED_LIBAVCODEC MATCHES "\\${CMAKE_SHARED_LIBRARY_SUFFIX}$")
@@ -22,8 +23,6 @@ target_sources(TestLibMedia PRIVATE ${TEST_SOURCES})
 if (LINUX AND USE_VULKAN_DMABUF_IMAGES)
     import_rust_crate(MANIFEST_PATH RustDemuxer/Cargo.toml CRATE_NAME libmedia_test_demuxer FEATURES allocator)
     target_link_libraries(libmedia_test_demuxer INTERFACE LibAudio LibCore LibIPC LibMediaCodecs)
-    # A test that links another crate's archive links a second copy of the Rust standard library.
-    target_link_options(libmedia_test_demuxer INTERFACE LINKER:--allow-multiple-definition)
 endif()
 
 target_link_libraries(TestLibMedia PRIVATE LibAudio LibFileSystem LibGfx LibIPC LibMedia LibMediaCodecs LibThreading)

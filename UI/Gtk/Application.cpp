@@ -278,18 +278,21 @@ void Application::on_recently_closed_entries_changed() const
 {
     for (auto& window : m_windows)
         window->update_reopen_closed_tab_action();
+    // NB: Extensions hear of the closed tabs outside private windows. The Hub may be gone as windows close at shutdown.
+    if (auto* hub = HubConnection::the_if_connected())
+        hub->async_closed_tabs_changed();
 }
 
-void Application::reopen_recently_closed_tab(BrowserWindow& target_window)
+Tab* Application::reopen_recently_closed_tab(BrowserWindow& target_window, Optional<SessionWindowId> unit_id)
 {
     auto is_private = target_window.is_private();
-    auto closed_unit = target_window.session().take_most_recently_closed();
+    auto closed_unit = unit_id.has_value() ? target_window.session().take_closed_unit(*unit_id) : target_window.session().take_most_recently_closed();
     if (closed_unit.is_error()) {
-        dbgln("Unable to reopen the most recently closed session unit: {}", closed_unit.error());
-        return;
+        dbgln("Unable to reopen the closed session unit: {}", closed_unit.error());
+        return nullptr;
     }
     if (!closed_unit.value().has_value())
-        return;
+        return nullptr;
     auto unit = closed_unit.value().release_value();
 
     // A tab goes back to the window it came from, if that is still open, and a window comes back as a window.
@@ -316,6 +319,23 @@ void Application::reopen_recently_closed_tab(BrowserWindow& target_window)
     m_active_window = window;
     window->present();
     on_recently_closed_entries_changed();
+    return window->current_tab();
+}
+
+// NB: As in other browsers, the tab opens in the window it was closed from, or else in the active window.
+Optional<u64> Application::reopen_closed_tab_for_extension(SessionWindowId closed_tab_id)
+{
+    BrowserWindow* target = m_active_window && m_active_window->is_private() == WebView::IsPrivate::No ? m_active_window : nullptr;
+    for (auto& window : m_windows) {
+        if (!target && window->is_private() == WebView::IsPrivate::No)
+            target = window.ptr();
+    }
+    if (!target)
+        target = &add_window(WebView::IsPrivate::No);
+    auto* tab = reopen_recently_closed_tab(*target, closed_tab_id);
+    if (!tab)
+        return {};
+    return tab->view().view_id();
 }
 
 BrowserWindow* Application::restore_previous_session()
@@ -895,6 +915,22 @@ void Application::show_extension_install_prompt(Hub::ExtensionInstallPrompt cons
     Extensions::show_install_prompt(prompt, GTK_WIDGET(parent));
 }
 
+void Application::show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const& prompt)
+{
+    auto* parent = parent_for_dialogs();
+    if (!parent) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_answer_extension_permission_prompt(prompt.request_id, false);
+        return;
+    }
+    Extensions::show_permission_prompt(prompt, GTK_WIDGET(parent));
+}
+
+void Application::close_extension_permission_prompt(u64 request_id)
+{
+    Extensions::close_permission_prompt(request_id);
+}
+
 void Application::choose_extension_to_install()
 {
     Extensions::choose_file_to_install(parent_for_dialogs());
@@ -956,7 +992,7 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
             on_done("Tabs cannot move to another window"_string, {});
             return;
         }
-        auto& new_window = this->new_window(request.urls);
+        auto& new_window = this->new_window(request.urls, request.is_private ? WebView::IsPrivate::Yes : WebView::IsPrivate::No);
         if (request.state == WebView::WindowState::Maximized)
             gtk_window_maximize(new_window.gtk_window());
         else if (request.state == WebView::WindowState::Fullscreen)

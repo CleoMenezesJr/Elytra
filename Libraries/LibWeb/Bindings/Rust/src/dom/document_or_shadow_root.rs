@@ -10,15 +10,17 @@
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::MarkedVec;
+use libjs_rust::api::{MarkedVec, Vm};
 use libweb_rust::dom::bindings::HookException;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::{DomNode, hook_exception, wrapped_cpp_object};
-use crate::bindings::interface::{Ref, cell_from_abi};
+use crate::bindings::dom_node::{DomNode, discard_hook_exception, hook_exception};
+use crate::bindings::interface::{Interface, Ref, cell_from_abi};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 use crate::css::style_sheet_list::StyleSheetList;
+use crate::dom::collection::nodes_of;
+use crate::dom::html_collection::HTMLCollection;
+use crate::dom::node_list::NodeList;
 use crate::html::custom_element_registry::CustomElementRegistry;
 use crate::html::custom_state_set::CustomStateSet;
 
@@ -84,36 +86,33 @@ fn node_element(this: &DomNode, which: NodeElement) -> WebIdlResult<Option<DomNo
     Ok(unsafe { DomNode::from_ptr(web_dom_node_element(this.as_ptr(), which)) })
 }
 
-/// The object of the node, which LibWeb keeps, as its wrapper in the realm of the call.
-pub(crate) fn node_object(this: &DomNode, cx: &BrandedCallContext<'_>, which: NodeObject) -> Option<CppInterface> {
-    // SAFETY: The node is live and has the object, which LibWeb returns as null or a live wrappable of the interface
-    //         that the IDL names.
-    unsafe { wrapped_cpp_object(cx, web_dom_node_object(this.as_ptr(), which)) }
+/// The object of the node, which LibWeb keeps, if it has one. `T` must be the interface of the object.
+pub(crate) fn node_object<T: Interface>(this: &DomNode, which: NodeObject) -> Option<Ref<T>> {
+    // SAFETY: The node is live and has the object.
+    let object = unsafe { web_dom_node_object(this.as_ptr(), which) };
+    // SAFETY: LibWeb returns null or the live cell of an object of the interface.
+    (!object.is_null()).then(|| unsafe { cell_from_abi(object) })
 }
 
-/// The collection of the elements of the node that LibWeb makes, as its wrapper in the realm of the call.
-pub(crate) fn node_collection(
+/// The collection of the nodes of the node that LibWeb makes, an object of the interface `T`.
+pub(crate) fn node_collection<T: Interface>(
     this: &DomNode,
-    cx: &BrandedCallContext<'_>,
     which: NodeCollection,
     first: Option<&Utf16String>,
     second: Option<&Utf16String>,
-) -> WebIdlResult<CppInterface> {
-    // SAFETY: The node is a live node of an interface with the collection, the strings are lent for the call, and
-    //         LibWeb returns a live collection.
+) -> WebIdlResult<Ref<T>> {
+    // SAFETY: The node is a live node of an interface with the collection, and the strings are lent for the call.
     let collection = unsafe {
-        wrapped_cpp_object(
-            cx,
-            web_dom_node_collection(
-                this.as_ptr(),
-                which,
-                first.is_some(),
-                first.map_or(0, Utf16String::raw_identity),
-                second.map_or(0, Utf16String::raw_identity),
-            ),
+        web_dom_node_collection(
+            this.as_ptr(),
+            which,
+            first.is_some(),
+            first.map_or(0, Utf16String::raw_identity),
+            second.map_or(0, Utf16String::raw_identity),
         )
     };
-    Ok(collection.expect("LibWeb makes a collection"))
+    // SAFETY: LibWeb returns the live cell of a collection.
+    Ok(unsafe { cell_from_abi(collection) })
 }
 
 /// https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry
@@ -187,8 +186,8 @@ pub(crate) fn pointer_lock_element(this: &DomNode, cx: &BrandedCallContext<'_>) 
 }
 
 /// https://dom.spec.whatwg.org/#dom-parentnode-children
-pub(crate) fn children(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
-    Ok(node_object(this, cx, NodeObject::Children).expect("a parent node keeps its children collection"))
+pub(crate) fn children(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<HTMLCollection>> {
+    Ok(node_object(this, NodeObject::Children).expect("a parent node keeps its children collection"))
 }
 
 /// https://dom.spec.whatwg.org/#dom-parentnode-movebefore
@@ -238,6 +237,54 @@ fn query_selector_result(
     Ok(result)
 }
 
+/// The nodes that querySelectorAll() with the parent node as this returns, or none if it throws.
+pub(crate) fn query_selector_all_nodes<'v>(
+    vm: &'v Vm,
+    node: DomNode,
+    selectors: &Utf16String,
+) -> Option<MarkedVec<'v, DomNode>> {
+    let mut exception = HookException::new();
+    let mut node_list = core::ptr::null_mut();
+    // SAFETY: The slot holds no exception, the node is a live parent node, and the selectors are lent for the call.
+    let completed = unsafe {
+        web_dom_parent_node_query_selector(
+            &raw mut exception,
+            node.as_ptr(),
+            selectors.raw_identity(),
+            true,
+            &raw mut node_list,
+        )
+    };
+    if !completed {
+        discard_hook_exception(&mut exception);
+        return None;
+    }
+    // SAFETY: LibWeb returns the live cell of a NodeList where the call completed normally.
+    let node_list = unsafe { cell_from_abi::<NodeList>(node_list) };
+    Some(nodes_of(vm, node_list.collection()))
+}
+
+/// The elements that getElementsByTagName() with the parent node as this returns.
+pub(crate) fn elements_by_tag_name<'v>(
+    vm: &'v Vm,
+    node: DomNode,
+    qualified_name: &Utf16String,
+) -> MarkedVec<'v, DomNode> {
+    // SAFETY: The node is a live parent node, and the name is lent for the call.
+    let collection = unsafe {
+        web_dom_node_collection(
+            node.as_ptr(),
+            NodeCollection::TagName,
+            true,
+            qualified_name.raw_identity(),
+            0,
+        )
+    };
+    // SAFETY: LibWeb returns the live cell of an HTMLCollection.
+    let collection = unsafe { cell_from_abi::<HTMLCollection>(collection) };
+    nodes_of(vm, collection.collection())
+}
+
 /// https://dom.spec.whatwg.org/#dom-parentnode-queryselector
 pub(crate) fn query_selector(
     this: &DomNode,
@@ -254,44 +301,38 @@ pub(crate) fn query_selector_all(
     this: &DomNode,
     cx: &BrandedCallContext<'_>,
     selectors: Utf16String,
-) -> WebIdlResult<CppInterface> {
+) -> WebIdlResult<Ref<NodeList>> {
     let node_list = query_selector_result(this, cx, &selectors, true)?;
-    // SAFETY: LibWeb returns a live NodeList where the call completed normally.
-    Ok(unsafe { wrapped_cpp_object(cx, node_list) }.expect("querySelectorAll() returns a NodeList"))
+    // SAFETY: LibWeb returns the live cell of a NodeList where the call completed normally.
+    Ok(unsafe { cell_from_abi(node_list) })
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-getelementsbytagname
 pub(crate) fn get_elements_by_tag_name(
     this: &DomNode,
-    cx: &BrandedCallContext<'_>,
+    _: &BrandedCallContext<'_>,
     qualified_name: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(this, cx, NodeCollection::TagName, Some(&qualified_name), None)
+) -> WebIdlResult<Ref<HTMLCollection>> {
+    node_collection(this, NodeCollection::TagName, Some(&qualified_name), None)
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-getelementsbytagnamens
 pub(crate) fn get_elements_by_tag_name_ns(
     this: &DomNode,
-    cx: &BrandedCallContext<'_>,
+    _: &BrandedCallContext<'_>,
     namespace: Option<Utf16String>,
     local_name: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(
-        this,
-        cx,
-        NodeCollection::TagNameNS,
-        namespace.as_ref(),
-        Some(&local_name),
-    )
+) -> WebIdlResult<Ref<HTMLCollection>> {
+    node_collection(this, NodeCollection::TagNameNS, namespace.as_ref(), Some(&local_name))
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-getelementsbyclassname
 pub(crate) fn get_elements_by_class_name(
     this: &DomNode,
-    cx: &BrandedCallContext<'_>,
+    _: &BrandedCallContext<'_>,
     class_names: Utf16String,
-) -> WebIdlResult<CppInterface> {
-    node_collection(this, cx, NodeCollection::ClassName, Some(&class_names), None)
+) -> WebIdlResult<Ref<HTMLCollection>> {
+    node_collection(this, NodeCollection::ClassName, Some(&class_names), None)
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint

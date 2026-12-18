@@ -32,14 +32,12 @@
 #include <LibWeb/DOM/ProcessingInstruction.h>
 #include <LibWeb/DOM/QualifiedName.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/StyleElementBase.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/HTMLMetaElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
@@ -468,11 +466,6 @@ void web_html_parser_did_create_element(DOM::Element& element, DOM::Document& do
         link_element->set_was_enabled_when_created_by_parser(HTMLParser::badge(), !has_disabled_attribute);
     }
 
-    // AD-HOC: Let style elements know which document they were originally parsed for.
-    //         This is used for the render-blocking logic.
-    if (auto* style_element = as_if<DOM::StyleElementBase>(element))
-        style_element->set_parser_document(HTMLParser::badge(), document);
-
     // https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
     // When a media element is created by an HTML parser or XML parser, the user agent must set the element's
     // blocked-on-parser flag to true.
@@ -490,7 +483,6 @@ void web_html_parser_set_had_duplicate_attribute(DOM::Element& element)
 extern "C" {
 void* web_html_fragment_fast_path_shared_element_data_cache(DOM::Document&);
 void web_html_fragment_fast_path_begin_document(DOM::Document&, RustFfiHtmlUtf16View source);
-void web_html_fragment_fast_path_set_parser_is_appending_attributes(DOM::Node& input, bool is_appending);
 }
 
 void* web_html_fragment_fast_path_shared_element_data_cache(DOM::Document& document)
@@ -503,11 +495,6 @@ void web_html_fragment_fast_path_begin_document(DOM::Document& document, RustFfi
     document.set_encoding("UTF-8"_utf16);
     document.set_source(Utf16String::from_utf16(utf16_view_from_ffi(source)));
     document.set_quirks_mode(DOM::QuirksMode::Yes);
-}
-
-void web_html_fragment_fast_path_set_parser_is_appending_attributes(DOM::Node& input, bool is_appending)
-{
-    as<HTMLInputElement>(input).set_parser_is_appending_attributes(is_appending ? HTMLInputElement::ParserIsAppendingAttributes::Yes : HTMLInputElement::ParserIsAppendingAttributes::No);
 }
 
 bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16View input)
@@ -691,12 +678,6 @@ extern "C" bool ladybird_html_parser_document_is_iframe_srcdoc_document(DOM::Doc
 
 extern "C" void ladybird_html_parser_handle_element_popped(size_t element)
 {
-    // https://html.spec.whatwg.org/multipage/semantics.html#update-a-style-block
-    // When a style element is popped off the stack of open elements of an HTML parser or XML parser,
-    // the user agent must run the update a style block algorithm.
-    if (auto* style_element = as_if<DOM::StyleElementBase>(node_from_html_parser_ffi(element)))
-        style_element->did_pop_off_parser_stack_of_open_elements();
-
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-option-element
     // When an option element is popped off the stack of open elements of an HTML parser or XML parser,
     // the user agent must run maybe clone an option into selectedcontent given the option element.

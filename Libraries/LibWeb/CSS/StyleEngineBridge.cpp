@@ -200,12 +200,24 @@ bool StyleEngine::has_starting_style_rules()
     auto& document = m_style_computer->document();
     if (m_starting_style_rules_checked_generation != document.style_sheet_set_generation()) {
         m_starting_style_rules_checked_generation = document.style_sheet_set_generation();
-        m_document_has_starting_style_rules = document.style_scope().rule_cache().has_starting_style_rules();
+        m_document_has_starting_style_rules = false;
+        m_document_has_size_dependent_starting_style = false;
+        auto check_scope = [&](StyleScope const& scope) {
+            auto const* cache = scope.rule_cache();
+            m_document_has_starting_style_rules |= StyleEngineFFI::style_engine_rule_cache_has_starting_style_rules(cache);
+            m_document_has_size_dependent_starting_style |= StyleEngineFFI::style_engine_rule_cache_has_size_dependent_starting_style(cache);
+        };
+        check_scope(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-            m_document_has_starting_style_rules = m_document_has_starting_style_rules || shadow_root.style_scope().rule_cache().has_starting_style_rules();
+            check_scope(shadow_root.style_scope());
         });
     }
     return m_document_has_starting_style_rules;
+}
+
+bool StyleEngine::has_size_dependent_starting_style()
+{
+    return has_starting_style_rules() && m_document_has_size_dependent_starting_style;
 }
 
 StyleAtomID StyleEngine::intern_atom(Utf16FlyString const& name)
@@ -399,6 +411,14 @@ void StyleEngine::set_custom_highlight_observing_elements(ReadonlySpan<StyleNode
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
     request_frame_for_first_recorded_input(*this, m_style_computer);
     StyleEngineFFI::style_engine_set_custom_highlight_observing_elements(host(), style_nodes, names);
+}
+
+void StyleEngine::set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes)
+{
+    VERIFY(names.size() == classes.size());
+    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
+    request_frame_for_first_recorded_input(*this, m_style_computer);
+    StyleEngineFFI::style_engine_set_view_transition_classes(host(), document_element, names, classes);
 }
 
 void StyleEngine::record_container_query_input_change(StyleNodeID style_node)
@@ -609,7 +629,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
     //               visits them only after one, and a document with many shadow trees pays nothing per update.
     if (m_function_rules_checked_generation != document.style_sheet_set_generation()) {
         m_function_rules_checked_generation = document.style_sheet_set_generation();
-        auto has_function_rules = [](StyleScope const& scope) { return scope.rule_cache().has_functions(); };
+        auto has_function_rules = [](StyleScope const& scope) { return StyleEngineFFI::style_engine_rule_cache_has_functions(scope.rule_cache()); };
         m_document_has_function_rules = has_function_rules(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
             m_document_has_function_rules = m_document_has_function_rules || has_function_rules(shadow_root.style_scope());
@@ -618,9 +638,10 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
     if (m_document_has_function_rules) {
         lent.custom_functions = StyleEngineFFI::style_engine_lent_custom_functions_create();
         auto publish_scope = [&](StyleScope const& scope) {
+            auto const* parent = StyleEngineFFI::rust_style_scope_parent(&scope.node());
             StyleEngineFFI::style_engine_lent_custom_functions_add_scope(
-                lent.custom_functions, host(), scope.rule_cache().handle(), bit_cast<FlatPtr>(&scope),
-                bit_cast<FlatPtr>(scope.parent_style_scope()), scope.style_engine_tree_scope().value());
+                lent.custom_functions, host(), scope.rule_cache(), bit_cast<FlatPtr>(&scope.node()),
+                bit_cast<FlatPtr>(parent), scope.style_engine_tree_scope().value());
         };
         publish_scope(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(shadow_root.style_scope()); });

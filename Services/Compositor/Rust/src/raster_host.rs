@@ -18,15 +18,18 @@ use crate::webgl::host::{
 };
 use crate::window_server::{VideoFrameForWindowServer, frame_has_surface};
 use ak::time::MonotonicTime;
+use libcompositing_rust::display_list::canvas_2d_replay::{Canvas2DPixelWrite, Canvas2DState};
 use libcompositing_rust::display_list::commands::VideoSinkHandle;
-use libcompositing_rust::display_list::commands::{CanvasId, CompositorContextId, DisplayListCommandType};
+use libcompositing_rust::display_list::commands::{
+    Canvas2DColorSpace, CanvasId, CompositorContextId, ImageFrameResourceId,
+};
 use libcompositing_rust::display_list::storage::{
     ListChunk, PackedChunkSize, receive_packed_chunks_from_shared_memory,
 };
 use libcompositing_rust::host::FfiRasterPainter;
 use libcompositing_rust::ipc_types::{Core_AnonymousBuffer, Gfx_AlphaType, Web_Bindings_PredefinedColorSpace};
 use libcompositing_rust::webgl::ImageSource;
-use libgfx_rust::{Color, IntRect, IntSize};
+use libgfx_rust::{Color, IntPoint, IntRect, IntSize};
 use libmedia_rust::video_frame::VideoFrame;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -54,7 +57,7 @@ pub enum SurfaceSampling {
 }
 
 /// Whose resources a painting draws with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PaintingResources {
     Page,
@@ -150,9 +153,9 @@ pub struct LiveContent {
 }
 
 /// What the display list and the visual context tree of a context draw, by their IDs: the fonts and the image frames,
-/// which the host keeps for the context, the video sinks, the SVG images, whose rasters the host keeps, the identities
-/// of the paths that the clips of the tree clip to, and the keys of the layers of the tree that hold a filter or a
-/// backdrop filter, whose clip paths and layer filters the host keeps. Lent for the call it is handed to.
+/// which the host keeps for the context, the video sinks, the identities of the paths that the clips of the tree clip
+/// to, and the keys of the layers of the tree that hold a filter or a backdrop filter, whose clip paths and layer
+/// filters the host keeps. Lent for the call it is handed to.
 #[repr(C)]
 pub struct FfiDrawnResources<'a> {
     pub keep_described_fonts: bool,
@@ -160,7 +163,6 @@ pub struct FfiDrawnResources<'a> {
     pub image_frame_ids: ak::Span<'a, u64>,
     pub video_sink_handles: ak::Span<'a, u64>,
     pub previous_video_sink_handles: ak::Span<'a, u64>,
-    pub vector_image_ids: ak::Span<'a, u64>,
     pub clip_path_identities: ak::Span<'a, u64>,
     pub layer_filter_cache_keys: ak::Span<'a, u64>,
 }
@@ -178,9 +180,11 @@ pub struct FfiWindowServerGpuDevice {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FfiCanvas2DPainter {
-    pub player: *mut c_void,
-    /// Plays a command, whose payload is lent for the call.
-    pub play_command: unsafe extern "C" fn(*mut c_void, DisplayListCommandType, ak::Span<'_, u8>),
+    pub painter: FfiRasterPainter,
+    pub canvas_host: *mut c_void,
+    pub clear: unsafe extern "C" fn(*mut c_void, Color),
+    pub put_image_frame: unsafe extern "C" fn(*mut c_void, ImageFrameResourceId, IntPoint),
+    pub put_pixels: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u32>, IntPoint, IntSize, Canvas2DColorSpace),
 }
 
 #[cfg(unix)]
@@ -308,9 +312,10 @@ pub struct FfiRasterHost {
     /// frames, so the sinks are not asked about.
     pub staged_rasterization_has_resources:
         unsafe extern "C" fn(*mut c_void, u64, u64, ak::Span<'_, u64>, ak::Span<'_, u64>) -> bool,
-    /// Writes the painter that paints into the target of the staged rasterization, with its resources, until
-    /// `finish_staged_rasterization`. Answers false for a target that cannot be painted into.
-    pub begin_staged_rasterization: unsafe extern "C" fn(*mut c_void, u64, u64, *mut FfiRasterPainter) -> bool,
+    /// Writes the painter that paints into the snapshot, or else into the target bitmap of the staged rasterization,
+    /// with its resources, until `finish_staged_rasterization`. Answers false for a target that cannot be painted into.
+    pub begin_staged_rasterization:
+        unsafe extern "C" fn(*mut c_void, u64, u64, *const PaintingSurface, *mut FfiRasterPainter) -> bool,
     /// Ends the painting that began, flushes it into the target, and drops what was staged.
     pub finish_staged_rasterization: unsafe extern "C" fn(*mut c_void, u64, u64),
 
@@ -344,7 +349,7 @@ pub struct FfiRasterHost {
     /// Arguments: the client, the canvas of a context it made, and where the painter is written. The painting lasts
     /// until `end_canvas_2d_painting`.
     pub begin_canvas_2d_painting: unsafe extern "C" fn(*mut c_void, u64, CanvasId, *mut FfiCanvas2DPainter),
-    /// Answers whether the painting sampled a frame of a video on the GPU.
+    /// Answers whether the painting read pixels on the GPU that change outside Skia: a video frame or a WebGL canvas.
     pub end_canvas_2d_painting: unsafe extern "C" fn(*mut c_void) -> bool,
     /// Arguments: the client and the canvas. Makes what the context drew the content the canvas shows, and answers
     /// whether it could.
@@ -913,12 +918,20 @@ impl RasterHost {
         unsafe { (self.0.finish_staged_rasterization)(self.host(), client, token) };
     }
 
-    /// Paints into the target of a staged rasterization through a painter, which `paint` drives, and drops what was
-    /// staged. Answers whether the target was painted.
-    pub fn rasterize_staged(&self, client: u64, token: u64, paint: impl FnOnce(&mut FfiRasterPainter)) -> bool {
+    /// Paints into `snapshot`, or else into the target bitmap of a staged rasterization, through a painter, which
+    /// `paint` drives, and drops what was staged. Answers whether the target was painted.
+    pub fn rasterize_staged(
+        &self,
+        client: u64,
+        token: u64,
+        snapshot: Option<&Rc<PaintingSurface>>,
+        paint: impl FnOnce(&mut FfiRasterPainter),
+    ) -> bool {
         let mut painter = std::mem::MaybeUninit::<FfiRasterPainter>::uninit();
-        // SAFETY: The host outlives this, and writes the painter where it answers true.
-        let began = unsafe { (self.0.begin_staged_rasterization)(self.host(), client, token, painter.as_mut_ptr()) };
+        let snapshot = snapshot.map_or(std::ptr::null(), Rc::as_ptr);
+        // SAFETY: The host outlives this, the snapshot is live, and the host writes the painter where it answers true.
+        let began =
+            unsafe { (self.0.begin_staged_rasterization)(self.host(), client, token, snapshot, painter.as_mut_ptr()) };
         if began {
             // SAFETY: The host wrote the painter.
             paint(unsafe { painter.assume_init_mut() });
@@ -1152,7 +1165,7 @@ impl WebGLHost for RasterHost {
 
     fn video_frame_image(&self, frame: &Arc<VideoFrame>) -> Option<CppObject> {
         let mut image = FfiCppObject::default();
-        // SAFETY: The host outlives this, the frame is alive for the call, and it writes an image or null.
+        // SAFETY: The host outlives this, `frame` borrows an `Arc` of the frame, and the host writes an image or null.
         unsafe { (self.0.video_frame_image)(self.host(), Arc::as_ptr(frame), &raw mut image) };
         // SAFETY: The host handed the image over, if there is one.
         unsafe { CppObject::adopt(image) }
@@ -1242,12 +1255,30 @@ pub struct Canvas2DPainting<'a> {
 }
 
 impl Canvas2DPainting<'_> {
-    pub fn play_command(&self, command_type: DisplayListCommandType, payload: &[u8]) {
-        // SAFETY: The painting has not ended, and the player reads the payload during the call.
-        unsafe { (self.painter.play_command)(self.painter.player, command_type, ak::Span::new(payload)) };
+    pub fn play_tape(&mut self, tape: &[u8], state: &mut Canvas2DState) {
+        let FfiCanvas2DPainter {
+            painter,
+            canvas_host,
+            clear,
+            put_image_frame,
+            put_pixels,
+        } = &mut self.painter;
+        // SAFETY: The painting has not ended, and the host reads the pixels during the call.
+        state.play_tape(tape, painter, |write| unsafe {
+            match write {
+                Canvas2DPixelWrite::Clear(color) => clear(*canvas_host, color),
+                Canvas2DPixelWrite::PutImageFrame(id, position) => put_image_frame(*canvas_host, id, position),
+                Canvas2DPixelWrite::PutPixels {
+                    pixels,
+                    position,
+                    size,
+                    color_space,
+                } => put_pixels(*canvas_host, ak::Span::new(pixels), position, size, color_space),
+            }
+        });
     }
 
-    pub fn end_reporting_whether_video_frames_were_sampled_on_the_gpu(self) -> bool {
+    pub fn end_reporting_whether_it_read_gpu_pixels_that_change_outside_skia(self) -> bool {
         // SAFETY: The host outlives this.
         unsafe { (self.raster.0.end_canvas_2d_painting)(self.raster.host()) }
     }

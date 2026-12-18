@@ -11,7 +11,7 @@
 #include <LibMediaCodecs/FFmpeg/FFmpegHelpers.h>
 #include <LibPlatformFeatures/ProcessFeatures.h>
 
-#ifdef AK_OS_LINUX
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
 #    include <LibMediaCodecs/FFmpeg/SystemFFmpeg.h>
 #endif
 
@@ -148,7 +148,7 @@ FFmpegFunctions const* ladybird_media_ffmpeg_bundled_library()
 
 FFmpegFunctions const* ladybird_media_ffmpeg_system_library()
 {
-#ifdef AK_OS_LINUX
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
     auto const* library = SystemFFmpeg::the();
     if (library == nullptr)
         return nullptr;
@@ -391,6 +391,11 @@ LadybirdMediaFFmpegResult ladybird_media_ffmpeg_decoder_audio_frame_specificatio
     return success();
 }
 
+u32 ladybird_media_ffmpeg_decoder_audio_frame_plane_count_up_to(FFmpegDecoderSession const* session, u32 maximum_plane_count)
+{
+    return audio_frame_plane_count_up_to(session->functions, *session->frame, maximum_plane_count);
+}
+
 void ladybird_media_ffmpeg_decoder_flush(FFmpegDecoderSession* session)
 {
     session->functions.avcodec_flush_buffers(session->codec_context);
@@ -401,7 +406,7 @@ void ladybird_media_ffmpeg_decoder_release_frame(FFmpegDecoderSession* session)
     session->functions.av_frame_unref(session->frame);
 }
 
-#ifdef AK_OS_LINUX
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
 
 void ladybird_media_ffmpeg_load_system_library()
 {

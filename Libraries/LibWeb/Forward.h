@@ -54,10 +54,7 @@ GC_UNTRACED_CAPTURE(URL::Origin);
 
 namespace Web {
 
-class AutoScrollHandler;
 class EventHandler;
-class MiddleButtonScrollHandler;
-class InputEventsTarget;
 class Page;
 class PageClient;
 class Resource;
@@ -390,7 +387,6 @@ class AbortSignal;
 class AbstractElement;
 class AbstractRange;
 class AccessibilityChangeTracker;
-class AccessibilityTreeNode;
 class AnchorNameMap;
 class Attr;
 class CDATASection;
@@ -405,7 +401,6 @@ class DocumentType;
 class DOMEventListener;
 class DOMImplementation;
 class DOMTokenList;
-class EditingHostManager;
 class Element;
 class Event;
 class EventHandler;
@@ -413,7 +408,6 @@ class EventTarget;
 class FragmentDirective;
 class HTMLCollection;
 class IDLEventListener;
-class LiveNodeList;
 class MutationObserver;
 class NamedNodeMap;
 class Node;
@@ -428,7 +422,6 @@ class Range;
 class SelectorQuery;
 class ShadowRoot;
 class SlottableMixin;
-class StaticNodeList;
 class StaticRange;
 class SubtreeInsertionScope;
 class SyntheticPseudoElement;
@@ -441,12 +434,6 @@ enum class UpdateLayoutReason;
 
 using ShadowRootMode = Bindings::ShadowRootMode;
 using SlotAssignmentMode = Bindings::SlotAssignmentMode;
-
-}
-
-namespace Web::Translation {
-
-class DocumentTranslator;
 
 }
 
@@ -557,7 +544,6 @@ namespace Web::HTML {
 enum class CheckIfUnloadingIsCanceledResult;
 enum class HoverUpdatePoint : u8;
 
-class AnimationFrameCallbackDriver;
 class AudioTrack;
 class AudioTrackList;
 class AutoplaySettings;
@@ -578,7 +564,6 @@ class DocumentState;
 class DOMStringList;
 class DOMStringMap;
 class DragDataStore;
-class ElementInternals;
 class EventLoop;
 class External;
 class FormAssociatedElement;
@@ -605,7 +590,6 @@ class HTMLElement;
 class HTMLEmbedElement;
 class HTMLFieldSetElement;
 class HTMLFontElement;
-class HTMLFormControlsCollection;
 class HTMLFormElement;
 class HTMLFrameElement;
 class HTMLFrameSetElement;
@@ -631,7 +615,6 @@ class HTMLObjectElement;
 class HTMLOListElement;
 class HTMLOptGroupElement;
 class HTMLOptionElement;
-class HTMLOptionsCollection;
 class HTMLOutputElement;
 class HTMLParagraphElement;
 class HTMLParamElement;
@@ -679,7 +662,6 @@ class NavigationObserver;
 class Navigator;
 class OffscreenCanvas;
 class PluginArray;
-class RadioNodeList;
 class RemoteNavigable;
 class RemoteWindow;
 class Sanitizer;
@@ -691,10 +673,8 @@ class SharedWorkerGlobalScope;
 class Storage;
 class TextTrack;
 class TextTrackList;
-class Timer;
 class TimeRanges;
 class UserActivation;
-class UserScrollGestureHold;
 class VideoTrack;
 class VideoTrackList;
 class VisibilityStateEntry;
@@ -705,7 +685,6 @@ class Worker;
 class WorkerAgentParent;
 class WorkerEnvironmentSettingsObject;
 class WorkerGlobalScope;
-class Worklet;
 class WorkletEnvironmentSettingsObject;
 class WorkletGlobalScope;
 class WorkerLocation;
@@ -763,7 +742,6 @@ class IntersectionObserver;
 namespace Web::Layout::RustFFI {
 
 struct BegunRead;
-enum class FfiTextCaretMovement : u8;
 
 }
 
@@ -858,12 +836,6 @@ namespace Web::ReferrerPolicy {
 
 }
 
-namespace Web::RequestIdleCallback {
-
-class IdleDeadline;
-
-}
-
 namespace Web::ResourceTiming {
 
 class PerformanceResourceTiming;
@@ -917,6 +889,7 @@ namespace Web::SVG {
 
 class SVGAnimateElement;
 class SVGAnimateMotionElement;
+class SVGAnimateTransformElement;
 class SVGAnimationElement;
 class SVGCircleElement;
 class SVGClipPathElement;
@@ -975,16 +948,9 @@ class UIEvent;
 
 }
 
-namespace Web::ViewTransition {
-
-class ViewTransition;
-
-}
-
 namespace Web::WebAudio {
 
 class AudioBuffer;
-class AudioWorklet;
 class AudioWorkletGlobalScope;
 class AudioWorkletNode;
 class AudioWorkletProcessor;
@@ -996,7 +962,6 @@ class AudioNode;
 class AudioParam;
 class AudioParamMap;
 class AudioScheduledSourceNode;
-class BaseAudioContext;
 class BiquadFilterNode;
 class ControlMessageQueue;
 class ConvolverNode;

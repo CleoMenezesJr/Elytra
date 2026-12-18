@@ -26,6 +26,7 @@ use crate::bytecode::operand::DisposableResourceKind;
 use crate::bytecode::operand::IdentifierTableIndex;
 use crate::bytecode::operand::Operand;
 use crate::bytecode::source_map::SourceOffset;
+use crate::parser::literals::parse_bigint_literal;
 use libjs_parser::base::OutOfStack;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
@@ -36,7 +37,6 @@ use super::context::Generator;
 use super::nodes::*;
 use super::stream::TargetBinding;
 use super::stream::ValKind;
-use crate::bytecode::constant_fold::ascii_code_units_to_string;
 
 /// The operator of an assignment that also computes something.
 pub(super) fn binary_operator_of_assignment(operator: AssignmentOp) -> Option<BinaryOp> {
@@ -76,13 +76,8 @@ pub(super) fn sweep_function_body(generator: &mut Generator<'_>, function: NodeI
     let last_row = function.0 as usize;
     if generator.is_in_generator_function() {
         // NB: The code of a generator starts when something asks for its first value.
-        let start = generator.new_label();
         let undefined = generator.context.constants.add_undefined();
-        generator.put(op::Yield {
-            continuation_label: Some(start),
-            value: undefined,
-        });
-        generator.bind_label(start);
+        generator.suspend(op::Yield { value: undefined });
     }
     generator.sweep_rows(first_row, last_row)?;
     generator.end_disposal();
@@ -121,7 +116,6 @@ impl Generator<'_> {
         let a_column = tree.ast.a;
         let b_column = tree.ast.b;
         let mut declaration_kind = DeclarationKind::Var;
-        let mut declared_ident = None;
         let mut declared_resource = None;
 
         let mut pending_logical = None;
@@ -176,9 +170,8 @@ impl Generator<'_> {
                     let ident = self.declare_binding(Name(a), declaration_kind);
                     // NB: A `var` without an initializer does nothing, not even resolve its name.
                     if declaration_kind != DeclarationKind::Var || tags[row + 1] != tag::DECLARATOR {
-                        self.target_of_declaration(ident);
+                        self.target_of_declaration(ident, declaration_kind);
                     }
-                    declared_ident = Some(ident);
                 }
                 tag::IDENT_TYPEOF => {
                     let ident = self.identifier_of(Name(a));
@@ -305,9 +298,9 @@ impl Generator<'_> {
                 tag::IMPORT_CALL => self.import_call(b != 0),
                 tag::DEBUGGER => self.put(op::Debugger {}),
                 tag::BIGINT => {
-                    let literal = tree.source_units(positions[row], a);
-                    let digits = crate::ast::bigint_literal_digits(literal);
-                    self.value_of_bigint(ascii_code_units_to_string(digits).expect("the digits of a BigInt are ASCII"));
+                    let value = parse_bigint_literal(tree.source_units(positions[row], a));
+                    let operand = self.context.constants.add_bigint(value);
+                    self.value_of_constant(operand);
                 }
                 tag::TAGGED_TEMPLATE => {
                     let elements = tree.node_list(tree.node_a(NodeId(b))).len();
@@ -351,8 +344,8 @@ impl Generator<'_> {
                 }
                 tag::SEQUENCE => self.sequence(tree.node_list(a).len()),
                 tag::ARRAY => self.array(tree.node_list(a).len()),
-                tag::MARK_OBJECT => self.object_begin(a != 0),
-                tag::OBJECT => self.object_end(),
+                tag::MARK_OBJECT => self.object_begin(a),
+                tag::OBJECT => {}
                 tag::SHORTHAND => {
                     let key = self.intern_property_key(Name(a));
                     self.object_property(key);
@@ -380,10 +373,7 @@ impl Generator<'_> {
                 }
                 tag::FUNCTION_DECL => {}
                 tag::EXPR_STMT => self.end_of_expression_statement(),
-                tag::DECLARATOR => {
-                    let ident = declared_ident.take().expect("a declarator comes after its name");
-                    self.declare(ident, b != 0, declaration_kind, declared_resource);
-                }
+                tag::DECLARATOR => self.declare(b != 0, declaration_kind, declared_resource),
                 tag::VAR | tag::LET | tag::CONST | tag::USING | tag::AWAIT_USING | tag::EMPTY => {}
                 tag::MARK_IF_TEST => {
                     self.reset_completion();

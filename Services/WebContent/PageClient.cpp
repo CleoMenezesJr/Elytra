@@ -276,7 +276,7 @@ void PageClient::set_has_focus(bool has_focus)
     // document the page hosts records again, which records the output that read the focus state again.
     for (auto const& navigable : page().hosted_navigables()) {
         if (!has_focus)
-            navigable->event_handler().release_held_scroll_key();
+            navigable->release_held_scroll_key();
         auto document = navigable->active_document();
         if (!document)
             continue;
@@ -577,6 +577,16 @@ void PageClient::set_preferred_color_scheme(Web::CSS::PreferredColorScheme color
     page().invalidate_style_for_preference_change();
 }
 
+void PageClient::set_screen_rects(Vector<Web::DevicePixelRect> const& rects, Vector<Web::DevicePixelRect> const& available_rects, size_t main_screen_index)
+{
+    auto changed = m_all_screen_rects != rects || m_main_screen_index != main_screen_index;
+    m_all_screen_rects = rects;
+    m_all_available_screen_rects = available_rects;
+    m_main_screen_index = main_screen_index;
+    if (changed)
+        page().invalidate_style_for_preference_change();
+}
+
 void PageClient::set_screen_shows_high_dynamic_range(bool screen_shows_high_dynamic_range)
 {
     if (m_screen_shows_high_dynamic_range == screen_shows_high_dynamic_range)
@@ -595,11 +605,6 @@ void PageClient::set_preferred_motion(Web::CSS::PreferredMotion motion)
 {
     m_preferred_motion = motion;
     page().invalidate_style_for_preference_change();
-}
-
-void PageClient::set_is_scripting_enabled(bool is_scripting_enabled)
-{
-    page().set_is_scripting_enabled(is_scripting_enabled);
 }
 
 void PageClient::set_window_position(Web::DevicePixelPoint position)
@@ -741,7 +746,10 @@ void PageClient::device_pixels_per_css_pixel_did_change()
     for (auto const& navigable : page().hosted_navigables()) {
         if (!navigable->is_local_root())
             navigable->set_viewport_size(navigable->viewport_rect().size(), Web::InvalidateDisplayList::PaintCommandsAndHitTestList);
+        if (auto document = navigable->active_document())
+            document->record_style_environment_change(Web::DOM::StyleEnvironmentChange::DevicePixelRatio | Web::DOM::StyleEnvironmentChange::MediaFeatures);
     }
+    request_frame();
 }
 
 void PageClient::set_hosted_root_viewport(Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize const& size, Web::DevicePixelRect const& viewport_intersection, double device_pixel_ratio)
@@ -1051,14 +1059,42 @@ void PageClient::report_preferred_size_if_changed()
     if (!size_of_content.has_value())
         return;
 
-    // NB: The browser keeps a popup within 800x600 CSS pixels, so nothing larger is worth asking for. Clamping first also
-    //     keeps rounding up from overflowing on a huge size.
-    auto clamped = [](Web::CSSPixels length, int maximum) { return ceil(clamp(length, Web::CSSPixels(0), Web::CSSPixels(maximum))).to_int(); };
+    // NB: The browser sizes the popup in the pixels of its own UI, in which the page's CSS pixels are as big as the
+    //     zoom level makes them, so the size is zoomed as well. Otherwise a page as tall as its viewport shrinks it at
+    //     every layout. Such a page measures what the zoomed size gives back in CSS pixels, which are rounded to the
+    //     smallest CSS length, so a size less than that length, zoomed, over a whole pixel is taken as that pixel, or
+    //     the popup grows a pixel at every layout. The browser keeps a popup within 800x600 such pixels, so nothing
+    //     larger is worth asking for. Clamping first also keeps rounding up from overflowing on a huge size.
+    auto clamped = [&](Web::CSSPixels length, int maximum) {
+        auto zoomed = clamp(length.to_double() * m_zoom_level, 0.0, static_cast<double>(maximum));
+        auto rounding_error = Web::CSSPixels::smallest_positive_value().to_double() * m_zoom_level;
+        if (zoomed - floor(zoomed) < rounding_error)
+            return static_cast<int>(floor(zoomed));
+        return static_cast<int>(ceil(zoomed));
+    };
     Gfx::IntSize size { clamped(size_of_content->width(), 800), clamped(size_of_content->height(), 600) };
     if (m_last_reported_preferred_size == size)
         return;
     m_last_reported_preferred_size = size;
     client().async_did_change_preferred_size(m_id, size);
+}
+
+// The browser shows the popup of an extension once it has something to show. Many popups stay blank, or transparent,
+// until the background page of their extension answers them, which may be long after they loaded.
+void PageClient::report_first_paints()
+{
+    if (m_has_reported_first_contentful_paint || !page().is_extension_popup() || !page().has_local_traversable())
+        return;
+    auto document = page().local_traversable()->active_document();
+    if (!document)
+        return;
+    if (document->has_reported_first_contentful_paint()) {
+        m_has_reported_first_contentful_paint = true;
+        client().async_did_first_paint(m_id, document->id(), true);
+    } else if (!m_has_reported_first_paint && document->has_reported_first_paint()) {
+        m_has_reported_first_paint = true;
+        client().async_did_first_paint(m_id, document->id(), false);
+    }
 }
 
 bool PageClient::has_rendering_opportunity() const
@@ -1070,6 +1106,7 @@ void PageClient::did_finish_rendering_update()
 {
     m_rendering_opportunity_for_current_update = false;
     report_preferred_size_if_changed();
+    report_first_paints();
     if (m_rendering_opportunity_granted) {
         deliver_granted_rendering_opportunity();
         return;
@@ -1224,6 +1261,8 @@ void PageClient::page_did_middle_click_link(Web::HTML::PreparedNavigationDescrip
 void PageClient::page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document& document)
 {
     clear_pending_dom_mutations();
+    m_has_reported_first_paint = false;
+    m_has_reported_first_contentful_paint = false;
 
     if (m_web_ui && &m_web_ui->document() != &document)
         m_web_ui.clear();
@@ -1248,12 +1287,14 @@ void PageClient::page_did_finish_loading(Web::HTML::CrossProcessId navigable_id,
 {
     // The UI announces the load from the accessibility tree it holds, so send it the changes still waiting first: They
     // arrive ahead of the load finishing.
-    if (m_accessibility_update_timer && m_accessibility_update_timer->is_active() && page().accessibility_interested()) {
+    auto update_is_waiting = (m_accessibility_update_timer && m_accessibility_update_timer->is_active()) || m_accessibility_publish_is_queued;
+    if (update_is_waiting && page().accessibility_interested()) {
         m_accessibility_update_timer->stop();
+        m_accessibility_publish_is_queued = false;
         publish_accessibility_tree(false);
     }
     client().async_did_finish_loading(m_id, navigable_id, document_id);
-    // NB: A popup that is not shown yet has no rendering updates, and the browser needs its size to show it.
+    // The browser may hear that a popup has loaded before the popup renders, and needs its size to show it.
     report_preferred_size_if_changed();
 }
 
@@ -1295,9 +1336,17 @@ void PageClient::schedule_accessibility_tree_update(AccessibilityUpdateDelay del
 
     if (!m_accessibility_update_timer) {
         m_accessibility_update_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(200), [this] {
-            if (m_is_closed || !page().accessibility_interested())
+            if (m_is_closed || !page().accessibility_interested() || m_accessibility_publish_is_queued)
                 return;
-            publish_accessibility_tree(false);
+
+            // The clock lanes only record frames beside a task, so the tree is built in one: the page keeps painting
+            // where the compositor scrolls to while a large tree is built.
+            m_accessibility_publish_is_queued = true;
+            Web::HTML::queue_a_task(Web::HTML::Task::Source::Unspecified, Web::HTML::main_thread_event_loop(), nullptr, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }), [](auto& self) {
+                if (!exchange(self->m_accessibility_publish_is_queued, false) || self->m_is_closed || !self->page().accessibility_interested())
+                    return;
+                self->publish_accessibility_tree(false);
+            }));
         });
     }
 
@@ -1820,9 +1869,9 @@ void PageClient::page_did_request_dismiss_dialog()
     client().async_did_request_dismiss_dialog(m_id);
 }
 
-void PageClient::page_did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> const& icon_url, Gfx::Bitmap const& favicon, Web::HTML::FaviconChangeCause cause)
+void PageClient::page_did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> const& icon_url, Optional<Gfx::Bitmap const&> favicon, Web::HTML::FaviconChangeCause cause)
 {
-    client().async_did_change_favicon(m_id, document_id, icon_url, favicon.to_shareable_bitmap(), cause);
+    client().async_did_change_favicon(m_id, document_id, icon_url, favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }), cause);
 }
 
 Optional<Core::SharedVersion> PageClient::page_did_request_document_cookie_version(Core::SharedVersionIndex document_index)
@@ -2460,14 +2509,19 @@ void PageClient::request_file(Web::FileRequest file_request)
     client().request_file(m_id, move(file_request));
 }
 
-void PageClient::request_extension_resource(URL::URL const& url, StringView method, Optional<Web::HTML::CrossProcessId> client_document_id, Optional<URL::URL> const& document_url, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, ExtensionResourceCallback on_complete)
+void PageClient::request_extension_resource(URL::URL const& url, StringView method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> const& document_url, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, ExtensionResourceCallback on_complete)
 {
-    client().request_extension_resource(m_id, url, method, client_document_id, document_url, url_that_redirected, web_request_type, move(on_complete));
+    client().request_extension_resource(m_id, url, method, client_document_id, has_origin_of_url_unlike_client, document_url, url_that_redirected, web_request_type, move(on_complete));
 }
 
 void PageClient::page_did_send_extension_api_request(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 request_id, String namespace_name, String function_name, String arguments_json)
 {
     client().async_did_send_extension_api_request(m_id, document_id, move(content_script_extension_uuid), request_id, move(namespace_name), move(function_name), move(arguments_json));
+}
+
+void PageClient::page_did_control_extension_response_filter(Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ReadonlyBytes data)
+{
+    client().async_did_control_extension_response_filter(m_id, document_id, filter_id, command, argument, data);
 }
 
 void PageClient::page_did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error)
@@ -2544,9 +2598,9 @@ void PageClient::page_did_close_select_dropdown()
     client().async_did_close_select_dropdown(m_id);
 }
 
-void PageClient::page_did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Web::CSSPixelPoint content_position, Web::CSSPixels minimum_width, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items)
+void PageClient::page_did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Web::DevicePixelRect select_rect, Web::CSSPixels item_font_size, Vector<Web::HTML::SelectItem> items)
 {
-    client().async_did_request_select_dropdown(m_id, request_id, local_root_id, page().css_to_device_point(content_position).to_type<int>(), minimum_width * device_pixels_per_css_pixel(), static_cast<float>(item_font_size * device_pixels_per_css_pixel()), items);
+    client().async_did_request_select_dropdown(m_id, request_id, local_root_id, select_rect.to_type<int>(), static_cast<float>(item_font_size * device_pixels_per_css_pixel()), items);
 }
 
 void PageClient::page_did_change_theme_color(Gfx::Color color)
@@ -2787,9 +2841,9 @@ Web::PageClient::StartedWorkerAgent PageClient::start_worker_agent(Web::HTML::Wo
     return { response->agent_id(), response->is_hosted_in_caller_process() };
 }
 
-RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageClient::start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&& request)
+RefPtr<Web::HTML::DedicatedWorkerThreadLink> PageClient::start_dedicated_worker(Web::HTML::WorkerAgentStartRequest&& request, Optional<Web::CompositorContextId> display_tick_context_id)
 {
-    auto started_thread = WebWorker::start_dedicated_worker_thread(request.owner_token);
+    auto started_thread = WebWorker::start_dedicated_worker_thread(request.owner_token, display_tick_context_id);
     if (started_thread.is_error()) {
         dbgln("Unable to start a dedicated worker: {}", started_thread.error());
         return {};

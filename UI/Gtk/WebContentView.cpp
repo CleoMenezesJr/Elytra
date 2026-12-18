@@ -120,8 +120,13 @@ WebContentView::WebContentView(Optional<u64> hub_view_id, WebView::IsPrivate is_
 
     // NB: The options show in a menu of the system's, in the system's font, as the GNOME HIG has menus. The font size
     //     of the select is the page's look, which the Qt frontend copies into its own menu.
-    on_request_select_dropdown = [this](u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, float, Vector<Web::HTML::SelectItem> items) {
-        show_select_dropdown(request_id, content_position, minimum_width, items);
+    on_request_select_dropdown = [this](u64 request_id, Gfx::IntRect select_rect, float, Vector<Web::HTML::SelectItem> items) {
+        // FIXME: Offer the suggestions of a datalist as the user types, in a popover that leaves the focus in the input.
+        if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
+            select_dropdown_closed(request_id, {});
+            return;
+        }
+        show_select_dropdown(request_id, select_rect, items);
     };
 
     // NB: The page closes the dropdown, as when the select goes away, and so hears of no choice.
@@ -213,6 +218,8 @@ Hub::View::InitialState WebContentView::initial_state_for(GtkWidget*, WebView::I
         // NB: Wayland does not tell a window where the screens are.
         .screen_rects = {},
         .owner_view_id = {},
+        // NB: Each view shows its own frames in its widget, so none has a page host.
+        .page_host_id = {},
         .websites_prefer_dark = websites_prefer_dark(),
     };
 }
@@ -821,6 +828,28 @@ bool WebContentView::input_method_delete_surrounding(int offset, int n_chars)
     return true;
 }
 
+// NB: The field's input mode tells the input method, and so the on-screen keyboard, what the field takes.
+static GtkInputPurpose input_purpose_for(Web::HTML::InputMode mode)
+{
+    switch (mode) {
+    case Web::HTML::InputMode::Telephone:
+        return GTK_INPUT_PURPOSE_PHONE;
+    case Web::HTML::InputMode::URL:
+        return GTK_INPUT_PURPOSE_URL;
+    case Web::HTML::InputMode::Email:
+        return GTK_INPUT_PURPOSE_EMAIL;
+    case Web::HTML::InputMode::Numeric:
+        return GTK_INPUT_PURPOSE_DIGITS;
+    case Web::HTML::InputMode::Decimal:
+        return GTK_INPUT_PURPOSE_NUMBER;
+    case Web::HTML::InputMode::None:
+    case Web::HTML::InputMode::Text:
+    case Web::HTML::InputMode::Search:
+        return GTK_INPUT_PURPOSE_FREE_FORM;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 void WebContentView::update_input_method()
 {
     auto const& state = input_method_state();
@@ -831,7 +860,12 @@ void WebContentView::update_input_method()
         return;
     }
     // NB: A password does not go to an input method, which could learn it.
-    g_object_set(m_im_context, "input-purpose", state.is_sensitive ? GTK_INPUT_PURPOSE_PASSWORD : GTK_INPUT_PURPOSE_FREE_FORM, nullptr);
+    // NB: A page that shows a keyboard of its own asks for none with inputmode=none.
+    auto hints = state.input_mode == Web::HTML::InputMode::None ? GTK_INPUT_HINT_INHIBIT_OSK : GTK_INPUT_HINT_NONE;
+    g_object_set(m_im_context,
+        "input-purpose", state.is_sensitive ? GTK_INPUT_PURPOSE_PASSWORD : input_purpose_for(state.input_mode),
+        "input-hints", hints,
+        nullptr);
     if (state.caret_rect.has_value()) {
         auto device_pixel_ratio = this->device_pixel_ratio();
         auto const& caret = *state.caret_rect;
@@ -871,7 +905,12 @@ void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, guint keyval
     enqueue_input_event(move(event));
 }
 
-GtkWidget* WebContentView::show_popover_menu(GMenuModel* model, GActionGroup* actions, char const* prefix, Gfx::IntPoint device_position, int minimum_width)
+GtkWidget* WebContentView::show_popover_menu(GMenuModel* model, GActionGroup* actions, char const* prefix, Gfx::IntPoint device_position)
+{
+    return show_popover_menu(model, actions, prefix, Gfx::IntRect { device_position, { 1, 1 } }, false);
+}
+
+GtkWidget* WebContentView::show_popover_menu(GMenuModel* model, GActionGroup* actions, char const* prefix, Gfx::IntRect device_rect, bool takes_width)
 {
     gtk_widget_insert_action_group(widget(), prefix, actions);
 
@@ -880,15 +919,15 @@ GtkWidget* WebContentView::show_popover_menu(GMenuModel* model, GActionGroup* ac
     gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE);
     gtk_widget_set_halign(popover, GTK_ALIGN_START);
     gtk_popover_set_position(GTK_POPOVER(popover), GTK_POS_BOTTOM);
-    if (minimum_width > 0)
-        gtk_widget_set_size_request(popover, static_cast<int>(minimum_width / device_pixel_ratio()), -1);
-
     auto device_pixel_ratio = this->device_pixel_ratio();
+    if (takes_width)
+        gtk_widget_set_size_request(popover, static_cast<int>(device_rect.width() / device_pixel_ratio), -1);
+
     GdkRectangle rect {
-        static_cast<int>(device_position.x() / device_pixel_ratio),
-        static_cast<int>(device_position.y() / device_pixel_ratio),
-        1,
-        1,
+        static_cast<int>(device_rect.x() / device_pixel_ratio),
+        static_cast<int>(device_rect.y() / device_pixel_ratio),
+        max(1, static_cast<int>(device_rect.width() / device_pixel_ratio)),
+        max(1, static_cast<int>(device_rect.height() / device_pixel_ratio)),
     };
     gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rect);
     gtk_popover_popup(GTK_POPOVER(popover));
@@ -991,7 +1030,7 @@ void WebContentView::show_context_menu(MenuBuilder& menu, Gfx::IntPoint device_p
         this);
 }
 
-void WebContentView::show_select_dropdown(u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> const& items)
+void WebContentView::show_select_dropdown(u64 request_id, Gfx::IntRect select_rect, Vector<Web::HTML::SelectItem> const& items)
 {
     // NB: Each request hears back once, so the request that a new one replaces closes without a choice.
     if (m_select_dropdown_request_id.has_value())
@@ -1019,12 +1058,14 @@ void WebContentView::show_select_dropdown(u64 request_id, Gfx::IntPoint content_
                     add_option(option);
                 menu.add_section();
             },
-            [&](Web::HTML::SelectItemSeparator const&) { menu.add_section(); });
+            [&](Web::HTML::SelectItemSeparator const&) { menu.add_section(); },
+            [&](Web::HTML::DataListSuggestion const&) {});
     }
 
     auto* model = menu.take_menu();
     auto* actions = menu.take_actions();
-    m_select_dropdown = show_popover_menu(model, actions, "select", content_position, minimum_width);
+    // NB: The menu points at the whole select, so GTK opens it above the select when there is no room below.
+    m_select_dropdown = show_popover_menu(model, actions, "select", select_rect, true);
     g_object_unref(model);
     g_object_unref(actions);
 

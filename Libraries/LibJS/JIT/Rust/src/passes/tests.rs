@@ -20,13 +20,17 @@ fn verify(graph: &Graph) -> Result<(), String> {
     verify_with(graph, &crate::test_work()).map_err(|errors| errors.to_string())
 }
 
+fn run_with_dominators(pass: super::DominatorPass, graph: &mut Graph) {
+    let work = crate::test_zone();
+    pass(graph, work, &mut Dominators::new_in(work));
+}
+
 fn node<'z>(graph: &mut Graph<'z>, op: Op<'z>, inputs: Vec<NodeId>, repr: Option<Repr>) -> NodeId {
     graph.add_node(Node {
         op,
         inputs: graph.list(&inputs),
         repr,
         frame_state: None,
-        pc: 0,
     })
 }
 
@@ -350,7 +354,7 @@ fn element_counts_move_out_of_loops_that_only_store_elements() {
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
 
-    super::licm::run(&mut graph, crate::test_zone());
+    run_with_dominators(super::licm::run, &mut graph);
     assert!(graph.blocks[0].body.contains(&length), "{:?}", graph.blocks);
     assert_eq!(graph.blocks[1].body, vec![store]);
 }
@@ -409,9 +413,80 @@ fn loads_of_slots_that_nothing_writes_move_out_of_loops_that_call() {
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
 
-    super::licm::run(&mut graph, crate::test_zone());
+    run_with_dominators(super::licm::run, &mut graph);
     assert_eq!(graph.blocks[0].body, vec![unwritten], "{:?}", graph.blocks);
     assert_eq!(graph.blocks[1].body, vec![written, call]);
+    verify(&graph).unwrap();
+}
+
+fn direct_getter(field: crate::snapshot::DirectGetterField) -> &'static crate::snapshot::DirectGetter {
+    crate::test_zone().alloc(crate::snapshot::DirectGetter {
+        class: crate::snapshot::DirectGetterClass {
+            host: 0x1234,
+            ..Default::default()
+        },
+        wrapper_implementation: 8,
+        wrappers: Default::default(),
+        field,
+    })
+}
+
+#[test]
+fn direct_getter_loads_are_reused_until_a_call_may_change_the_field() {
+    let mut graph = Graph::default();
+    graph.add_block(Block::default());
+    let object = node(&mut graph, Op::LoadSlot { slot: 0 }, vec![], Some(Repr::Tagged));
+    let address = node(&mut graph, Op::CellAddress, vec![object], Some(Repr::Pointer));
+    let state = graph.add_frame_state(crate::ir::FrameState {
+        executable: 0,
+        pc: 0,
+        mode: crate::code::ResumeMode::ResumeAt,
+        values: ak::ZoneVec::new_in(crate::test_zone()),
+        in_frame: ak::ZoneVec::new_in(crate::test_zone()),
+        parent: None,
+        passed_argument_count: None,
+        legacy_arguments: 0..0,
+    });
+    let load = |graph: &mut Graph, getter, immutable| {
+        let op = Op::LoadDirectGetter {
+            getter: crate::snapshot::CellId::from_address(getter),
+            descriptor: direct_getter(if immutable {
+                crate::snapshot::DirectGetterField::immutable(16, crate::snapshot::FieldKind::Uint16)
+            } else {
+                crate::snapshot::DirectGetterField::new(16, crate::snapshot::FieldKind::Uint16)
+            }),
+        };
+        node(graph, op, vec![address], Some(Repr::Int32))
+    };
+    let first = load(&mut graph, 8, false);
+    let other = load(&mut graph, 16, false);
+    let constant = load(&mut graph, 24, true);
+    let second = load(&mut graph, 8, false);
+    let call = node(
+        &mut graph,
+        Op::Generic {
+            opcode: crate::bytecode::OpCode::Call,
+            executable: 0,
+            pc: 0,
+        },
+        vec![],
+        None,
+    );
+    let third = load(&mut graph, 8, false);
+    let still_constant = load(&mut graph, 24, true);
+    graph.blocks[0].body.extend([object, address]);
+    for id in [first, other, constant, second, call, third, still_constant] {
+        graph.nodes[id.index()].frame_state = Some(state);
+        graph.blocks[0].body.push(id);
+    }
+    let ret = node(&mut graph, Op::Return, vec![object], None);
+    graph.blocks[0].control = Some(ret);
+    verify(&graph).unwrap();
+    super::check_elimination::run(&mut graph, crate::test_zone(), &mut crate::test_steps());
+    assert_eq!(
+        graph.blocks[0].body.as_slice(),
+        &[object, address, first, other, constant, call, third]
+    );
     verify(&graph).unwrap();
 }
 
@@ -551,7 +626,7 @@ fn typed_array_storage_metadata_moves_out_of_loops_that_also_grow_an_array() {
     let ret = node(&mut graph, Op::Return, vec![object], None);
     graph.blocks[2].control = Some(ret);
     verify(&graph).unwrap();
-    super::licm::run(&mut graph, crate::test_zone());
+    run_with_dominators(super::licm::run, &mut graph);
     for metadata in [length, offset, data] {
         assert!(graph.blocks[0].body.contains(&metadata));
     }
@@ -789,9 +864,17 @@ fn check_elimination_revisits_a_block_when_a_back_edge_brings_fewer_facts() {
     check_across_back_edges([Some(3), Some(4), None, Some(2), Some(3)]);
 }
 
+/// The edge from b3 to b2 changes first, but b6 also has a backward edge.
+/// Its facts must still reach b4. The edges into b7 can wait until both
+/// backward edges have settled.
+#[test]
+fn check_elimination_waits_for_the_last_backward_edge() {
+    check_across_back_edges([Some(3), Some(5), Some(7), Some(2), Some(7), Some(6), Some(4), None]);
+}
+
 /// Each block jumps to the given target, except the one that returns.
 /// Check an object at the normal entry and again just before returning.
-fn check_across_back_edges(targets: [Option<usize>; 5]) {
+fn check_across_back_edges<const N: usize>(targets: [Option<usize>; N]) {
     let mut graph = Graph::default();
     for _ in targets {
         graph.add_block(Block::default());
@@ -860,6 +943,124 @@ fn simplification_removes_integer_double_round_trips() {
             Some(crate::ir::value::int32(-1))
         );
     }
+}
+
+#[test]
+fn truthiness_of_a_wrapper_link_checks_the_osr_input_once() {
+    use crate::code::Dependency;
+
+    // A link and an interpreter value enter b2, which branches on their phi.
+    let mut graph = Graph::default();
+    for predecessors in [
+        vec![],
+        vec![],
+        vec![BlockId(0), BlockId(1)],
+        vec![BlockId(2)],
+        vec![BlockId(2)],
+        vec![BlockId(2)],
+    ] {
+        graph.add_block(Block {
+            predecessors: graph.list(&predecessors),
+            ..Block::default()
+        });
+    }
+    let state = graph.add_frame_state(crate::ir::FrameState {
+        executable: 0,
+        pc: 0,
+        mode: crate::code::ResumeMode::ResumeAt,
+        values: ak::ZoneVec::new_in(crate::test_zone()),
+        in_frame: ak::ZoneVec::new_in(crate::test_zone()),
+        parent: None,
+        passed_argument_count: None,
+        legacy_arguments: 0..0,
+    });
+    let object = node(&mut graph, Op::LoadSlot { slot: 0 }, vec![], Some(Repr::Tagged));
+    let address = node(&mut graph, Op::CellAddress, vec![object], Some(Repr::Pointer));
+    let link = node(
+        &mut graph,
+        Op::LoadDirectGetter {
+            getter: crate::snapshot::CellId::from_address(8),
+            descriptor: direct_getter(crate::snapshot::DirectGetterField::new(
+                16,
+                crate::snapshot::FieldKind::CompressedPointer,
+            )),
+        },
+        vec![address],
+        Some(Repr::Tagged),
+    );
+    graph.nodes[link.index()].frame_state = Some(state);
+    graph.blocks[0].body.extend([object, address, link]);
+    let slot = node(&mut graph, Op::LoadSlot { slot: 1 }, vec![], Some(Repr::Tagged));
+    graph.blocks[1].body.push(slot);
+    graph.osr_entries.push((0, BlockId(1)));
+    for block in 0..2 {
+        let jump = node(&mut graph, Op::Jump { target: BlockId(2) }, vec![], None);
+        graph.blocks[block].control = Some(jump);
+    }
+    let phi = node(&mut graph, Op::Phi, vec![link, slot], Some(Repr::Tagged));
+    let branch = node(
+        &mut graph,
+        Op::BranchTruthy {
+            if_true: BlockId(3),
+            if_false: BlockId(4),
+            fallback: BlockId(5),
+        },
+        vec![phi],
+        None,
+    );
+    graph.blocks[2].start_frame_state = Some(state);
+    graph.blocks[2].phis.push(phi);
+    graph.blocks[2].control = Some(branch);
+    for block in 3..6 {
+        let ret = node(&mut graph, Op::Return, vec![phi], None);
+        graph.blocks[block].control = Some(ret);
+    }
+    verify(&graph).unwrap();
+    super::simplify::run(&mut graph, crate::test_zone());
+    assert!(matches!(graph.node(branch).op, Op::BranchTruthy { .. }));
+    graph.dependencies.push(Dependency::NoHtmlDdaObjects);
+    graph.exit_sites.push((0, 0, crate::code::ExitKind::BadType));
+    super::simplify::run(&mut graph, crate::test_zone());
+    assert!(matches!(graph.node(branch).op, Op::BranchTruthy { .. }));
+    assert_eq!(graph.node(phi).inputs[1], slot);
+    graph.exit_sites.clear();
+    super::simplify::run(&mut graph, crate::test_zone());
+    verify(&graph).unwrap();
+    assert!(matches!(
+        graph.node(branch).op,
+        Op::Branch {
+            condition: BranchCondition::Object,
+            ..
+        }
+    ));
+    let check = graph.node(phi).inputs[1];
+    assert_eq!(graph.node(check).op, Op::CheckObjectOrNull);
+    assert_eq!(graph.node(check).inputs[0], slot);
+    assert!(graph.blocks[1].body.contains(&check));
+}
+
+#[test]
+fn uses_in_the_body_and_control_share_a_box_of_an_unboxed_phi() {
+    let (mut graph, condition) = diamond();
+    let phi = graph.blocks[3].phis[0];
+    let one = graph.constant(crate::ir::value::int32(1));
+    let two = graph.constant(crate::ir::value::int32(2));
+    graph.nodes[phi.index()].inputs.assign(&[one, two]);
+    let check = graph.add(Op::CheckInt32, &[phi], Some(Repr::Int32));
+    let same = graph.add(Op::SameValue, &[condition, phi], Some(Repr::Bool));
+    graph.blocks[3].body.assign(&[check, same]);
+    let ret = graph.blocks[3].control.unwrap();
+
+    super::representation::run(&mut graph, crate::test_zone());
+
+    assert_eq!(graph.node(phi).repr, Some(Repr::Int32));
+    let boxed = graph.blocks[3].body[0];
+    assert_eq!(graph.blocks[3].body, [boxed, same]);
+    assert_eq!(graph.node(boxed).op, Op::BoxInt32);
+    assert_eq!(graph.node(boxed).inputs, [phi]);
+    assert_eq!(graph.node(same).inputs, [condition, boxed]);
+    assert_eq!(graph.node(ret).inputs, [boxed]);
+    verify(&graph).unwrap();
 }
 
 #[test]
@@ -1125,7 +1326,7 @@ fn hoisted_checks_gate_exits_by_the_loop_headers_executable() {
         graph.blocks[2].control = Some(ret);
         graph.exit_sites.push((failed_executable, 77, ExitKind::NotObject));
         verify(&graph).unwrap();
-        super::licm::run(&mut graph, crate::test_zone());
+        run_with_dominators(super::licm::run, &mut graph);
         verify(&graph).unwrap();
         assert_eq!(graph.blocks[0].body.contains(&check), failed_executable == 0);
         let recovery = graph.frame_state(graph.node(check).frame_state.unwrap());
@@ -1163,6 +1364,35 @@ fn control_flow_cleanup_preserves_duplicate_edges_and_phi_input_order() {
     super::edit::clean_up_control_flow(&mut graph, crate::test_zone());
     assert_eq!(graph.blocks[1].predecessors, [BlockId(0), BlockId(0)]);
     assert_eq!(graph.node(phi).inputs, values[..2]);
+}
+
+#[test]
+fn remove_unreachable_blocks_drops_a_loop_with_no_way_in() {
+    // Every block after the entry has a predecessor, but b2 and b3 only reach each other.
+    let mut graph = Graph::default();
+    for (predecessors, target) in [
+        (vec![], 1),
+        (vec![BlockId(0), BlockId(1)], 1),
+        (vec![BlockId(3)], 3),
+        (vec![BlockId(2)], 2),
+    ] {
+        let control = node(
+            &mut graph,
+            Op::Jump {
+                target: BlockId(target),
+            },
+            vec![],
+            None,
+        );
+        graph.add_block(Block {
+            predecessors: graph.list(&predecessors),
+            control: Some(control),
+            ..Block::default()
+        });
+    }
+    super::edit::remove_unreachable_blocks(&mut graph, crate::test_zone());
+    assert_eq!(graph.blocks.len(), 2);
+    assert_eq!(graph.blocks[1].predecessors, [BlockId(0), BlockId(1)]);
 }
 
 #[test]
@@ -1328,7 +1558,7 @@ fn overflow_checks_removed_by_bounds_checks_check_the_counters_of_their_counts()
         graph.blocks[5].control = Some(ret);
 
         verify(&graph).unwrap();
-        super::bounds_check_elimination::run(&mut graph, crate::test_zone());
+        run_with_dominators(super::bounds_check_elimination::run, &mut graph);
         verify(&graph).unwrap();
 
         let guarded = graph.blocks[1].body.iter().any(|node| {
@@ -1339,4 +1569,123 @@ fn overflow_checks_removed_by_bounds_checks_check_the_counters_of_their_counts()
         assert_eq!(guarded, !failed_before);
         assert_eq!(wrapping, !failed_before);
     }
+}
+
+#[test]
+fn another_dead_code_sweep_depends_on_changes_to_the_graph() {
+    use super::{Run, run_pass};
+    let mut work = crate::test_work();
+    let mut steps = crate::test_steps();
+    let mut sweep = |graph: &mut Graph, pass, mut needed| {
+        run_pass(pass, graph, &mut work, &mut steps, &mut needed).unwrap();
+        needed
+    };
+    let (mut graph, condition) = diamond();
+    let needed = sweep(&mut graph, Run::DeadCodeElimination, true);
+    assert!(!needed);
+    assert!(!sweep(&mut graph, Run::EscapeAnalysis, needed));
+
+    let allocation = graph.add(
+        Op::AllocateObject {
+            shape: crate::snapshot::CellId::from_address(1),
+            property_count: 0,
+            reserve: 0,
+        },
+        &[],
+        Some(Repr::Tagged),
+    );
+    graph.blocks[0].body.push(allocation);
+    assert!(sweep(&mut graph, Run::EscapeAnalysis, false));
+    assert!(!graph.blocks[0].body.contains(&allocation));
+
+    let guard = graph.add(Op::AssumeLegacyArgumentsUnread, &[], None);
+    graph.blocks[0].body.push(guard);
+    graph.legacy_arguments_guards.push((guard, graph.list(&[condition])));
+    assert!(sweep(&mut graph, Run::EscapeAnalysis, false));
+    assert!(!graph.blocks[0].body.contains(&guard));
+
+    // Returning the condition makes both arms of the diamond redundant.
+    graph.blocks[3].control = Some(graph.add(Op::Return, &[condition], None));
+    let needed = sweep(&mut graph, Run::DeadCodeElimination, true);
+    assert!(needed);
+    assert!(sweep(&mut graph, Run::EscapeAnalysis, needed));
+    assert!(!sweep(&mut graph, Run::DeadCodeElimination, needed));
+}
+
+#[test]
+fn unboxing_phis_keeps_new_checks_of_still_tagged_inputs() {
+    use crate::code::ResumeMode;
+    use crate::ir::{FrameState, value};
+    let (mut graph, _) = diamond();
+    let mut constant = |bits| graph.add(Op::Constant(bits), &[], Some(Repr::Tagged));
+    let half = constant(0.5f64.to_bits());
+    let one = constant(value::int32(1));
+    let yes = constant(value::TRUE);
+    let no = constant(value::FALSE);
+    let number = graph.blocks[3].phis[0];
+    graph.nodes[number.index()].inputs.assign(&[half, one]);
+    let boolean = graph.add(Op::Phi, &[yes, no], Some(Repr::Tagged));
+    graph.blocks[3].phis.push(boolean);
+    let check = graph.add(Op::CheckNumber, &[number], Some(Repr::Float64));
+    graph.blocks[3].body.push(check);
+
+    // One arm passes the still tagged number to a phi that needs an integer.
+    for predecessors in [
+        vec![BlockId(3)],
+        vec![BlockId(3)],
+        vec![BlockId(3)],
+        vec![BlockId(4), BlockId(5)],
+    ] {
+        graph.add_block(Block {
+            predecessors: graph.list(&predecessors),
+            ..Block::default()
+        });
+    }
+    graph.blocks[3].control = Some(graph.add(
+        Op::BranchTruthy {
+            if_true: BlockId(4),
+            if_false: BlockId(5),
+            fallback: BlockId(6),
+        },
+        &[boolean],
+        None,
+    ));
+    for index in 4..=5 {
+        graph.blocks[index].control = Some(graph.add(Op::Jump { target: BlockId(7) }, &[], None));
+    }
+    graph.blocks[6].control = Some(graph.add(Op::Return, &[no], None));
+    let integer = graph.add(Op::Phi, &[number, one], Some(Repr::Tagged));
+    graph.blocks[7].phis.push(integer);
+    let frame = graph.add_frame_state(FrameState {
+        executable: 0,
+        pc: 0,
+        mode: ResumeMode::ResumeAt,
+        values: graph.list(&[(0, integer)]),
+        in_frame: graph.list(&[]),
+        parent: None,
+        passed_argument_count: None,
+        legacy_arguments: 0..0,
+    });
+    graph.nodes[check.index()].frame_state = Some(graph.add_frame_state(FrameState {
+        values: graph.list(&[(0, number)]),
+        ..graph.frame_state(frame).clone()
+    }));
+    graph.blocks[7].start_frame_state = Some(frame);
+    let checked = graph.add(Op::CheckInt32, &[integer], Some(Repr::Int32));
+    graph.nodes[checked.index()].frame_state = Some(frame);
+    graph.blocks[7].body.push(checked);
+    graph.blocks[7].control = Some(graph.add(Op::Return, &[integer], None));
+
+    verify(&graph).unwrap();
+    super::representation::run(&mut graph, crate::test_zone());
+    verify(&graph).unwrap();
+    assert_eq!(graph.node(integer).repr, Some(Repr::Int32));
+    assert_eq!(graph.node(boolean).repr, Some(Repr::Bool));
+    assert_eq!(graph.node(number).repr, Some(Repr::Float64));
+    let inserted = graph.node(integer).inputs[0];
+    assert!(graph.blocks[4].body.contains(&inserted));
+    assert_eq!(graph.node(inserted).op, Op::CheckInt32);
+    let boxed = graph.node(inserted).inputs[0];
+    assert_eq!(graph.node(boxed).op, Op::BoxFloat64);
+    assert_eq!(graph.node(boxed).inputs[0], number);
 }

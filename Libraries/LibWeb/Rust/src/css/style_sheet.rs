@@ -198,6 +198,10 @@ impl NativeStyleSheet {
         self.companion.get()
     }
 
+    pub(crate) fn media(&self) -> &MediaList {
+        &self.media
+    }
+
     pub(crate) fn media_matches(&self) -> bool {
         self.media.matches()
     }
@@ -212,6 +216,32 @@ impl NativeStyleSheet {
 
     pub(super) fn imported_sheet(&self, identity: u64) -> Option<Rc<Self>> {
         self.imports.borrow().get(&identity).cloned()
+    }
+
+    /// An empty media list matches in every environment. If there are no media or import
+    /// rules either, an initial or unchanged match needs only the document's baseline.
+    pub(crate) fn match_without_media_queries(&self, document: &Rc<()>) -> bool {
+        if self.media.length() != 0
+            || self
+                .rules
+                .visit_media_holding_rules(&mut |_| ControlFlow::Break(()))
+                .is_break()
+        {
+            return false;
+        }
+        self.with_document_media_state(document, |state| {
+            // Let the ordinary evaluation handle changes, including rules removed by CSSOM.
+            if !state.rules.is_empty() || state.sheets.len() > 1 {
+                return false;
+            }
+            if state.sheets.is_empty() {
+                state.sheets.insert(self.identity(), true);
+            } else if state.sheets.get(&self.identity()) != Some(&true) {
+                return false;
+            }
+            self.media_state.set(NativeStyleSheetMediaState::Matched);
+            true
+        })
     }
 
     pub(crate) fn evaluate_media_queries(
@@ -399,6 +429,14 @@ impl NativeStyleSheet {
         }
     }
 
+    pub(crate) fn may_name_layers(&self) -> bool {
+        // An import can introduce layers even without a layer name of its own. Once CSSOM
+        // exposes or edits a rule, shared_contents() no longer vouches for the whole tree.
+        self.rules
+            .shared_contents()
+            .is_none_or(|sheet| sheet.has_layer_or_import_rules)
+    }
+
     pub(crate) fn visit_layer_names(&self, prefix: &mut Vec<u16>, visit_name: &mut impl FnMut(&[u16])) {
         fn append_name(prefix: &mut Vec<u16>, name: &[u16]) {
             if !prefix.is_empty() {
@@ -447,13 +485,7 @@ impl NativeStyleSheet {
             }
             prefix.truncate(prefix_length);
         }
-        // An import can introduce layers even without a layer name of its own. Once CSSOM
-        // exposes or edits a rule, shared_contents() no longer vouches for the whole tree.
-        if self
-            .rules
-            .shared_contents()
-            .is_some_and(|sheet| !sheet.has_layer_or_import_rules)
-        {
+        if !self.may_name_layers() {
             return;
         }
         if self.media.matches() {
@@ -668,6 +700,43 @@ pub(crate) fn style_sheet_import(sheet: &NativeStyleSheet, rule_identity: u64) -
         .map_or(std::ptr::null(), |imported| Rc::into_raw(imported.clone()))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_style_sheet_matches_dark_color_scheme(
+    sheet: &NativeStyleSheet,
+    environment: FfiMediaEnvironment<'_>,
+) -> bool {
+    fn visit(sheet: &NativeStyleSheet, rule: RuleRef<'_>, environment: MediaEnvironment<'_>) -> ControlFlow<()> {
+        if !rule.cached_condition_holds() {
+            return ControlFlow::Continue(());
+        }
+        match rule.rule_type() {
+            NativeRuleType::Media if rule.matches_dark_color_scheme(environment) => ControlFlow::Break(()),
+            NativeRuleType::Import => {
+                if let Some(imported) = sheet.imported_sheet(rule.identity()) {
+                    visit_sheet(&imported, environment)?;
+                }
+                ControlFlow::Continue(())
+            }
+            _ => rule.visit_children(&mut |child| visit(sheet, child, environment)),
+        }
+    }
+
+    fn visit_sheet(sheet: &NativeStyleSheet, environment: MediaEnvironment<'_>) -> ControlFlow<()> {
+        if !sheet.media.matches() || sheet.flag(NativeStyleSheetFlag::Disabled) {
+            return ControlFlow::Continue(());
+        }
+        if sheet.media.matches_dark_color_scheme(environment) {
+            return ControlFlow::Break(());
+        }
+        let rules = sheet.rule_sheet();
+        rules
+            .rules
+            .visit_media_holding_rules(&mut |rule| visit(&rules, rule, environment))
+    }
+
+    visit_sheet(sheet, environment.borrow()).is_break()
+}
+
 /// Queue inherited condition gates for the document engine, and, where `gates_non_author_sheet`, whether the conditions of
 /// the sheet, a user-agent or user sheet, hold.
 pub(crate) fn publish_conditions(
@@ -761,7 +830,7 @@ pub(crate) fn write_rule_conditions(host: &crate::render_state::DocumentHost, co
 
 // Keep first-seen sibling order and emit descendants before their parent, including the
 // implicit outer layer. Names remain UTF-16 and each distinct qualified name is copied once.
-fn cascade_layer_order<S: std::ops::Deref<Target = NativeStyleSheet>>(
+pub(super) fn cascade_layer_order<S: std::ops::Deref<Target = NativeStyleSheet>>(
     sheets: impl IntoIterator<Item = S>,
 ) -> Vec<Vec<u16>> {
     let mut names = HashMap::<Vec<u16>, usize>::new();
@@ -920,6 +989,37 @@ mod tests {
     }
 
     #[test]
+    fn unconditional_sheet_records_a_media_baseline_per_document() {
+        let first = Rc::new(());
+        let second = Rc::new(());
+        let plain = sheet(&parse(".target { color: red }"));
+        assert!(plain.match_without_media_queries(&first));
+        assert!(plain.media_state() == NativeStyleSheetMediaState::Matched);
+        assert!(plain.match_without_media_queries(&first));
+
+        let evaluate = || {
+            plain.with_document_media_state(&first, |state| {
+                plain.evaluate_media_queries(FfiMediaEnvironment::new(&[], None).borrow(), state, &mut |_, _| {})
+            })
+        };
+        set_media(&plain, "not all");
+        assert!(!plain.match_without_media_queries(&first));
+        assert!(evaluate().sheet_changed);
+        set_media(&plain, "");
+        assert!(plain.match_without_media_queries(&second));
+        assert!(!plain.match_without_media_queries(&first));
+        assert!(evaluate().sheet_changed);
+        assert!(plain.match_without_media_queries(&first));
+
+        for source in [
+            "@import 'sheet.css';",
+            "@layer a { @media all { .target { color: red } } }",
+        ] {
+            assert!(!sheet(&parse(source)).match_without_media_queries(&first));
+        }
+    }
+
+    #[test]
     fn media_cache_invalidation_reads_shared_rules_without_owners() {
         let environment = FfiMediaEnvironment::new(&[], None);
         for (text, reaches_cache) in [
@@ -1031,6 +1131,51 @@ mod tests {
                 .map(|name| name.encode_utf16().collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn shared_sheet_notes_font_rules_including_nested_ones() {
+        let parsed = parse(".item { font-family: Family }");
+        assert!(!parsed.has_font_rules);
+        assert!(parse("@media all { @font-face { font-family: Family; src: local(Test) } }").has_font_rules);
+        assert!(parse("@font-feature-values Family { @styleset { nice: 1 } }").has_font_rules);
+        assert!(parse("@font-palette-values --colors { font-family: Family }").has_font_rules);
+    }
+
+    #[test]
+    fn counter_styles_follow_edits_to_an_imported_sheet() {
+        let parent = sheet(&parse("@import 'other.css';"));
+        let child = sheet(&parse(".item { list-style-type: custom }"));
+        let import = crate::css::rule::rule_list_identity_at(parent.rules(), 0);
+        parent.set_import(import, Some(child.clone()));
+        let collects_counter_styles = || {
+            let mut rules = crate::css::counter_style::CounterStyleRules::default();
+            rules.add_rules_from_sheet(&parent, 0);
+            !rules.is_empty()
+        };
+        assert!(!collects_counter_styles());
+        let counter = sheet(&parse("@counter-style custom { system: cyclic; symbols: x; }"));
+        child.rules.insert(0, counter.rules.rule_at(0));
+        assert!(collects_counter_styles());
+        child.rules.remove(0);
+        assert!(!collects_counter_styles());
+    }
+
+    #[test]
+    fn counter_style_rules_follow_edits_to_a_shared_sheet() {
+        let parsed = parse(".item { list-style-type: custom }");
+        let first = sheet(&parsed);
+        let second = sheet(&parsed);
+        let counter = sheet(&parse(
+            "@media all { @counter-style custom { system: cyclic; symbols: x; } }",
+        ));
+        let has_counter_styles = crate::css::rule::read::rust_rule_list_has_counter_style_rules;
+        assert!(has_counter_styles(counter.rules()));
+        first.rules.insert(0, counter.rules.rule_at(0));
+        assert!(has_counter_styles(first.rules()));
+        assert!(!has_counter_styles(second.rules()));
+        first.rules.remove(0);
+        assert!(!has_counter_styles(first.rules()));
     }
 
     #[test]

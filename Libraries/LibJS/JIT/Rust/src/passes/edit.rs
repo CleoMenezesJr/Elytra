@@ -7,16 +7,16 @@
 //! Graph edits shared by the passes: replacing values, removing nodes, and
 //! cleaning up the control flow graph after control nodes lost successors.
 
-use crate::code::Repr;
+use crate::code::{ExitKind, Repr};
 use crate::ir::BlockId;
 use crate::ir::FrameState;
 use crate::ir::FrameStateId;
 use crate::ir::Graph;
+use crate::ir::Node;
 use crate::ir::NodeId;
 use crate::ir::Op;
 use ak::Zone;
 use ak::ZoneBitSet;
-use ak::ZoneMap;
 use ak::ZoneVec;
 
 /// Values to replace by other values, as a pass decides them.
@@ -110,22 +110,22 @@ pub fn remove_refinements(graph: &mut Graph, work: &Zone) {
         return;
     }
     replacements.apply(graph);
-    remove_nodes(graph, &removed);
+    remove_body_nodes(graph, &removed);
     for check in checks {
         graph.nodes[check.index()].repr = None;
     }
 }
 
-/// Removes the nodes in `removed` from the blocks they are in. Nodes added
-/// after `removed` was made are kept.
-pub fn remove_nodes(graph: &mut Graph, removed: &ZoneBitSet) {
+/// Removes the nodes in `removed` from the bodies of their blocks. The
+/// set must not include phis. Nodes added after it was made are kept.
+pub fn remove_body_nodes(graph: &mut Graph, removed: &ZoneBitSet) {
     if removed.is_empty() {
         return;
     }
     let is_removed = |node: &NodeId| node.index() < removed.capacity() && removed.contains(node.index());
     for block in &mut graph.blocks {
         block.body.retain(|node| !is_removed(node));
-        block.phis.retain(|node| !is_removed(node));
+        debug_assert!(!block.phis.iter().any(is_removed));
     }
 }
 
@@ -138,44 +138,6 @@ pub fn make_wrapping(graph: &mut Graph, node: NodeId) {
     };
     data.op = Op::Int32WrappingBinary { op };
     data.frame_state = None;
-}
-
-/// The constant nodes of a graph by their bits and representation, for
-/// passes that need constants: `get()` and `get_typed()` add those the
-/// graph does not have yet.
-pub struct Constants<'w> {
-    nodes: ZoneMap<'w, (u64, Repr), NodeId>,
-}
-
-impl<'w> Constants<'w> {
-    /// The constants of `graph`, with their table in `work`.
-    pub fn new(graph: &Graph, work: &'w Zone) -> Self {
-        let nodes = ZoneMap::from_iter_in(
-            graph
-                .nodes
-                .iter()
-                .enumerate()
-                .filter_map(|(index, node)| match (&node.op, node.repr) {
-                    (Op::Constant(bits), Some(repr)) => Some(((*bits, repr), NodeId::from_index(index))),
-                    _ => None,
-                }),
-            work,
-        );
-        Self { nodes }
-    }
-
-    /// The tagged constant node with `bits`.
-    pub fn get(&mut self, graph: &mut Graph, bits: u64) -> NodeId {
-        self.get_typed(graph, bits, Repr::Tagged)
-    }
-
-    /// The constant node with `bits` in representation `repr`.
-    pub fn get_typed(&mut self, graph: &mut Graph, bits: u64, repr: Repr) -> NodeId {
-        *self
-            .nodes
-            .entry((bits, repr))
-            .or_insert_with(|| graph.add(Op::Constant(bits), &[], Some(repr), 0))
-    }
 }
 
 /// The number of incoming edges of each block reachable from an entry.
@@ -202,6 +164,17 @@ fn incoming_edges<'w>(graph: &Graph, work: &'w Zone) -> &'w [Option<usize>] {
 
 /// Drops the blocks no entry reaches, if there are any.
 pub fn remove_unreachable_blocks(graph: &mut Graph, work: &Zone) {
+    // Block zero is an entry. If every later block lists an earlier one as its first predecessor,
+    // they're all reachable. This suffices for most graphs in the order the builder makes them.
+    if graph.blocks.iter().enumerate().skip(1).all(|(index, block)| {
+        block
+            .predecessors
+            .first()
+            .is_some_and(|predecessor| predecessor.index() < index)
+    }) {
+        return;
+    }
+
     let incoming = incoming_edges(graph, work);
     if incoming.iter().any(Option::is_none) {
         remove_edges_and_blocks(graph, incoming, work);
@@ -336,6 +309,35 @@ pub fn fold_branches_to_one_target(graph: &mut Graph, work: &Zone) -> bool {
     changed
 }
 
+/// Only speculate on a phi input if we can resume at the block and the check never exited there.
+pub fn can_check_at_entry(graph: &Graph, block: BlockId, kind: ExitKind) -> bool {
+    let Some(state) = graph.block(block).start_frame_state else {
+        return false;
+    };
+    let state = graph.frame_state(state);
+    !graph.exit_sites.contains(&(state.executable, state.pc, kind))
+}
+
+/// Checks a phi input on the incoming edge, before the jump to the phi's block.
+pub fn check_at_end<'z>(
+    graph: &mut Graph<'z>,
+    predecessor: BlockId,
+    value: NodeId,
+    op: Op<'z>,
+    repr: Repr,
+    state: FrameState<'z>,
+) -> NodeId {
+    let check = Node {
+        op,
+        inputs: graph.list(&[value]),
+        repr: Some(repr),
+        frame_state: Some(graph.add_frame_state(state)),
+    };
+    let id = graph.add_node(check);
+    graph.blocks[predecessor.index()].body.push(id);
+    id
+}
+
 /// A frame state for exits at the end of `predecessor`, resuming at the
 /// start of the bytecode block `block` with the values flowing into it from
 /// there, if `block` has a start frame state (see
@@ -449,30 +451,21 @@ pub fn remove_trivial_phis(graph: &mut Graph, work: &Zone) {
             return;
         }
         replacements.apply(graph);
-        remove_nodes(graph, &removed);
+        for block in &mut graph.blocks {
+            block.phis.retain(|node| !removed.contains(node.index()));
+        }
     }
 }
 
 /// Drops the frame states no node uses anymore (directly or as the parent
 /// of one it uses) and renumbers the others in their order.
-pub fn remove_unused_frame_states(graph: &mut Graph, work: &Zone) {
+pub fn remove_unused_frame_states(graph: &mut Graph, used: &[bool], work: &Zone) {
     // NB: No pass exits to the start of blocks anymore.
     for block in &mut graph.blocks {
         block.start_frame_state = None;
     }
     let count = graph.frame_states.len();
-    let mut used = ZoneVec::from_elem_in(false, count, work);
-    for block in &graph.blocks {
-        for node in block.nodes() {
-            let mut frame_state = graph.nodes[node.index()].frame_state;
-            while let Some(id) = frame_state {
-                if core::mem::replace(&mut used[id.index()], true) {
-                    break;
-                }
-                frame_state = graph.frame_states[id.index()].parent;
-            }
-        }
-    }
+    debug_assert_eq!(used.len(), count);
     if used.iter().all(|used| *used) {
         return;
     }
@@ -505,12 +498,35 @@ pub fn remove_unused_frame_states(graph: &mut Graph, work: &Zone) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code::Repr;
+
+    #[test]
+    fn removing_a_trivial_phi_can_make_another_one_trivial() {
+        let mut graph = Graph::default();
+        graph.add_block(crate::ir::Block::default());
+        let a = graph.add(Op::Constant(1), &[], Some(Repr::Int32));
+        let b = graph.add(Op::Constant(2), &[], Some(Repr::Int32));
+        let first = graph.add(Op::Phi, &[a, a], Some(Repr::Int32));
+        let second = graph.add(Op::Phi, &[a, first], Some(Repr::Int32));
+        let third = graph.add(Op::Phi, &[b, second], Some(Repr::Int32));
+        let boxed = graph.add(Op::BoxInt32, &[second], Some(Repr::Tagged));
+        // Visit the phis in reverse so we must come back to `second` after replacing `first`.
+        graph.blocks[0].phis.assign(&[third, second, first]);
+        graph.blocks[0].body.push(boxed);
+
+        remove_trivial_phis(&mut graph, crate::test_zone());
+
+        assert_eq!(graph.blocks[0].phis, [third]);
+        assert_eq!(graph.node(third).inputs, [b, a]);
+        assert_eq!(graph.blocks[0].body, [boxed]);
+        assert_eq!(graph.node(boxed).inputs, [a]);
+    }
 
     #[test]
     fn replacements_allocate_lazily_and_follow_updated_chains() {
         let mut graph = Graph::default();
         for _ in 0..4 {
-            graph.add(Op::Constant(0), &[], Some(Repr::Tagged), 0);
+            graph.add(Op::Constant(0), &[], Some(Repr::Tagged));
         }
         let mut replacements = Replacements::new(&graph, crate::test_zone());
         assert_eq!(replacements.map.capacity(), 0);
@@ -521,7 +537,7 @@ mod tests {
         assert_eq!(replacements.resolve(NodeId(0)), NodeId(2));
         replacements.replace(NodeId(1), NodeId(3));
         assert_eq!(replacements.resolve(NodeId(0)), NodeId(3));
-        let added = graph.add(Op::Constant(0), &[], Some(Repr::Tagged), 0);
+        let added = graph.add(Op::Constant(0), &[], Some(Repr::Tagged));
         replacements.replace(added, NodeId(0));
         assert_eq!(replacements.resolve(added), NodeId(3));
         assert!(!replacements.is_empty());

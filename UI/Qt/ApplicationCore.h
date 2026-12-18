@@ -14,11 +14,13 @@
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
-#include <Hub/Application.h>
 #include <LibCore/Process.h>
 #include <LibMain/Main.h>
+#include <LibGfx/DrmRenderNode.h>
+#include <LibGfx/GpuDeviceIdentity.h>
 #include <LibGfx/Size.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
@@ -50,8 +52,7 @@ class RemoteView;
 class WebUIPages;
 
 class ApplicationCore
-    : public Hub::ApplicationHost
-    , public WebView::AutocompleteHost
+    : public WebView::AutocompleteHost
     , public RemoteViewHost {
     friend class HubConnection;
     friend class RemoteDownloads;
@@ -63,9 +64,7 @@ public:
 
     virtual ~ApplicationCore() override;
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     static ErrorOr<ByteString> hub_executable_path();
-#endif
 
     // What the UI tells the Hub of itself, which the Hub hears again whenever it changes.
     Hub::UIInfo current_ui_info() const;
@@ -123,7 +122,6 @@ public:
 protected:
     ApplicationCore();
 
-#ifdef LADYBIRD_HUB_IN_OWN_PROCESS
     // Starts the Hub, and takes the profile's state from it. Each frontend calls it once its event loop exists.
     ErrorOr<void> connect_to_hub(Main::Arguments const&);
 
@@ -141,7 +139,29 @@ protected:
 
     WebView::BrowserOptions m_browser_options;
     Optional<int> m_exit_status_if_done;
-#endif
+
+    // What the UI tells the Hub of itself and of the platform, in current_ui_info().
+    virtual Optional<String> ui_font_family() const = 0;
+    virtual Web::CSS::PreferredColorScheme interface_color_scheme() const = 0;
+    virtual Optional<String> system_font_family() const = 0;
+    virtual bool supports_picture_in_picture() const = 0;
+    virtual bool supports_clipboard_type(ClipboardType) const = 0;
+    virtual bool supports_system_menu_bar() const = 0;
+    virtual bool supports_vertical_tabs() const = 0;
+    virtual bool supports_color_themes() const = 0;
+    virtual bool supports_horizontal_tab_min_width() const = 0;
+    virtual bool supports_private_browsing_windows() const = 0;
+    virtual bool supports_client_side_window_decorations() const = 0;
+    virtual bool platform_reports_scroll_momentum() const = 0;
+    virtual bool platform_scrolls_elastically() const = 0;
+    virtual bool platform_scrollbar_track_press_jumps() const = 0;
+    virtual bool platform_scrollbars_always_shown() const = 0;
+    virtual bool platform_prefers_reduced_motion() const = 0;
+    virtual bool platform_prefers_more_contrast() const = 0;
+    virtual Vector<String> platform_preferred_languages() const = 0;
+    virtual Optional<Gfx::GpuDeviceIdentity> platform_presentation_gpu_device() const = 0;
+    virtual Optional<Gfx::DrmRenderNode> platform_presentation_render_node() const = 0;
+    virtual Vector<u64> platform_presentation_drm_format_modifiers() const = 0;
 
     RefPtr<HubConnection> m_hub_connection;
     Optional<u16> m_devtools_port;
@@ -213,7 +233,21 @@ protected:
     virtual bool show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize) = 0;
     virtual void resize_extension_popup(u64 view_id, Gfx::IntSize) = 0;
     virtual void close_extension_popup(u64 view_id) = 0;
+    // The popup's page is ready to be seen. A frontend that shows a popup at once has nothing more to do.
+    virtual void extension_popup_ready_to_show(u64) { }
+    // The extensions' sidebars, in the window that the Hub names by its key. A frontend without them returns false, and
+    // the Hub lets go of the sidebar's view.
+    virtual bool open_extension_sidebar(u64, u64, String) { return false; }
+    virtual void set_extension_sidebar_visible(u64, bool) { }
+    virtual void close_extension_sidebar(u64) { }
+    // Reopens a tab that was closed alone, for an extension, and gives the view that shows it.
+    virtual Optional<u64> reopen_closed_tab_for_extension(SessionWindowId) { return {}; }
+    // The page host's remote layer, where the frontend shows the pages of its tabs in a layer of the system's.
+    virtual void page_host_set_remote_layer(u64, Compositing::RemoteLayerHostHandle) { }
     virtual void show_extension_install_prompt(Hub::ExtensionInstallPrompt const&) = 0;
+    // An extension asks for optional permissions. The frontend answers the Hub, and a prompt that goes unanswered denies.
+    virtual void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const&) = 0;
+    virtual void close_extension_permission_prompt(u64 request_id) = 0;
     virtual void show_extension_notice(String const& title, String const& text) = 0;
     virtual void choose_extension_to_install() = 0;
 

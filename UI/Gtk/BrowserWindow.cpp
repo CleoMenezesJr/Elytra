@@ -1963,7 +1963,7 @@ void BrowserWindow::build_extensions_button()
         gtk_menu_button_popdown(GTK_MENU_BUTTON(self->m_extensions_button));
         // NB: The Hub then opens the extension's popup, if it has one, which comes back to show_extension_popup().
         if (auto* hub = HubConnection::the_if_connected())
-            hub->async_extension_action_clicked(tab->view().view_id(), MUST(String::from_utf8(StringView { extension_id, strlen(extension_id) })));
+            hub->async_extension_action_clicked(tab->view().view_id(), MUST(String::from_utf8(StringView { extension_id, strlen(extension_id) })), false);
     }),
         this);
 
@@ -2062,6 +2062,12 @@ void BrowserWindow::rebuild_extensions_list()
         auto const& state = Extensions::state_for(action, tab_id);
         // NB: A page action shows only for the tabs that it is for.
         if (action.is_page_action && !state.enabled)
+            continue;
+        // FIXME: Show the sidebars of extensions, whose actions the Hub lists apart from their toolbar buttons.
+        if (action.is_sidebar)
+            continue;
+        // NB: An extension that does not run in private windows does nothing there.
+        if (m_is_private == WebView::IsPrivate::Yes && !action.runs_in_private_windows)
             continue;
 
         // NB: An extension shows a menu of its own only when it has somewhere to lead: its options page, or the items

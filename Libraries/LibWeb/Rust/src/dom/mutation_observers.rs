@@ -574,6 +574,7 @@ fn queue_a_mutation_record_for_listeners_or_observers(
             previous_sibling,
             next_sibling,
         );
+        crate::translation::did_mutate(main_thread, target, facts);
     }
 
     // OPTIMIZATION: Without an observer of this type in the document, or without registered observers on an inclusive
@@ -660,6 +661,7 @@ fn queue_a_mutation_record_for_listeners_or_observers(
 /// https://dom.spec.whatwg.org/#queue-a-tree-mutation-record
 ///
 /// The caller roots the nodes of `added_nodes` and `removed_nodes`.
+#[inline]
 pub(crate) fn queue_a_tree_mutation_record(
     main_thread: &mut MainThread<'_>,
     target: NodeRef,

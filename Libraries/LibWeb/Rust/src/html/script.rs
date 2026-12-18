@@ -82,6 +82,8 @@ unsafe extern "C" {
         element: NonNull<NodeCell>,
         source_text: usize,
     ) -> bool;
+    /// Whether the running script is of a wrapper world other than the main one.
+    pub(crate) fn web_html_script_element_running_script_is_of_other_world() -> bool;
     /// Queues an element task on the DOM manipulation task source given `element` to fire an event named error at it.
     fn web_html_script_element_queue_error_event_task(element: NonNull<NodeCell>);
     /// The [[CryptographicNonce]] of `element`, whose reference passes to the caller, where `element` is nonceable, and
@@ -139,13 +141,13 @@ unsafe extern "C" {
     fn web_html_script_element_register_an_import_map(element: NonNull<NodeCell>, result: NonNull<c_void>);
 
     /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#potentially-render-blocking
-    fn web_dom_element_is_potentially_render_blocking(element: NonNull<NodeCell>) -> bool;
+    pub(crate) fn web_dom_element_is_potentially_render_blocking(element: NonNull<NodeCell>) -> bool;
     /// Whether `element` is in the render-blocking element set of its node document.
-    fn web_dom_element_is_render_blocking(element: NonNull<NodeCell>) -> bool;
+    pub(crate) fn web_dom_element_is_render_blocking(element: NonNull<NodeCell>) -> bool;
     /// https://html.spec.whatwg.org/multipage/dom.html#block-rendering
-    fn web_dom_element_block_rendering(element: NonNull<NodeCell>);
+    pub(crate) fn web_dom_element_block_rendering(element: NonNull<NodeCell>);
     /// https://html.spec.whatwg.org/multipage/dom.html#unblock-rendering
-    fn web_dom_element_unblock_rendering(element: NonNull<NodeCell>);
+    pub(crate) fn web_dom_element_unblock_rendering(element: NonNull<NodeCell>);
 
     /// The name of the encoding of `document`, whose reference passes to the caller.
     /// https://dom.spec.whatwg.org/#concept-document-encoding
@@ -256,6 +258,8 @@ const SCRIPT_READY_TO_BE_PARSER_EXECUTED: u8 = 1 << 3;
 const SCRIPT_PARSER_IS_CHANGING_CHILDREN: u8 = 1 << 4;
 /// Whether anything but the parser ever changed the children of the element.
 const SCRIPT_CHILDREN_CHANGED_BY_API: u8 = 1 << 5;
+/// Whether script of the main world ever changed the children of the element.
+const SCRIPT_CHILDREN_CHANGED_BY_MAIN_WORLD: u8 = 1 << 6;
 
 impl Default for ScriptCore {
     fn default() -> Self {
@@ -594,6 +598,18 @@ pub(crate) fn discard_scripts_waiting_for_parsing(document: NodeRef) {
     }
 }
 
+/// Whether the script-inserted scripts of `document` wait for the scripts of its parser.
+///
+/// # Safety
+///
+/// The document must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_document_script_inserted_scripts_wait_for_parsing(document: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    document_scripts(document).is_some_and(|scripts| scripts.script_inserted_scripts_wait_for_parsing.get())
+}
+
 /// The first script in the list of scripts that will execute when `document` has finished parsing.
 pub(crate) fn first_script_to_execute_when_parsing_has_finished(document: NodeRef) -> Option<NodeRef> {
     let scripts = &document_scripts(document)?.scripts_to_execute_when_parsing_has_finished;
@@ -622,8 +638,7 @@ pub(crate) fn ignore_destructive_writes_counter(document: NodeRef) -> u32 {
     document_scripts(document).map_or(0, |scripts| scripts.ignore_destructive_writes_counter.get())
 }
 
-/// Discards the scripts that the parser of `document` left to execute, as document.open() replaces the parser.
-pub(crate) fn discard_pending_scripts_for_open(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn discard_pending_parser_scripts(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let Some(scripts) = document_scripts(document) else {
         return;
     };
@@ -683,6 +698,11 @@ pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_contains(
     let (main_thread, document) = unsafe { main_thread_and_node(document) };
     // SAFETY: As above.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    script_blocking_style_sheet_set_contains(document, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
+pub(crate) fn script_blocking_style_sheet_set_contains(document: NodeRef, element: NodeRef) -> bool {
     document_scripts(document).is_some_and(|scripts| scripts.script_blocking_style_sheet_set.contains(element))
 }
 
@@ -697,7 +717,16 @@ pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_append(docume
     let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     // SAFETY: As above.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    let set = &ensure_document_scripts(&mut main_thread, document).script_blocking_style_sheet_set;
+    script_blocking_style_sheet_set_append(&mut main_thread, document, element);
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
+pub(crate) fn script_blocking_style_sheet_set_append(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    element: NodeRef,
+) {
+    let set = &ensure_document_scripts(main_thread, document).script_blocking_style_sheet_set;
     if !set.contains(element) {
         set.push(element);
     }
@@ -714,6 +743,11 @@ pub unsafe extern "C" fn rust_html_script_blocking_style_sheet_set_remove(docume
     let (main_thread, document) = unsafe { main_thread_and_node(document) };
     // SAFETY: As above.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    script_blocking_style_sheet_set_remove(document, element);
+}
+
+/// https://html.spec.whatwg.org/multipage/semantics.html#script-blocking-style-sheet-set
+pub(crate) fn script_blocking_style_sheet_set_remove(document: NodeRef, element: NodeRef) {
     if let Some(scripts) = document_scripts(document)
         && let Some(index) = scripts.script_blocking_style_sheet_set.position(element)
     {
@@ -1880,6 +1914,16 @@ pub(crate) fn children_changed_steps(
     let core = script_core(main_thread, element);
     if !core.has(SCRIPT_PARSER_IS_CHANGING_CHILDREN) {
         core.set(SCRIPT_CHILDREN_CHANGED_BY_API, true);
+        // INTEROP: The policies of a page do not govern the text that script of a wrapper world other than the main one
+        //          gives a script element, as they do not in other browsers. Its text is then the script text, which
+        //          the element does not check when it is prepared, unless script of the main world ever changed it.
+        // SAFETY: The service only reads the running execution context.
+        if !unsafe { web_html_script_element_running_script_is_of_other_world() } {
+            core.set(SCRIPT_CHILDREN_CHANGED_BY_MAIN_WORLD, true);
+        } else if !core.has(SCRIPT_CHILDREN_CHANGED_BY_MAIN_WORLD) {
+            let text = child_text_content(main_thread, element);
+            core.script_text.replace(text);
+        }
     }
     core.set(SCRIPT_PARSER_IS_CHANGING_CHILDREN, false);
 
@@ -1925,5 +1969,17 @@ pub(crate) fn cloning_steps(
     // already started.
     let already_started = script_core(main_thread, node).has(SCRIPT_ALREADY_STARTED);
     set_already_started(main_thread, copy, already_started);
+
+    // NB: The copy remembers whether script of the main world ever changed the children of node, so that the copy that
+    //     script of another world makes of text that the main world gave node is checked when it is prepared.
+    if script_core(main_thread, node).has(SCRIPT_CHILDREN_CHANGED_BY_MAIN_WORLD) {
+        script_core(main_thread, copy).set(SCRIPT_CHILDREN_CHANGED_BY_MAIN_WORLD, true);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod ffi_test_stubs {
+    #[unsafe(no_mangle)]
+    extern "C" fn web_dom_document_stop_delaying_the_load_event(_delayer: std::ptr::NonNull<std::ffi::c_void>) {}
 }
