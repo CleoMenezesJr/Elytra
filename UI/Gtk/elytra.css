@@ -25,3 +25,14 @@ button.osd.swipe-indicator.on-dark-page {
     box-shadow: 0 0 0 1px RGB(255 255 255 / 90%);
   }
 }
+
+/* NB: The tab sidebar's New Tab button follows the last tab, and reads as a way to add one rather than as a tab that
+   is not selected: its icon and label are dimmed as secondary text is, until the pointer is over it. */
+tabsidebar > box > button.flat > buttoncontent {
+  opacity: var(--dim-opacity);
+}
+
+tabsidebar > box > button.flat:hover > buttoncontent,
+tabsidebar > box > button.flat:focus-visible > buttoncontent {
+  opacity: 1;
+}
