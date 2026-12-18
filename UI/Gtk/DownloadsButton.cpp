@@ -172,8 +172,9 @@ void DownloadsButton::download_added(RemoteDownloads::Download const& download)
     gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), grid);
     g_object_set_data_full(G_OBJECT(row), "download-widgets", widgets, [](gpointer data) { delete static_cast<RowWidgets*>(data); });
     g_object_set_data(G_OBJECT(row), "download-id", reinterpret_cast<gpointer>(static_cast<uintptr_t>(download.id)));
-    // NB: The button cancels a download that runs, shows where a finished one went, as in GNOME Web, and tries again a
-    //     download that failed or was canceled, which the Hub resumes where it can.
+    // NB: The one button of the row cancels a download that runs, and shows where a finished one went, as in GNOME Web.
+    //     A download that failed or was canceled is tried again where the Hub can, and otherwise leaves the list, as a
+    //     failed one does in GNOME Web.
     g_signal_connect(widgets->action, "clicked", G_CALLBACK(+[](GtkButton*, gpointer row) {
         auto id = row_download_id(GTK_WIDGET(row));
         auto download = RemoteDownloads::the().download(id);
@@ -189,7 +190,10 @@ void DownloadsButton::download_added(RemoteDownloads::Download const& download)
             break;
         case DownloadStatus::Canceled:
         case DownloadStatus::Failed:
-            RemoteDownloads::the().retry_download(id);
+            if (download->can_retry)
+                RemoteDownloads::the().retry_download(id);
+            else
+                RemoteDownloads::the().remove_inactive_download(id);
             break;
         }
     }),
@@ -266,13 +270,13 @@ void DownloadsButton::update_row(RemoteDownloads::Download const& download)
         break;
     case DownloadStatus::Canceled:
     case DownloadStatus::Failed:
-        icon_name = "view-refresh-symbolic";
-        tooltip = "Retry";
+        icon_name = download.can_retry ? "view-refresh-symbolic" : "list-remove-symbolic";
+        tooltip = download.can_retry ? "Retry" : "Remove";
         break;
     }
     gtk_button_set_icon_name(GTK_BUTTON(widgets.action), icon_name);
     gtk_widget_set_tooltip_text(widgets.action, tooltip);
-    gtk_widget_set_sensitive(widgets.action, download.status != DownloadStatus::Canceled && download.status != DownloadStatus::Failed ? TRUE : download.can_retry);
+    gtk_widget_set_sensitive(widgets.action, TRUE);
 }
 
 void DownloadsButton::update_button()
