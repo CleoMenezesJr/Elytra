@@ -45,6 +45,9 @@ struct Context : public Weakable<Context> {
 
     WebView::WebCompatReport report;
     WeakPtr<RemoteView> view;
+    WeakPtr<Tab> tab;
+    // Set while the dialog is closed for the user to pick a screenshot on the page, after which it shows again.
+    bool is_selecting_screenshot { false };
     GdkTexture* screenshot { nullptr };
 
     AdwDialog* dialog { nullptr };
@@ -69,15 +72,6 @@ struct Context : public Weakable<Context> {
     GtkWidget* retry_button { nullptr };
     GtkWidget* close_button { nullptr };
 };
-
-static GdkTexture* texture_from_bitmap(Gfx::Bitmap const& bitmap)
-{
-    auto format = bitmap.format() == Gfx::BitmapFormat::BGRA8888 ? GDK_MEMORY_B8G8R8A8_PREMULTIPLIED : GDK_MEMORY_B8G8R8X8;
-    auto* bytes = g_bytes_new(bitmap.scanline_u8(0), bitmap.pitch() * bitmap.height());
-    auto* texture = gdk_memory_texture_new(bitmap.width(), bitmap.height(), format, bytes, bitmap.pitch());
-    g_bytes_unref(bytes);
-    return texture;
-}
 
 static cairo_status_t append_png_data(void* closure, unsigned char const* data, unsigned int length)
 {
@@ -141,23 +135,54 @@ static void update_screenshot(Context& context)
     gtk_widget_set_visible(context.take_screenshot_row, !has_screenshot);
 }
 
-// The page as it is now, which is what the user sees behind the dialog.
-// FIXME: Let the user select the part of the page to capture, as the Qt frontend does, once the area selector of
-//        ScreenshotSession can hand its capture to a caller rather than copying or saving it.
-static void take_screenshot(Context& context)
+static void discard(Context* context)
 {
-    auto* view = context.view.ptr();
-    if (!view)
+    g_object_unref(context->report_text_page);
+    g_object_unref(context->status_page);
+    g_object_unref(context->dialog);
+    delete context;
+}
+
+// The user selects what shows the problem on the page itself, as in the Qt frontend: when the report starts, and when
+// they take another screenshot, for which the dialog steps aside. Cancelling the first selection cancels the report, and
+// cancelling another keeps the screenshot the report had.
+static void select_screenshot(Context& context)
+{
+    auto* tab = context.tab.ptr();
+    if (!tab)
         return;
-    view->take_frame_snapshot([weak_context = context.make_weak_ptr()](Optional<Gfx::ShareableBitmap> snapshot) {
-        auto* context = weak_context.ptr();
-        if (!context)
-            return;
-        auto const* bitmap = snapshot.has_value() ? snapshot->bitmap() : nullptr;
-        g_clear_object(&context->screenshot);
-        if (bitmap)
-            context->screenshot = texture_from_bitmap(*bitmap);
-        update_screenshot(*context);
+    auto is_first = !gtk_widget_get_parent(GTK_WIDGET(context.dialog)) && !context.is_selecting_screenshot;
+    if (!is_first) {
+        context.is_selecting_screenshot = true;
+        adw_dialog_close(context.dialog);
+    }
+    tab->window().select_report_screenshot(*tab, [context = &context, is_first](bool chosen, GdkTexture* texture) {
+        if (chosen) {
+            g_clear_object(&context->screenshot);
+            if (texture)
+                context->screenshot = GDK_TEXTURE(g_object_ref(texture));
+            update_screenshot(*context);
+        }
+        // NB: The session ends from its own code, and with its window too, so the dialog comes back once that is done.
+        struct Pending {
+            AK_ALLOC_WITH_KMALLOC;
+
+            Context* context;
+            bool show;
+        };
+        auto* pending = new Pending { context, chosen || !is_first };
+        g_idle_add_once(+[](gpointer data) {
+            auto pending = adopt_own(*static_cast<Pending*>(data));
+            auto* context = pending->context;
+            context->is_selecting_screenshot = false;
+            auto* tab = context->tab.ptr();
+            if (!pending->show || !tab) {
+                discard(context);
+                return;
+            }
+            adw_dialog_present(context->dialog, GTK_WIDGET(tab->window().gtk_window()));
+        },
+            pending);
     });
 }
 
@@ -350,7 +375,7 @@ static AdwNavigationPage* build_review_page(Context& context, WebView::WebCompat
     gtk_widget_set_margin_top(screenshot_buttons, 6);
     gtk_widget_set_margin_end(screenshot_buttons, 6);
     auto* retake_button = create_overlay_button("view-refresh-symbolic", "Retake Screenshot");
-    g_signal_connect_swapped(retake_button, "clicked", G_CALLBACK(+[](Context* context) { take_screenshot(*context); }), &context);
+    g_signal_connect_swapped(retake_button, "clicked", G_CALLBACK(+[](Context* context) { select_screenshot(*context); }), &context);
     auto* remove_button = create_overlay_button("user-trash-symbolic", "Remove Screenshot");
     g_signal_connect_swapped(remove_button, "clicked", G_CALLBACK(+[](Context* context) {
         g_clear_object(&context->screenshot);
@@ -373,7 +398,7 @@ static AdwNavigationPage* build_review_page(Context& context, WebView::WebCompat
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(context.take_screenshot_row), "_Take Screenshot");
     adw_preferences_row_set_use_underline(ADW_PREFERENCES_ROW(context.take_screenshot_row), TRUE);
     adw_button_row_set_start_icon_name(ADW_BUTTON_ROW(context.take_screenshot_row), "camera-photo-symbolic");
-    g_signal_connect_swapped(context.take_screenshot_row, "activated", G_CALLBACK(+[](Context* context) { take_screenshot(*context); }), &context);
+    g_signal_connect_swapped(context.take_screenshot_row, "activated", G_CALLBACK(+[](Context* context) { select_screenshot(*context); }), &context);
     auto* take_screenshot_list = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(take_screenshot_list), GTK_SELECTION_NONE);
     gtk_widget_add_css_class(take_screenshot_list, "boxed-list");
@@ -524,6 +549,7 @@ void present(BrowserWindow& window, Tab& tab)
     auto page = view.describe_page();
     auto* context = new Context(page);
     context->view = view.make_weak_ptr<RemoteView>();
+    context->tab = tab.make_weak_ptr();
 
     // NB: The page is described and dumped right away, so the report tells of the page as it was when the user asked.
     view.request_page_dumps()
@@ -543,7 +569,8 @@ void present(BrowserWindow& window, Tab& tab)
         }
     });
 
-    context->dialog = adw_dialog_new();
+    // NB: The report keeps its dialog, which closes while the user picks another screenshot.
+    context->dialog = ADW_DIALOG(g_object_ref_sink(adw_dialog_new()));
     adw_dialog_set_content_width(context->dialog, 480);
     adw_dialog_set_content_height(context->dialog, 640);
     adw_dialog_set_title(context->dialog, "Report a Website Issue");
@@ -561,16 +588,19 @@ void present(BrowserWindow& window, Tab& tab)
     adw_dialog_set_focus(context->dialog, GTK_WIDGET(context->description));
 
     connect_report(*context);
-    take_screenshot(*context);
     update_screenshot(*context);
 
     g_signal_connect_swapped(context->dialog, "closed", G_CALLBACK(+[](Context* context) {
-        g_object_unref(context->report_text_page);
-        g_object_unref(context->status_page);
-        delete context;
+        if (context->is_selecting_screenshot)
+            return;
+        // NB: The dialog is still emitting its signal, so the report goes once that is done.
+        g_idle_add_once(+[](gpointer context) { discard(static_cast<Context*>(context)); }, context);
     }),
         context);
-    adw_dialog_present(context->dialog, GTK_WIDGET(window.gtk_window()));
+    // NB: The dialog shows over the tab's window once the screenshot is picked, which is this window unless the tab
+    //     moved meanwhile.
+    (void)window;
+    select_screenshot(*context);
 }
 
 }

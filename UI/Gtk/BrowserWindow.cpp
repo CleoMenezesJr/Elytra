@@ -2678,6 +2678,19 @@ void BrowserWindow::toggle_screenshot(Tab& tab)
     m_screenshot_session->start();
 }
 
+void BrowserWindow::select_report_screenshot(Tab& tab, Function<void(bool chosen, GdkTexture*)> on_chosen)
+{
+    end_screenshot_session();
+    m_screenshot_session = make<ScreenshotSession>(*this, tab);
+    m_screenshot_session->on_report_screenshot = move(on_chosen);
+    m_screenshot_session->on_finished = [this] {
+        // NB: The session tells it is over from its own code, so it goes once that has returned.
+        if (auto* session = m_screenshot_session.leak_ptr())
+            g_idle_add_once(+[](gpointer session) { delete static_cast<ScreenshotSession*>(session); }, session);
+    };
+    m_screenshot_session->start();
+}
+
 void BrowserWindow::end_screenshot_session()
 {
     if (auto session = move(m_screenshot_session)) {

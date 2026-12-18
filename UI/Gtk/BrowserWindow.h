@@ -135,6 +135,8 @@ public:
 
     // Starts taking a screenshot of the tab's page, or stops the one being taken, as GNOME Web's shortcut does.
     void toggle_screenshot(Tab&);
+    // Has the user pick a website issue report's screenshot on the page. See ScreenshotSession::on_report_screenshot.
+    void select_report_screenshot(Tab&, Function<void(bool chosen, GdkTexture*)>);
 
     // The tab's search found these matches, which the find bar shows while the tab is the current one.
     void find_in_page_result_changed(Tab&);

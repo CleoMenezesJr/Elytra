@@ -35,6 +35,11 @@ public:
     // The session is over, and may be destroyed once the handler returns.
     Function<void()> on_finished;
 
+    // Set before the session starts, the session picks a website issue report's screenshot, as the Qt frontend does: the
+    // selection or the visible area, or none. The handler is called once, before on_finished, with chosen false when
+    // the user cancelled, and with no texture when they went on without a screenshot.
+    Function<void(bool chosen, GdkTexture*)> on_report_screenshot;
+
 private:
     enum class Kind : u8 {
         VisibleArea,
@@ -50,6 +55,8 @@ private:
     void fail(char const* message);
     void capture(Kind, graphene_rect_t const& selection = {});
     void capture_full_page();
+    void continue_without_screenshot();
+    void report_screenshot(bool chosen, GdkTexture*);
 
     static void draw_selection(GtkDrawingArea*, cairo_t*, int width, int height, gpointer);
     graphene_rect_t selection_rect() const;

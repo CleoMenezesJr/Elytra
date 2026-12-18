@@ -104,6 +104,8 @@ ScreenshotSession::ScreenshotSession(BrowserWindow& window, Tab& tab)
 
 ScreenshotSession::~ScreenshotSession()
 {
+    // NB: A report still waiting for its screenshot learns that none was chosen, as when the window goes.
+    report_screenshot(false, nullptr);
     teardown_page();
     g_clear_object(&m_frame);
 }
@@ -116,6 +118,12 @@ void ScreenshotSession::start()
             return;
         auto const* bitmap = snapshot.has_value() ? snapshot->bitmap() : nullptr;
         if (!bitmap) {
+            // NB: Without a frame to select from, a report goes without a screenshot.
+            if (weak_this->on_report_screenshot) {
+                weak_this->report_screenshot(true, nullptr);
+                weak_this->finish();
+                return;
+            }
             weak_this->fail("This page cannot be captured");
             return;
         }
@@ -148,7 +156,9 @@ void ScreenshotSession::frame_snapshot_ready(GdkTexture* texture)
     gtk_revealer_set_reveal_child(GTK_REVEALER(m_toolbar), TRUE);
     gtk_widget_grab_focus(m_selection_area);
 
-    m_hint_toast = adw_toast_new("Drag over an area to capture it, or press Esc to cancel");
+    m_hint_toast = adw_toast_new(on_report_screenshot
+            ? "Drag over the part of the page that shows the problem, or press Esc to cancel"
+            : "Drag over an area to capture it, or press Esc to cancel");
     g_object_ref(m_hint_toast);
     m_window.show_toast(m_hint_toast);
 }
@@ -227,14 +237,27 @@ void ScreenshotSession::add_toolbar()
         this);
     gtk_box_append(GTK_BOX(toolbar), visible_area);
 
-    auto* full_page = gtk_button_new_with_mnemonic("_Full Page");
-    gtk_widget_add_css_class(full_page, "pill");
-    gtk_widget_add_css_class(full_page, "suggested-action");
-    g_signal_connect_swapped(full_page, "clicked", G_CALLBACK(+[](ScreenshotSession* self) {
-        self->capture_full_page();
-    }),
-        this);
-    gtk_box_append(GTK_BOX(toolbar), full_page);
+    // NB: A report can go without a screenshot, and a saved screenshot can show all of the page rather than what is
+    //     visible, which only the engine can capture.
+    if (on_report_screenshot) {
+        gtk_widget_add_css_class(visible_area, "suggested-action");
+        auto* without = gtk_button_new_with_mnemonic("Continue _Without Screenshot");
+        gtk_widget_add_css_class(without, "pill");
+        g_signal_connect_swapped(without, "clicked", G_CALLBACK(+[](ScreenshotSession* self) {
+            self->continue_without_screenshot();
+        }),
+            this);
+        gtk_box_append(GTK_BOX(toolbar), without);
+    } else {
+        auto* full_page = gtk_button_new_with_mnemonic("_Full Page");
+        gtk_widget_add_css_class(full_page, "pill");
+        gtk_widget_add_css_class(full_page, "suggested-action");
+        g_signal_connect_swapped(full_page, "clicked", G_CALLBACK(+[](ScreenshotSession* self) {
+            self->capture_full_page();
+        }),
+            this);
+        gtk_box_append(GTK_BOX(toolbar), full_page);
+    }
 
     m_toolbar = gtk_revealer_new();
     gtk_widget_set_halign(m_toolbar, GTK_ALIGN_END);
@@ -299,10 +322,29 @@ void ScreenshotSession::capture(Kind kind, graphene_rect_t const& selection)
     auto filename = suggested_filename_for(m_tab);
 
     leave_page([this, texture, heading, filename = move(filename)] {
-        show_screenshot_preview(m_window, texture, heading, filename);
+        if (on_report_screenshot)
+            report_screenshot(true, texture);
+        else
+            show_screenshot_preview(m_window, texture, heading, filename);
         g_object_unref(texture);
         finish();
     });
+}
+
+void ScreenshotSession::continue_without_screenshot()
+{
+    if (m_leaving)
+        return;
+    leave_page([this] {
+        report_screenshot(true, nullptr);
+        finish();
+    });
+}
+
+void ScreenshotSession::report_screenshot(bool chosen, GdkTexture* texture)
+{
+    if (auto handler = move(on_report_screenshot))
+        handler(chosen, texture);
 }
 
 // NB: The whole page is more than its frame, which only the engine has, so it saves the capture itself in the downloads
@@ -391,6 +433,7 @@ void ScreenshotSession::finish()
         return;
     m_finished = true;
     teardown_page();
+    report_screenshot(false, nullptr);
     if (on_finished)
         on_finished();
 }
