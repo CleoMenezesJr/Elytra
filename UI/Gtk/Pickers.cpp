@@ -245,9 +245,34 @@ static GDateTime* date_time_of(StringView type, DateTimeValue const& value)
     return g_date_time_new_now_local();
 }
 
+// A number that orders the values of an input type as the page does, or nothing for a value that does not parse.
+static Optional<i64> order_of(StringView type, StringView string)
+{
+    if (string.is_empty())
+        return {};
+    auto value = parse_value(type, string);
+    i64 time = static_cast<i64>(value.hour) * 3600 + value.minute * 60 + value.second;
+    if (type == "time"sv)
+        return time;
+    if (!value.has_date)
+        return {};
+    if (type == "month"sv)
+        return static_cast<i64>(value.year) * 100 + value.month;
+    if (type == "week"sv)
+        return static_cast<i64>(value.year) * 100 + value.week;
+    i64 date = static_cast<i64>(value.year) * 10000 + value.month * 100 + value.day;
+    if (type == "datetime-local"sv)
+        return date * 86400 + time;
+    return date;
+}
+
 struct DatePickerState {
     u64 view_id { 0 };
     ByteString type;
+    AdwAlertDialog* dialog { nullptr };
+    Optional<i64> minimum;
+    Optional<i64> maximum;
+    ByteString range_description;
     GtkCalendar* calendar { nullptr };
     GtkSpinButton* hour { nullptr };
     GtkSpinButton* minute { nullptr };
@@ -297,9 +322,19 @@ static ByteString picked_value(DatePickerState const& state)
     return builder.to_byte_string();
 }
 
-void show_date_picker(WebContentView& view, Utf16String const& input_type, Utf16String const& value, Utf16String const&, Utf16String const&)
+// The user picks only a value within the page's minimum and maximum: Select waits for one, and the dialog says which.
+static void update_date_picker_range(DatePickerState const& state)
 {
-    // FIXME: Keep the user within the page's minimum and maximum. The page clamps what it gets back meanwhile.
+    if (!state.minimum.has_value() && !state.maximum.has_value())
+        return;
+    auto picked = order_of(state.type, picked_value(state));
+    auto in_range = picked.has_value() && (!state.minimum.has_value() || *picked >= *state.minimum) && (!state.maximum.has_value() || *picked <= *state.maximum);
+    adw_alert_dialog_set_response_enabled(state.dialog, "select", in_range);
+    adw_alert_dialog_set_body(state.dialog, in_range ? "" : state.range_description.characters());
+}
+
+void show_date_picker(WebContentView& view, Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum)
+{
     auto type = input_type.to_utf8().to_byte_string();
     auto value_string = value.to_utf8().to_byte_string();
     auto parsed = parse_value(type, value_string);
@@ -318,7 +353,27 @@ void show_date_picker(WebContentView& view, Utf16String const& input_type, Utf16
         return "Select Date";
     }();
 
-    auto* state = new DatePickerState { .view_id = view.view_id(), .type = type, .fraction = parsed.fraction };
+    auto minimum_string = minimum.to_utf8().to_byte_string();
+    auto maximum_string = maximum.to_utf8().to_byte_string();
+    auto* state = new DatePickerState {
+        .view_id = view.view_id(),
+        .type = type,
+        .dialog = nullptr,
+        .minimum = order_of(type, minimum_string),
+        .maximum = order_of(type, maximum_string),
+        .range_description = {},
+        .calendar = nullptr,
+        .hour = nullptr,
+        .minute = nullptr,
+        .second = nullptr,
+        .fraction = parsed.fraction,
+    };
+    if (state->minimum.has_value() && state->maximum.has_value())
+        state->range_description = ByteString::formatted("Pick a value from {} to {}.", minimum_string, maximum_string);
+    else if (state->minimum.has_value())
+        state->range_description = ByteString::formatted("Pick a value from {} on.", minimum_string);
+    else if (state->maximum.has_value())
+        state->range_description = ByteString::formatted("Pick a value up to {}.", maximum_string);
     auto* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
 
     if (picks_date) {
@@ -348,14 +403,31 @@ void show_date_picker(WebContentView& view, Utf16String const& input_type, Utf16
     }
 
     auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(heading, nullptr));
+    state->dialog = dialog;
     adw_alert_dialog_set_extra_child(dialog, content);
     adw_alert_dialog_add_responses(dialog, "cancel", "_Cancel", "select", "_Select", nullptr);
     adw_alert_dialog_set_response_appearance(dialog, "select", ADW_RESPONSE_SUGGESTED);
     adw_alert_dialog_set_default_response(dialog, "select");
     adw_alert_dialog_set_close_response(dialog, "cancel");
 
+    auto on_change = G_CALLBACK(+[](GObject*, GParamSpec*, gpointer user_data) {
+        update_date_picker_range(*static_cast<DatePickerState*>(user_data));
+    });
+    if (state->calendar)
+        g_signal_connect(state->calendar, "notify", on_change, state);
+    for (auto* spin : { state->hour, state->minute, state->second }) {
+        if (spin)
+            g_signal_connect(spin, "notify::value", on_change, state);
+    }
+    update_date_picker_range(*state);
+
     g_signal_connect_data(dialog, "response", G_CALLBACK(+[](AdwAlertDialog*, char const* response, gpointer user_data) {
         auto& state = *static_cast<DatePickerState*>(user_data);
+        // NB: The state goes with the dialog, so the controls stop telling it of their changes now.
+        for (auto* widget : { GTK_WIDGET(state.calendar), GTK_WIDGET(state.hour), GTK_WIDGET(state.minute), GTK_WIDGET(state.second) }) {
+            if (widget)
+                g_signal_handlers_disconnect_by_data(widget, &state);
+        }
         Optional<Utf16String> picked;
         if (StringView { response, strlen(response) } == "select"sv)
             picked = Utf16String::from_utf8(picked_value(state));
