@@ -644,9 +644,12 @@ void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
         const_cast<Application&>(*this).new_window(Vector<URL::URL> { urls });
         return;
     }
-    // FIXME: Load the tabs in the background one at a time, as the Qt frontend's BackgroundTabLoader does.
-    for (auto const& url : urls)
-        window->new_tab_from_url(url, Web::HTML::ActivateTab::No);
+    // NB: The tabs wait their turn to load, and keep their order next to the current tab.
+    Optional<int> position;
+    for (auto const& url : urls) {
+        auto& tab = window->new_background_tab(url, {}, position);
+        position = window->tab_position(tab) + 1;
+    }
 }
 
 void Application::open_url_in_new_window(URL::URL const& url, WebView::IsPrivate is_private)
@@ -657,6 +660,14 @@ void Application::open_url_in_new_window(URL::URL const& url, WebView::IsPrivate
 void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, Optional<u64> source_view_id, WebView::IsPrivate is_private) const
 {
     if (auto* window = window_for_new_tab(source_view_id, is_private)) {
+        // NB: Only a plain HTTP(S) GET waits to load in the background, as other navigations may need their source
+        //     document, as in the Qt frontend.
+        auto can_wait_to_load = navigation.url.scheme().is_one_of("http"sv, "https"sv) && navigation.document_resource.has<Empty>();
+        if (activate_tab == Web::HTML::ActivateTab::No && can_wait_to_load) {
+            auto url = navigation.url;
+            window->new_background_tab(url, move(navigation));
+            return;
+        }
         window->new_tab_for_navigation(move(navigation), activate_tab);
         return;
     }

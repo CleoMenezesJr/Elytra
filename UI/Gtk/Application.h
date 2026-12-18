@@ -12,6 +12,7 @@
 #include <LibCore/Process.h>
 #include <LibMain/Main.h>
 #include <LibURL/URL.h>
+#include <UI/Gtk/BackgroundTabLoader.h>
 #include <UI/Qt/ApplicationCore.h>
 
 #include <adwaita.h>
@@ -30,6 +31,7 @@ public:
 
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&);
     static Application& the() { return static_cast<Application&>(ApplicationCore::the_core()); }
+    static BackgroundTabLoader& background_tab_loader() { return the().m_background_tab_loader; }
 
     virtual ~Application() override;
 
@@ -190,6 +192,8 @@ private:
     bool m_quit_is_being_asked { false };
     bool m_quit_is_finishing { false };
 
+    // NB: The tabs tell the loader that they go, so it outlives the windows.
+    BackgroundTabLoader m_background_tab_loader;
     Vector<NonnullOwnPtr<BrowserWindow>> m_windows;
     BrowserWindow* m_active_window { nullptr };
     bool m_has_debug_actions { false };

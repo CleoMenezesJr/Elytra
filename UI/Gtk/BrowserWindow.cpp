@@ -770,8 +770,8 @@ void BrowserWindow::restore_geometry(SessionWindowGeometry const& geometry)
         gtk_window_maximize(GTK_WINDOW(m_window));
 }
 
-// The tabs come back in their order, each with the history it had, and the one that was active is active again.
-// FIXME: Load a restored tab only once the user goes to it, as the Qt frontend does, rather than all of them at once.
+// The tabs come back in their order, each with the history it had, and the one that was active is active again. They
+// all load at once, as in the Qt frontend.
 void BrowserWindow::reopen_closed_unit(ClosedSessionUnit unit, bool is_source_window)
 {
     // NB: Back in its own window, a tab goes back where it was. Elsewhere, the tabs go after the others.
@@ -893,23 +893,9 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
         auto const& restored = tabs[i];
         // Only the tab on display and the pinned ones load now, as in the Qt frontend. The others wait until the user
         // selects them, and show what browsing history knows of their page until then.
-        Optional<WebView::HistoryEntry> entry;
-        if (m_is_private == WebView::IsPrivate::No)
-            entry = ApplicationCore::history_store().entry_for_url(restored.url);
-        auto favicon_image = entry.has_value() ? entry->favicon_png : Optional<ByteBuffer> {};
-        if (!favicon_image.has_value() && m_is_private == WebView::IsPrivate::No)
-            favicon_image = ApplicationCore::history_store().favicon_for_origin(restored.url);
-        if (!favicon_image.has_value())
-            favicon_image = favicon_of_internal_page(restored.url);
-        DeferredTab deferred_tab {
-            // NB: The tab has its row already, so add_tab() doesn't register a new one.
-            .session_tab_id = restored.tab_id,
-            .url = restored.url,
-            .title = entry.has_value() && entry->title.has_value() ? Utf16String::from_utf8(*entry->title) : Utf16String {},
-            .favicon_image = move(favicon_image),
-            .history = {},
-            .discarded_tab_state_id = {},
-        };
+        auto deferred_tab = deferred_tab_for_url(restored.url);
+        // NB: The tab has its row already, so add_tab() doesn't register a new one.
+        deferred_tab.session_tab_id = restored.tab_id;
         // NB: Every tab before this one is in place by now, the one on display included, so this one goes at its own
         //     place. The one on display goes at the end, as there are none yet.
         auto& tab = add_tab(make<Tab>(*this, move(deferred_tab), m_is_private), i == active_index ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, {}, static_cast<int>(i));
@@ -1021,6 +1007,42 @@ Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab
 Tab& BrowserWindow::new_tab_for_hub_view(u64 view_id, Web::HTML::ActivateTab activate_tab)
 {
     return add_tab(make<Tab>(*this, view_id, m_is_private), activate_tab);
+}
+
+DeferredTab BrowserWindow::deferred_tab_for_url(URL::URL const& url) const
+{
+    // NB: Until it loads, the tab shows what browsing history knows of its page.
+    Optional<WebView::HistoryEntry> entry;
+    if (m_is_private == WebView::IsPrivate::No)
+        entry = ApplicationCore::history_store().entry_for_url(url);
+    auto favicon_image = entry.has_value() ? entry->favicon_png : Optional<ByteBuffer> {};
+    if (!favicon_image.has_value() && m_is_private == WebView::IsPrivate::No)
+        favicon_image = ApplicationCore::history_store().favicon_for_origin(url);
+    if (!favicon_image.has_value())
+        favicon_image = favicon_of_internal_page(url);
+    return DeferredTab {
+        .session_tab_id = {},
+        .url = url,
+        .title = entry.has_value() && entry->title.has_value() ? Utf16String::from_utf8(*entry->title) : Utf16String {},
+        .favicon_image = move(favicon_image),
+        .history = {},
+        .discarded_tab_state_id = {},
+        .navigation = {},
+    };
+}
+
+int BrowserWindow::tab_position(Tab const& tab) const
+{
+    return adw_tab_view_get_page_position(m_tab_view, tab.page());
+}
+
+Tab& BrowserWindow::new_background_tab(URL::URL const& url, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Optional<int> position)
+{
+    auto deferred_tab = deferred_tab_for_url(url);
+    deferred_tab.navigation = move(navigation);
+    auto& tab = add_tab(make<Tab>(*this, move(deferred_tab), m_is_private), Web::HTML::ActivateTab::No, url, position);
+    Application::background_tab_loader().enqueue(tab);
+    return tab;
 }
 
 Tab& BrowserWindow::new_tab_for_navigation(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab)
@@ -1147,8 +1169,10 @@ void BrowserWindow::activate_tab(Tab& tab)
 void BrowserWindow::current_tab_changed()
 {
     // A tab that waits to load loads once the user selects it.
-    if (auto* tab = current_tab())
+    if (auto* tab = current_tab()) {
         tab->ensure_loaded();
+        Application::background_tab_loader().did_select_tab(*tab);
+    }
     // NB: The find bar searches the tab it was opened in, so another tab starts without it. And the page that filled the
     //     screen leaves it, as its tab is no longer on display.
     hide_find_bar();

@@ -64,6 +64,7 @@ add_library(ladybird_impl STATIC
     Shortcuts.cpp
     SiteSecurityDialog.cpp
     WebCompatReportDialog.cpp
+    BackgroundTabLoader.cpp
     Tab.cpp
     WebContentView.cpp
     Widgets/LadybirdWebView.cpp

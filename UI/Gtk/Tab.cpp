@@ -120,6 +120,7 @@ Tab::~Tab()
         take_out_inspector();
     m_inspector.clear();
     g_object_unref(m_content);
+    Application::background_tab_loader().did_close_tab();
 }
 
 Inspector& Tab::open_inspector()
@@ -256,7 +257,9 @@ void Tab::ensure_loaded()
     auto history = move(deferred_tab.history);
     if (!history.has_value() && deferred_tab.session_tab_id.has_value())
         history = m_window.session().load_tab_history(*deferred_tab.session_tab_id);
-    if (!history.has_value() || m_view->restore_session_history_from_snapshot(history.release_value()).is_error())
+    if (deferred_tab.navigation.has_value())
+        m_view->load(deferred_tab.navigation.release_value());
+    else if (!history.has_value() || m_view->restore_session_history_from_snapshot(history.release_value()).is_error())
         m_view->load(deferred_tab.url);
 
     if (m_page) {
@@ -296,6 +299,7 @@ void Tab::discard()
         .favicon_image = {},
         .history = m_view->session_history_snapshot(),
         .discarded_tab_state_id = discarded_tab_state_id,
+        .navigation = {},
     };
     release_view_ui();
     set_hovered_link({});
@@ -523,6 +527,7 @@ void Tab::set_up_view_callbacks()
         if (m_page)
             adw_tab_page_set_loading(m_page, is_loading);
         m_window.view_state_did_change(*this);
+        Application::background_tab_loader().did_change_loading(*this);
     };
 
     view.on_state_change = [this](Hub::ViewState const&) {

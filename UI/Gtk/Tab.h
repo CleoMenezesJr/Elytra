@@ -11,6 +11,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/Utf16String.h>
+#include <AK/Weakable.h>
 #include <UI/Gtk/Inspector.h>
 #include <UI/Gtk/PasskeyPrompt.h>
 #include <UI/Gtk/WebContentView.h>
@@ -32,11 +33,13 @@ struct DeferredTab {
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
     Optional<WebView::SessionHistorySnapshot> history;
     Optional<u64> discarded_tab_state_id;
+    // The navigation that a link opened the tab for in the background, which it loads in place of the URL.
+    Optional<Web::HTML::PreparedNavigationDescriptor> navigation;
 };
 
 // A tab of a window: the page of the window's AdwTabView that shows one view, with the bar that tells where a hovered
 // link goes, and the dialogs the page asks the user about.
-class Tab {
+class Tab : public Weakable<Tab> {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
@@ -54,6 +57,7 @@ public:
     WebContentView const& view() const { return const_cast<Tab&>(*this).view(); }
     WebContentView* loaded_view() const { return m_view.ptr(); }
     bool is_loaded() const { return m_view != nullptr; }
+    bool is_loading() const { return m_view && m_view->is_loading(); }
     void ensure_loaded();
 
     // The Hub asks to discard a tab that the user hasn't looked at in a while, or when memory runs low. The tab then

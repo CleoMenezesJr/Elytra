@@ -30,6 +30,7 @@ namespace Ladybird {
 
 class RemoteView;
 class Tab;
+struct DeferredTab;
 class WebContentView;
 
 // A browser window, made as GNOME Web makes its own: an AdwApplicationWindow with a header bar, whose tabs an
@@ -72,6 +73,12 @@ public:
     // A tab for a view that the Hub has made already, as for a page that opens another.
     Tab& new_tab_for_hub_view(u64 view_id, Web::HTML::ActivateTab);
     Tab& new_tab_for_navigation(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab);
+    // A tab that opens in the background waits its turn to load, which the background tab loader gives it. It goes at
+    // the given place, or next to the current tab.
+    Tab& new_background_tab(URL::URL const&, Optional<Web::HTML::PreparedNavigationDescriptor> = {}, Optional<int> position = {});
+    // A tab for the URL that waits to load, which shows the title and icon that browsing history knows of the page.
+    DeferredTab deferred_tab_for_url(URL::URL const&) const;
+    int tab_position(Tab const&) const;
     // Closes the tab, once its page lets it go.
     void close_tab(Tab&);
 
