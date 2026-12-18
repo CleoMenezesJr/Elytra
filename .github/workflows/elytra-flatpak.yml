@@ -52,7 +52,7 @@ jobs:
         run: |
           sudo add-apt-repository -y ppa:flatpak/stable
           sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder
+          sudo apt-get install -y flatpak flatpak-builder ostree
           flatpak --version
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
@@ -100,9 +100,20 @@ jobs:
           echo "$ELYTRA_GPG_PRIVATE_KEY" | gpg --batch --import
           key_id="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')"
 
-          flatpak build-sign build-repo "$APP_ID" stable --gpg-sign="$key_id"
+          # NB: Flatpak checks the signature of every commit it pulls, the appstream ones included, which the export
+          #     leaves unsigned. So each commit without a signature is signed, before the repository is described and
+          #     again after it, for the appstream commits that describing it may make.
+          sign_unsigned_refs() {
+            for ref in $(ostree --repo=build-repo refs); do
+              if ! ostree --repo=build-repo show --print-detached-metadata-key=ostree.gpgsigs "$ref" > /dev/null 2>&1; then
+                ostree --repo=build-repo gpg-sign "$ref" "$key_id"
+              fi
+            done
+          }
+          sign_unsigned_refs
           flatpak build-update-repo build-repo --gpg-sign="$key_id" --title="Elytra" --default-branch=stable \
             --prune --prune-depth=1 --generate-static-deltas
+          sign_unsigned_refs
 
           mkdir -p site
           mv build-repo site/repo
