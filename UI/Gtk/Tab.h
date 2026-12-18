@@ -181,6 +181,8 @@ private:
 
     AdwStatusPage* m_crash_overlay { nullptr };
     GtkLabel* m_crash_overlay_url { nullptr };
+    GtkWidget* m_crash_overlay_reload_button { nullptr };
+    GtkWidget* m_crash_overlay_review_button { nullptr };
 
     GtkWidget* m_paste_popover { nullptr };
     Function<void(bool)> m_paste_answer;

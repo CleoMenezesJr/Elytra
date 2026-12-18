@@ -68,6 +68,8 @@ public:
     GtkWindow* gtk_window() const { return GTK_WINDOW(m_window); }
     WebView::IsPrivate is_private() const { return m_is_private; }
     void present();
+    // Goes to the tab that shows the browser's page at the address, or opens it.
+    void open_internal_page(StringView address);
     // A window that a page opened as a popup, which takes the size of the viewport that the page asked for. A Wayland
     // window has no position that it could take. As in the Qt frontend, a popup does not set the size of new windows.
     void make_popup(Web::HTML::WebViewHints const&, double opener_scale_factor);
@@ -169,7 +171,6 @@ private:
     void current_tab_changed();
     void update_navigation_controls();
     void update_location_entry();
-    void open_internal_page(StringView address);
     virtual void bookmarks_changed() override { update_bookmark_icon(); }
     // The star in the location bar is full while the page on display is bookmarked, as in GNOME Web.
     void update_bookmark_icon();

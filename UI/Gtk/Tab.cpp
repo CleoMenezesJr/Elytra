@@ -684,7 +684,10 @@ void Tab::set_up_view_callbacks()
     view.on_crash_overlay_state_change = [this](bool) {
         update_crash_overlay();
     };
-    // FIXME: Let the user review the crash report that was saved, and send it, as the Qt frontend's crash screen does.
+    // NB: The report may be saved after the overlay shows, which then offers to review it.
+    view.on_crash_report_saved = [this] {
+        update_crash_overlay();
+    };
 
     // NB: What the crashed page asked the user about, its replacement does not get an answer to.
     view.on_web_content_crashed = [this](auto) {
@@ -1205,6 +1208,18 @@ void Tab::update_crash_overlay()
         }),
             this);
         gtk_box_append(GTK_BOX(column), reload_button);
+        m_crash_overlay_reload_button = reload_button;
+
+        // NB: The report of the crash waits in Crash Reports for the user to look at it and send it, as the Qt
+        //     frontend's crash screen offers.
+        m_crash_overlay_review_button = gtk_button_new_with_mnemonic("Review _Crash Report…");
+        gtk_widget_set_halign(m_crash_overlay_review_button, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(m_crash_overlay_review_button, "pill");
+        g_signal_connect_swapped(m_crash_overlay_review_button, "clicked", G_CALLBACK(+[](Tab* self) {
+            self->m_window.open_internal_page("about:crashes"sv);
+        }),
+            this);
+        gtk_box_append(GTK_BOX(column), m_crash_overlay_review_button);
 
         adw_status_page_set_child(m_crash_overlay, column);
         gtk_overlay_add_overlay(GTK_OVERLAY(m_overlay), GTK_WIDGET(m_crash_overlay));
@@ -1220,14 +1235,13 @@ void Tab::update_crash_overlay()
     auto url = m_view->crash_overlay_failed_url().to_byte_string();
     gtk_label_set_text(m_crash_overlay_url, url.characters());
     gtk_widget_set_visible(GTK_WIDGET(m_crash_overlay_url), !url.is_empty());
+    gtk_widget_set_visible(m_crash_overlay_review_button, m_view->crash_report_name().has_value());
 
     gtk_widget_set_visible(GTK_WIDGET(m_crash_overlay), TRUE);
     set_hovered_link({});
     // NB: Enter reloads the page, as the Reload button has the focus.
-    if (m_is_current) {
-        if (auto* column = adw_status_page_get_child(m_crash_overlay))
-            gtk_widget_grab_focus(gtk_widget_get_last_child(column));
-    }
+    if (m_is_current)
+        gtk_widget_grab_focus(m_crash_overlay_reload_button);
 }
 
 }
