@@ -143,6 +143,20 @@ Web::UIEvents::KeyCode gdk_keyval_to_web(guint keyval)
         return Web::UIEvents::KeyCode::Key_F11;
     case GDK_KEY_F12:
         return Web::UIEvents::KeyCode::Key_F12;
+    case GDK_KEY_F13:
+        return Web::UIEvents::KeyCode::Key_F13;
+    case GDK_KEY_F14:
+        return Web::UIEvents::KeyCode::Key_F14;
+    case GDK_KEY_F15:
+        return Web::UIEvents::KeyCode::Key_F15;
+    case GDK_KEY_F16:
+        return Web::UIEvents::KeyCode::Key_F16;
+    case GDK_KEY_F17:
+        return Web::UIEvents::KeyCode::Key_F17;
+    case GDK_KEY_F18:
+        return Web::UIEvents::KeyCode::Key_F18;
+    case GDK_KEY_F19:
+        return Web::UIEvents::KeyCode::Key_F19;
     case GDK_KEY_a:
     case GDK_KEY_A:
         return Web::UIEvents::KeyCode::Key_A;
