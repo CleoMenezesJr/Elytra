@@ -280,7 +280,7 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Web
         for (size_t i = 1; i < initial_urls.size(); ++i)
             window_ref.new_tab_from_url(initial_urls[i], Web::HTML::ActivateTab::No);
     } else if (initial_urls.is_empty()) {
-        window_ref.new_tab_from_url(settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes);
+        window_ref.open_new_tab(Web::HTML::ActivateTab::Yes);
     } else {
         for (size_t i = 0; i < initial_urls.size(); ++i)
             window_ref.new_tab_from_url(initial_urls[i], i == 0 ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No);

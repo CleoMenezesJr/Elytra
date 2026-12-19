@@ -75,6 +75,8 @@ public:
     void make_popup(Web::HTML::WebViewHints const&, double opener_scale_factor);
 
     Tab& new_tab_from_url(URL::URL const&, Web::HTML::ActivateTab);
+    // Opens the new tab page: the page the user chose, else the Hub's, which an extension can supply.
+    Tab& open_new_tab(Web::HTML::ActivateTab);
     // A tab for a view that the Hub has made already, as for a page that opens another.
     Tab& new_tab_for_hub_view(u64 view_id, Web::HTML::ActivateTab);
     Tab& new_tab_for_navigation(Web::HTML::PreparedNavigationDescriptor, Web::HTML::ActivateTab);

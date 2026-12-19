@@ -308,7 +308,7 @@ void BrowserWindow::build_ui(AdwApplication* application)
     build_tab_sidebar(toolbar_view);
     adw_tab_overview_set_child(m_tab_overview, GTK_WIDGET(m_tab_split_view));
     g_signal_connect_swapped(m_tab_overview, "create-tab", G_CALLBACK(+[](BrowserWindow* self) -> AdwTabPage* {
-        return self->new_tab_from_url(ApplicationCore::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes).page();
+        return self->open_new_tab(Web::HTML::ActivateTab::Yes).page();
     }),
         this);
 
@@ -445,8 +445,7 @@ void BrowserWindow::add_actions()
         { "stop", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) tab->view().stop_loading(); } },
         { "location", [](BrowserWindow& self) { gtk_widget_grab_focus(GTK_WIDGET(self.m_location_entry)); } },
         { "new-tab", [](BrowserWindow& self) {
-             auto& tab = self.new_tab_from_url(ApplicationCore::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes);
-             (void)tab;
+             self.open_new_tab(Web::HTML::ActivateTab::Yes);
              gtk_widget_grab_focus(GTK_WIDGET(self.m_location_entry)); } },
         { "close-tab", [](BrowserWindow& self) { if (auto* tab = self.current_tab()) adw_tab_view_close_page(self.m_tab_view, tab->page()); } },
         { "tab-overview", [](BrowserWindow& self) { adw_tab_overview_set_open(self.m_tab_overview, TRUE); } },
@@ -1048,6 +1047,16 @@ Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab
 {
     auto& tab = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), activate_tab, url);
     tab.view().load(url);
+    return tab;
+}
+
+Tab& BrowserWindow::open_new_tab(Web::HTML::ActivateTab activate_tab)
+{
+    auto const& configured = ApplicationCore::settings().new_tab_page_url();
+    if (configured != WebView::Settings::default_new_tab_page_url())
+        return new_tab_from_url(configured, activate_tab);
+    auto& tab = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), activate_tab, configured);
+    tab.view().load_new_tab_page();
     return tab;
 }
 
