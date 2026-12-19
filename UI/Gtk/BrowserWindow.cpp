@@ -966,7 +966,8 @@ static void ask_views_to_close(GtkWindow* window, Vector<u64> view_ids, size_t i
         auto* browser_window = Application::the().window_for(window);
         if (!browser_window)
             break;
-        if (!view)
+        // NB: A page without a beforeunload handler has nothing to ask, and one that is busy would never answer.
+        if (!view || !view->needs_beforeunload_check())
             continue;
         // The page asks on its own tab, which comes to the front, so that the user sees what they are asked about.
         if (auto* tab = browser_window->tab_for_view(*view)) {
@@ -1212,6 +1213,13 @@ void BrowserWindow::page_wants_to_close(AdwTabPage* page)
     }
     // NB: A tab that waits to load has no page to ask.
     if (!tab || m_tabs_closing_without_prompt.remove(tab) || !tab->is_loaded()) {
+        adw_tab_view_close_page_finish(m_tab_view, page, TRUE);
+        return;
+    }
+    // NB: A page without a beforeunload handler has nothing to ask, and one that is busy, as with a script that does
+    //     not end, would never answer. Its tab closes at once, as in Qt.
+    if (!tab->view().needs_beforeunload_check()) {
+        tab->view().prepare_for_immediate_close();
         adw_tab_view_close_page_finish(m_tab_view, page, TRUE);
         return;
     }
