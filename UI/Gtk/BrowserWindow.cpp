@@ -11,6 +11,7 @@
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebView/ExtensionActions.h>
+#include <LibWebView/SessionHistory.h>
 #include <UI/Gtk/Application.h>
 #include <UI/Gtk/Events.h>
 #include <UI/Gtk/Bookmarks.h>
@@ -22,6 +23,7 @@
 #include <UI/Gtk/SiteSecurityDialog.h>
 #include <UI/Gtk/DebugMenu.h>
 #include <UI/Gtk/Extensions.h>
+#include <UI/Gtk/HistoryMenu.h>
 #include <UI/Gtk/WebContentView.h>
 #include <UI/Gtk/Tab.h>
 #include <UI/Qt/RemoteDownloads.h>
@@ -134,12 +136,14 @@ void BrowserWindow::build_ui(AdwApplication* application)
     m_back_button = back_button;
     gtk_widget_set_tooltip_text(back_button, "Back");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(back_button), "win.navigation-back");
+    attach_history_menu(*this, back_button, -1);
     gtk_box_append(GTK_BOX(m_wide_start_box), back_button);
 
     auto* forward_button = gtk_button_new_from_icon_name("go-next-symbolic");
     m_forward_button = forward_button;
     gtk_widget_set_tooltip_text(forward_button, "Forward");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(forward_button), "win.navigation-forward");
+    attach_history_menu(*this, forward_button, 1);
     gtk_box_append(GTK_BOX(m_wide_start_box), forward_button);
 
     m_reload_button = GTK_BUTTON(gtk_button_new_from_icon_name("view-refresh-symbolic"));
@@ -1854,8 +1858,12 @@ void BrowserWindow::build_narrow_mode()
         gtk_widget_add_css_class(button, "toolbar-button");
         gtk_box_append(GTK_BOX(m_narrow_bar), button);
     };
-    add_button(gtk_button_new_from_icon_name("go-previous-symbolic"), "Back", "win.navigation-back");
-    add_button(gtk_button_new_from_icon_name("go-next-symbolic"), "Forward", "win.navigation-forward");
+    auto* narrow_back_button = gtk_button_new_from_icon_name("go-previous-symbolic");
+    attach_history_menu(*this, narrow_back_button, -1);
+    add_button(narrow_back_button, "Back", "win.navigation-back");
+    auto* narrow_forward_button = gtk_button_new_from_icon_name("go-next-symbolic");
+    attach_history_menu(*this, narrow_forward_button, 1);
+    add_button(narrow_forward_button, "Forward", "win.navigation-forward");
     auto* tab_button = adw_tab_button_new();
     adw_tab_button_set_view(ADW_TAB_BUTTON(tab_button), m_tab_view);
     add_button(tab_button, "View Open Tabs", "win.tab-overview");
@@ -2704,7 +2712,7 @@ Tab* BrowserWindow::tab_for_menu() const
     return current_tab();
 }
 
-void BrowserWindow::duplicate_tab(Tab& source)
+void BrowserWindow::duplicate_tab(Tab& source, Web::HTML::ActivateTab activate_tab, Optional<i32> history_step)
 {
     // NB: A tab that waits to load has its history in the session store, and stays as it is.
     Optional<WebView::SessionHistorySnapshot> history;
@@ -2713,8 +2721,20 @@ void BrowserWindow::duplicate_tab(Tab& source)
     else if (auto tab_id = source.session_tab_id(); tab_id.has_value())
         history = session().load_tab_history(*tab_id);
     auto url = source.url();
+
+    // NB: The new tab is at the step, as Qt's is, and loads that step's page if the history cannot come back.
+    if (history.has_value() && history_step.has_value()) {
+        auto step_index = history->used_steps.find_first_index(*history_step);
+        if (!step_index.has_value())
+            return;
+        history->current_used_step_index = *step_index;
+        auto top_level_entry = history->entries.last_matching([&](auto const& entry) { return entry.step <= *history_step; });
+        if (top_level_entry.has_value())
+            url = WebView::display_url_for_session_history_entry(*top_level_entry);
+    }
+
     auto position = adw_tab_view_get_page_position(m_tab_view, source.page()) + 1;
-    auto& duplicate = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), Web::HTML::ActivateTab::Yes, url, position);
+    auto& duplicate = add_tab(make<Tab>(*this, Optional<u64> {}, m_is_private), activate_tab, url, position);
     if (!history.has_value() || duplicate.view().restore_session_history_from_snapshot(history.release_value()).is_error())
         duplicate.view().load(url);
 }

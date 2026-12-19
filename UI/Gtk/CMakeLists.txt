@@ -56,6 +56,7 @@ add_library(ladybird_impl STATIC
     DownloadsButton.cpp
     Extensions.cpp
     Events.cpp
+    HistoryMenu.cpp
     LocationEntry.cpp
     MenuBuilder.cpp
     PasskeyPrompt.cpp

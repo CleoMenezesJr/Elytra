@@ -120,7 +120,8 @@ public:
     int index_of_tab(Tab const&) const;
     void move_tab_to(Tab&, int index);
     void set_tab_pinned(Tab&, bool pinned);
-    void duplicate_tab(Tab&);
+    // Opens the tab's page again in a new tab, with its history. A step of that history opens the new tab there.
+    void duplicate_tab(Tab&, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes, Optional<i32> history_step = {});
     void build_tab_menu();
     // The tab whose menu is open, or else the current one.
     Tab* tab_for_menu() const;
