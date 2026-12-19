@@ -131,6 +131,7 @@ private:
     virtual void did_spawn_hub(Core::Process) override;
     virtual void did_connect_to_hub() override;
     virtual void did_receive_initial_state(Hub::InitialState&) override;
+    virtual Vector<String> browser_shortcuts() const override;
 
     virtual void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab) override;
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, Optional<u64> source_view_id, WebView::IsPrivate) const override;

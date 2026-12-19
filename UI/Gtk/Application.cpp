@@ -196,6 +196,11 @@ static void load_epiphany_resources()
 }
 
 // NB: The debug menu starts out with the page options of the Hub, as the Qt frontend's does.
+Vector<String> Application::browser_shortcuts() const
+{
+    return BrowserWindow::browser_shortcuts();
+}
+
 void Application::did_receive_initial_state(Hub::InitialState& state)
 {
     if (m_has_debug_actions)

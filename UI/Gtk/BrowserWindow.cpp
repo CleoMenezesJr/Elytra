@@ -9,7 +9,10 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Resource.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/Page/InputEvent.h>
+#include <LibWebView/ExtensionActions.h>
 #include <UI/Gtk/Application.h>
+#include <UI/Gtk/Events.h>
 #include <UI/Gtk/Bookmarks.h>
 #include <LibURL/Parser.h>
 #include <UI/Gtk/BrowserWindow.h>
@@ -617,6 +620,61 @@ void BrowserWindow::sync_appearance()
     adw_style_manager_set_color_scheme(adw_style_manager_get_default(), color_scheme);
 }
 
+namespace {
+
+struct Accelerators {
+    char const* action;
+    char const* accelerators[4];
+};
+
+}
+
+// The shortcuts that GNOME Web has, which users of GNOME expect of a browser.
+static constexpr Accelerators accelerator_table[] = {
+    { "win.navigation-back", { "<Alt>Left", "Back", nullptr } },
+    { "win.navigation-forward", { "<Alt>Right", "Forward", nullptr } },
+    { "win.reload", { "<Control>r", "F5", "Reload", nullptr } },
+    { "win.home", { "<Alt>Home", nullptr } },
+    { "win.reload-bypass-cache", { "<Control><Shift>r", "<Shift>F5", nullptr } },
+    { "win.location", { "<Control>l", "<Alt>d", "F6", nullptr } },
+    { "win.new-tab", { "<Control>t", nullptr } },
+    { "win.close-tab", { "<Control>w", "<Control>F4", nullptr } },
+    { "win.tab-overview", { "<Control><Shift>o", nullptr } },
+    { "win.new-window", { "<Control>n", nullptr } },
+    { "win.new-private-window", { "<Control><Shift>p", nullptr } },
+    { "win.close", { "<Control><Shift>w", nullptr } },
+    { "win.quit", { "<Control>q", nullptr } },
+    { "win.zoom-in", { "<Control>plus", "<Control>equal", "<Control>KP_Add", nullptr } },
+    { "win.zoom-out", { "<Control>minus", "<Control>KP_Subtract", nullptr } },
+    { "win.zoom-reset", { "<Control>0", "<Control>KP_0", nullptr } },
+    { "win.find", { "<Control>f", nullptr } },
+    { "win.fullscreen", { "F11", nullptr } },
+    { "win.toggle-tab-sidebar", { "F9", nullptr } },
+    { "win.history", { "<Control>h", nullptr } },
+    { "win.bookmarks", { "<Control><Alt>d", nullptr } },
+    { "win.bookmark-page", { "<Control>d", nullptr } },
+    { "win.downloads", { "<Control><Shift>y", nullptr } },
+    { "win.preferences", { "<Control>comma", nullptr } },
+    { "win.shortcuts", { "<Control>question", nullptr } },
+    // NB: The keys for the developer tools are those of the other browsers.
+    { "win.toggle-devtools", { "F12", "<Control><Shift>i", nullptr } },
+    { "win.devtools-pick", { "<Control><Shift>c", nullptr } },
+    { "win.devtools-console", { "<Control><Shift>k", "<Control><Shift>j", nullptr } },
+    { "win.find-next", { "<Control>g", nullptr } },
+    { "win.page-source", { "<Control>u", nullptr } },
+    { "win.reopen-closed-tab", { "<Control><Shift>t", nullptr } },
+    { "win.save-as", { "<Control>s", nullptr } },
+    { "win.screenshot", { "<Control><Shift>s", nullptr } },
+    { "win.find-previous", { "<Control><Shift>g", nullptr } },
+};
+
+// NB: AdwTabView has these of its own, to go between the tabs and move them.
+static constexpr char const* tab_view_accelerators[] = {
+    "<Control>Tab", "<Control><Shift>Tab", "<Control>Page_Up", "<Control>Page_Down", "<Control>Home", "<Control>End",
+    "<Control><Shift>Page_Up", "<Control><Shift>Page_Down", "<Control><Shift>Home", "<Control><Shift>End",
+    "<Alt>1", "<Alt>2", "<Alt>3", "<Alt>4", "<Alt>5", "<Alt>6", "<Alt>7", "<Alt>8", "<Alt>9", "<Alt>0"
+};
+
 void BrowserWindow::set_accelerators(AdwApplication* application)
 {
     static bool accelerators_are_set = false;
@@ -624,50 +682,36 @@ void BrowserWindow::set_accelerators(AdwApplication* application)
         return;
     accelerators_are_set = true;
 
-    // The shortcuts that GNOME Web has, which users of GNOME expect of a browser.
-    struct Accelerators {
-        char const* action;
-        char const* accelerators[4];
-    };
-    static constexpr Accelerators table[] = {
-        { "win.navigation-back", { "<Alt>Left", "Back", nullptr } },
-        { "win.navigation-forward", { "<Alt>Right", "Forward", nullptr } },
-        { "win.reload", { "<Control>r", "F5", "Reload", nullptr } },
-        { "win.home", { "<Alt>Home", nullptr } },
-        { "win.reload-bypass-cache", { "<Control><Shift>r", "<Shift>F5", nullptr } },
-        { "win.location", { "<Control>l", "<Alt>d", "F6", nullptr } },
-        { "win.new-tab", { "<Control>t", nullptr } },
-        { "win.close-tab", { "<Control>w", "<Control>F4", nullptr } },
-        { "win.tab-overview", { "<Control><Shift>o", nullptr } },
-        { "win.new-window", { "<Control>n", nullptr } },
-        { "win.new-private-window", { "<Control><Shift>p", nullptr } },
-        { "win.close", { "<Control><Shift>w", nullptr } },
-        { "win.quit", { "<Control>q", nullptr } },
-        { "win.zoom-in", { "<Control>plus", "<Control>equal", "<Control>KP_Add", nullptr } },
-        { "win.zoom-out", { "<Control>minus", "<Control>KP_Subtract", nullptr } },
-        { "win.zoom-reset", { "<Control>0", "<Control>KP_0", nullptr } },
-        { "win.find", { "<Control>f", nullptr } },
-        { "win.fullscreen", { "F11", nullptr } },
-        { "win.toggle-tab-sidebar", { "F9", nullptr } },
-        { "win.history", { "<Control>h", nullptr } },
-        { "win.bookmarks", { "<Control><Alt>d", nullptr } },
-        { "win.bookmark-page", { "<Control>d", nullptr } },
-        { "win.downloads", { "<Control><Shift>y", nullptr } },
-        { "win.preferences", { "<Control>comma", nullptr } },
-        { "win.shortcuts", { "<Control>question", nullptr } },
-        // NB: The keys for the developer tools are those of the other browsers.
-        { "win.toggle-devtools", { "F12", "<Control><Shift>i", nullptr } },
-        { "win.devtools-pick", { "<Control><Shift>c", nullptr } },
-        { "win.devtools-console", { "<Control><Shift>k", "<Control><Shift>j", nullptr } },
-        { "win.find-next", { "<Control>g", nullptr } },
-        { "win.page-source", { "<Control>u", nullptr } },
-        { "win.reopen-closed-tab", { "<Control><Shift>t", nullptr } },
-        { "win.save-as", { "<Control>s", nullptr } },
-        { "win.screenshot", { "<Control><Shift>s", nullptr } },
-        { "win.find-previous", { "<Control><Shift>g", nullptr } },
-    };
-    for (auto const& entry : table)
+    for (auto const& entry : accelerator_table)
         gtk_application_set_accels_for_action(GTK_APPLICATION(application), entry.action, entry.accelerators);
+}
+
+Vector<String> BrowserWindow::browser_shortcuts()
+{
+    Vector<String> shortcuts;
+    auto append = [&](char const* accelerator) {
+        guint keyval = 0;
+        GdkModifierType modifiers {};
+        if (!gtk_accelerator_parse(accelerator, &keyval, &modifiers))
+            return;
+        auto shortcut = WebView::ExtensionActions::command_shortcut({
+            .type = Web::KeyEvent::Type::KeyDown,
+            .key = gdk_keyval_to_web(keyval),
+            .modifiers = gdk_modifier_to_web(modifiers),
+        });
+        if (!shortcut.is_empty() && !shortcuts.contains_slow(shortcut))
+            shortcuts.append(move(shortcut));
+    };
+    for (auto const& entry : accelerator_table) {
+        for (auto const* accelerator : entry.accelerators) {
+            if (!accelerator)
+                break;
+            append(accelerator);
+        }
+    }
+    for (auto const* accelerator : tab_view_accelerators)
+        append(accelerator);
+    return shortcuts;
 }
 
 void BrowserWindow::handle_unhandled_key(guint keyval, GdkModifierType state)

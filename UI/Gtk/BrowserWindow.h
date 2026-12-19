@@ -166,6 +166,11 @@ private:
     void build_ui(AdwApplication*);
     void add_actions();
     static void set_accelerators(AdwApplication*);
+public:
+    // The shortcuts of the browser's own commands, which extensions cannot take, in the Hub's notation.
+    static Vector<String> browser_shortcuts();
+
+private:
     void set_action_enabled(char const* name, bool enabled);
 
     Tab& add_tab(NonnullOwnPtr<Tab>, Web::HTML::ActivateTab, URL::URL const& initial_url = {}, Optional<int> position = {}, Optional<SessionStore::ReopenedTab> reopened = {});
