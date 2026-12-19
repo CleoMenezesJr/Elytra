@@ -89,6 +89,9 @@ void Tab::release_view_ui()
     ignore_permission_prompts();
     if (m_paste_popover)
         close_paste_confirmation(false);
+    // NB: The site hears that the user gave no answer, while the view is there for the answer to go to. The prompt goes
+    //     before the view's other popovers, as it takes away its own.
+    m_passkey_prompt = nullptr;
     // NB: The view's widget goes along with the tab, so the popovers it holds leave it now.
     for (auto* child = gtk_widget_get_first_child(m_view->widget()); child;) {
         auto* next = gtk_widget_get_next_sibling(child);
@@ -96,8 +99,6 @@ void Tab::release_view_ui()
             gtk_widget_unparent(child);
         child = next;
     }
-    // NB: The site hears that the user gave no answer, while the view is there for the answer to go to.
-    m_passkey_prompt = nullptr;
     // NB: The dialog goes along with the tab, and tells the tab nothing as it goes.
     if (m_dialog) {
         g_signal_handlers_disconnect_by_data(m_dialog, this);
