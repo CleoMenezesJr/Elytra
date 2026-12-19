@@ -405,6 +405,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "VM_DISPATCH_TABLES", VmHead, dispatch_tables);
     w.line("field VM.dispatch_tables Sequence<u64> VM_DISPATCH_TABLES embedded scalar");
     field!(w, "VM_CURRENT_REALM", "VM.current_realm", "Realm", VmHead, current_realm, 8, "nullable", "cell");
+    field!(w, "VM_UTF16_STATIC_STRING_DATA", "VM.utf16_static_string_data", "u64", VmHead, utf16_static_string_data, 8, "nonnull", "scalar");
     w.constant("DISPATCH_TABLE_INDEX_MASK", DISPATCH_TABLE_INDEX_MASK);
     offset!(w, "VM_INTERPRETER_STACK_TOP", VmHead, interpreter_stack.top);
     offset!(w, "VM_INTERPRETER_STACK_LIMIT", VmHead, interpreter_stack.limit);
@@ -448,13 +449,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "EXECUTABLE_CALL_METADATA", "Executable.call_metadata", "u64", ExecutableHead, call_metadata, 8, "nullable", "scalar");
     w.section("ObjectShapeCache layout");
     offset!(w, "EXECUTABLE_OBJECT_SHAPE_CACHES", ExecutableHead, object_shape_caches.data);
-    w.line("field Executable.object_shape_caches u64 EXECUTABLE_OBJECT_SHAPE_CACHES nonnull scalar");
-    size!(w, "OBJECT_SHAPE_CACHE_SIZE", ObjectShapeCache);
-    field!(w, "OBJECT_SHAPE_CACHE_SHAPE", "ObjectShapeCache.shape", "Shape", ObjectShapeCache, shape, 8, "nullable", "cell");
-    offset!(w, "OBJECT_SHAPE_CACHE_OFFSETS", ObjectShapeCache, property_offsets.data);
-    offset!(w, "OBJECT_SHAPE_CACHE_OFFSET_COUNT", ObjectShapeCache, property_offsets.size);
-    w.line("field ObjectShapeCache.offsets Sequence<u32> OBJECT_SHAPE_CACHE_OFFSETS nullable scalar");
-    w.line("field ObjectShapeCache.offset_count u32 OBJECT_SHAPE_CACHE_OFFSET_COUNT nullable scalar");
+    w.line("field Executable.object_shape_caches Sequence<Shape> EXECUTABLE_OBJECT_SHAPE_CACHES nonnull scalar");
 
     w.section("CallCache layout");
     offset!(w, "CALL_CACHE_CALLEE", CallCache, callee);
@@ -566,6 +561,11 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     // interpreter supports.
     w.section("Utf16String layout");
     w.constant("UTF16_SHORT_STRING_FLAG", 1);
+    // The tag byte of a static string has this flag too, which no short string has: its byte count is 7 at most.
+    w.constant("UTF16_STATIC_STRING_FLAG", 0x80);
+    // Above its tag byte, the word of a static string holds the offset of its data in the table of static strings,
+    // in 8-byte words (see ak::STATIC_STRING_OFFSET_SHIFT).
+    w.constant("UTF16_STATIC_STRING_OFFSET_SHIFT", 8);
     w.constant("UTF16_SHORT_STRING_BYTE_COUNT_SHIFT_COUNT", 2);
     w.constant("UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG", 0);
     w.constant("UTF16_SHORT_STRING_STORAGE", 1);

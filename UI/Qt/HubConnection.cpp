@@ -549,6 +549,18 @@ void HubConnection::pip_close(u64 view_id)
     ApplicationCore::the_core().close_picture_in_picture_window(view_id);
 }
 
+void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts)
+{
+    if (shortcuts == m_extension_shortcuts && private_shortcuts == m_private_extension_shortcuts)
+        return;
+    m_extension_shortcuts = move(shortcuts);
+    m_private_extension_shortcuts = move(private_shortcuts);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->update_extension_shortcuts();
+    }
+}
+
 void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
 {
     ApplicationCore::the_core().extension_actions_changed(move(actions), has_loaded_extensions);
@@ -1232,6 +1244,26 @@ void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16S
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_prompt)
         view->on_request_prompt(move(message), move(default_value));
+}
+
+void HubConnection::view_request_authentication(u64 view_id, u64 request_id, URL::URL url, bool navigates_top_level_traversable)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_request_authentication)
+        view->on_request_authentication(request_id, url, navigates_top_level_traversable);
+    else
+        async_view_authentication_closed(view_id, request_id, Optional<Utf16String> {}, Utf16String {});
+}
+
+void HubConnection::view_cancel_authentication_request(u64 view_id, u64 request_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_cancel_authentication_request)
+        view->on_cancel_authentication_request(request_id);
+}
+
+void HubConnection::view_page_cover_change(u64 view_id, bool is_covered)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_page_cover_change)
+        view->on_page_cover_change(is_covered);
 }
 
 void HubConnection::view_request_set_prompt_text(u64 view_id, Utf16String message)

@@ -7,7 +7,6 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleSheetList.h>
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/AdoptedStyleSheets.h>
 #include <LibWeb/DOM/BindingsGlue.h>
@@ -80,70 +79,14 @@ void ShadowRoot::adopted_from(Document& old_document)
     set_style_engine_tree_scope(0);
 }
 
-// https://fullscreen.spec.whatwg.org/#dom-document-fullscreenelement
-GC::Ptr<Element> ShadowRoot::retargeted_fullscreen_element() const
-{
-    // 1. If this is a shadow root and its host is not connected, then return null.
-    if (!host() || !host()->is_connected())
-        return nullptr;
-
-    // 2. Let candidate be the result of retargeting fullscreen element against this.
-    // NB: ShadowRoot does not have it's own top layer. But the algorithm says to get the fullscreen element from the
-    //     top layer, so it's grabbed from this' document.
-    auto* candidate = retarget(document().fullscreen_element().ptr(), const_cast<ShadowRoot*>(this));
-    if (!candidate)
-        return nullptr;
-
-    // 3. If candidate and this are in the same tree, then return candidate.
-    if (auto* retargeted_element = as<Element>(candidate); &retargeted_element->root() == &root())
-        return retargeted_element;
-
-    // 4. Return null.
-    return nullptr;
-}
-
-// https://w3c.github.io/picture-in-picture/#dom-documentorshadowroot-pictureinpictureelement
-GC::Ptr<Element> ShadowRoot::retargeted_picture_in_picture_element() const
-{
-    // 1. If this is a shadow root and its host is not connected, return null and abort these steps.
-    if (!host() || !host()->is_connected())
-        return nullptr;
-
-    // 2. Let candidate be the result of retargeting Picture-in-Picture element against this.
-    // NB: Only a document has its Picture-in-Picture element set, so this retargets the one of this' document.
-    auto* candidate = as_if<Element>(retarget(document().picture_in_picture_element().ptr(), const_cast<ShadowRoot*>(this)));
-    if (!candidate)
-        return nullptr;
-
-    // 3. If candidate and this are in the same tree, return candidate and abort these steps.
-    if (&candidate->root() == &root())
-        return candidate;
-
-    // 4. Return null.
-    return nullptr;
-}
-
 GC::Ptr<Element> ShadowRoot::active_element()
 {
     return calculate_active_element(*this);
 }
 
-CSS::StyleSheetList& ShadowRoot::style_sheets()
-{
-    if (!m_style_sheets)
-        m_style_sheets = CSS::StyleSheetList::create(*this);
-    return *m_style_sheets;
-}
-
-CSS::StyleSheetList const& ShadowRoot::style_sheets() const
-{
-    return const_cast<ShadowRoot*>(this)->style_sheets();
-}
-
 void ShadowRoot::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_style_sheets);
     visitor.visit(m_adopted_style_sheets);
     m_anchor_name_map.visit_edges(visitor);
     for (auto const& [key, elements] : m_part_element_map) {
@@ -245,15 +188,6 @@ GC::Ptr<HTML::CustomElementRegistry> ShadowRoot::custom_element_registry() const
 void RustFFI::web_dom_shadow_root_clear_adopted_style_sheets(Node* shadow_root)
 {
     clear_adopted_style_sheets(AdoptedStyleSheetsAccess::adopted_style_sheets(as<ShadowRoot>(*shadow_root)));
-}
-
-}
-
-namespace Web::Bindings {
-
-GC::Ref<CSS::StyleSheetList> style_sheets(DOM::ShadowRoot& shadow_root)
-{
-    return shadow_root.style_sheets();
 }
 
 }

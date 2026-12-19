@@ -20,7 +20,7 @@ use crate::bytecode::executable::{
 };
 use crate::bytecode::feedback::keyed_feedback_bits;
 use crate::bytecode::op;
-use crate::bytecode::operand::{NO_CACHE_INDEX, UNCACHED_SITE};
+use crate::bytecode::operand::NO_CACHE_INDEX;
 use crate::bytecode::property_access::{
     self, CachedPut, GetByIdMode, Strict, base_object_for_get, call_cached_getter, get_by_value_with_keyed_cache,
     get_with_property_lookup_cache, property_addition_is_cacheable, put_by_property_key, put_through_cache,
@@ -37,8 +37,9 @@ use crate::layout::value::Value;
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::{ElementType, Order};
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
-use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
+use crate::runtime::ecmascript_function_object::{EcmascriptFunctionObject, as_ecmascript_function_object};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::object::{
@@ -464,7 +465,7 @@ pub fn get_length(vm: &Vm, pc: u32, instruction: &op::GetLength, values: &mut op
             vm,
             GetByIdMode::Length,
             || base_text(vm),
-            &vm.names.length,
+            &NAMES.length,
             base_value,
             base_value,
             cache,
@@ -636,7 +637,7 @@ fn put_by_value_with_keyed_store_cache(
             PropertyLookupCacheEntryType::AddOwnProperty => {
                 // NB: These are the checks of an addition through the cache of a put (see put_through_cache()).
                 let new_shape = entry.new_shape.expect("additions have a new shape");
-                if property_addition_is_cacheable(vm, &object, Some(property_key))
+                if property_addition_is_cacheable(&object, Some(property_key))
                     && entry
                         .prototype_chain_validity
                         .is_none_or(|validity| validity.is_valid())
@@ -844,7 +845,7 @@ pub fn new_object(vm: &Vm, pc: u32, instruction: &op::NewObject, values: &mut op
     if instruction.cache != NO_CACHE_INDEX {
         let executable = vm.current_executable();
         let cache = executable.object_shape_cache(instruction.cache.into());
-        if let Some(cached_shape) = cache.shape.get() {
+        if let Some(cached_shape) = cache.get() {
             values.dst = Value::from_object(Object::create_with_premade_shape(vm, cached_shape));
             return SlowPathControl::continue_at(pc + op::NewObject::LENGTH);
         }
@@ -874,15 +875,13 @@ pub fn init_object_literal_property(
     let value = values.src;
     let executable = vm.current_executable();
     let cache = executable.object_shape_cache(instruction.shape_cache_index.into());
-    let property_slot = instruction.property_slot as usize;
+    let offset = u32::from(instruction.property_offset);
 
-    let cached_shape = cache.shape.get();
-    let property_offsets = &cache.property_offsets;
+    let cached_shape = cache.get();
     if let Some(cached_shape) = cached_shape
         && object.shape() == cached_shape
-        && property_slot < property_offsets.size()
     {
-        object.initialize_direct(property_offsets.get(property_slot), value);
+        object.initialize_direct(offset, value);
         return SlowPathControl::continue_at(pc + op::InitObjectLiteralProperty::LENGTH);
     }
 
@@ -894,18 +893,13 @@ pub fn init_object_literal_property(
         PropertyAttributes::new(Attribute::ENUMERABLE | Attribute::WRITABLE | Attribute::CONFIGURABLE),
     );
 
-    if !object.shape().is_dictionary()
-        && let Some(metadata) = object.shape().lookup(property_key)
-    {
-        while property_offsets.size() <= property_slot {
-            property_offsets.append(0);
-        }
-        property_offsets.set(property_slot, metadata.offset);
-
-        // NB: The last property has slot 0. Sites without a cache of their own share an entry that stays empty.
-        if property_slot == 0 && cached_shape.is_none() && instruction.shape_cache_index != UNCACHED_SITE {
-            cache.shape.set(Some(object.shape()));
-        }
+    debug_assert!(!object.shape().is_dictionary());
+    debug_assert_eq!(
+        object.shape().lookup(property_key).map(|metadata| metadata.offset),
+        Some(offset)
+    );
+    if instruction.is_last && cached_shape.is_none() {
+        cache.set(Some(object.shape()));
     }
 
     SlowPathControl::continue_at(pc + op::InitObjectLiteralProperty::LENGTH)
@@ -1007,7 +1001,7 @@ pub fn put_private_by_id(
     let cache_key = private_access_cache_key(vm, private_environment);
     if let Some(key) = cache_key
         && values.base.is_object()
-        && let CachedPut::Done = put_through_cache(vm, values.base.as_object(), values.src, cache, key, None)
+        && let CachedPut::Done = put_through_cache(values.base.as_object(), values.src, cache, key, None)
     {
         return SlowPathControl::continue_at(pc + op::PutPrivateById::LENGTH);
     }
@@ -1042,6 +1036,87 @@ pub fn put_private_by_id(
         });
     }
     SlowPathControl::continue_at(pc + op::PutPrivateById::LENGTH)
+}
+
+/// The running class constructor, whose code adds the instance elements of the class.
+pub(super) fn running_class_constructor(vm: &Vm) -> Gc<EcmascriptFunctionObject> {
+    vm.running_execution_context_ref()
+        .function
+        .get()
+        .and_then(as_ecmascript_function_object)
+        .expect("a class constructor is an ECMAScript function")
+}
+
+/// Steps 1 and 2 of InitializeInstanceElements.
+pub fn add_private_methods(vm: &Vm, pc: u32, values: &mut op::AddPrivateMethodsValues) -> SlowPathControl {
+    let object = values.object.as_object();
+
+    // 7.3.34 InitializeInstanceElements ( O, constructor ), https://tc39.es/ecma262/#sec-initializeinstanceelements
+    // 1. Let methods be the value of constructor.[[PrivateMethods]].
+    let constructor = running_class_constructor(vm);
+
+    // 2. For each PrivateElement method of methods, do
+    for index in 0..constructor.private_methods_count() {
+        // a. Perform ? PrivateMethodOrAccessorAdd(O, method).
+        asm_try!(
+            vm,
+            pc,
+            object.private_method_or_accessor_add(vm, &constructor.private_method(index))
+        );
+    }
+    SlowPathControl::continue_at(pc + op::AddPrivateMethods::LENGTH)
+}
+
+/// Steps 5 to 7 of DefineField, for the field at an index of the running class constructor.
+pub fn define_field(
+    vm: &Vm,
+    pc: u32,
+    instruction: &op::DefineField,
+    values: &mut op::DefineFieldValues,
+) -> SlowPathControl {
+    let receiver = values.object.as_object();
+    let init_value = values.value;
+    let constructor = running_class_constructor(vm);
+
+    // OPTIMIZATION: Try the entries of the cache that the interpreter does not look at.
+    let executable = vm.current_executable();
+    let cache = executable.property_lookup_cache(instruction.cache as usize);
+    let cache_key = if instruction.has_fixed_name {
+        0
+    } else {
+        Value::with_cell_tag(nan_box::IS_CELL_BIT, constructor).0
+    };
+    if field_addition_is_cacheable(&receiver, cache_key)
+        && let CachedPut::Done = put_through_cache(receiver, init_value, cache, cache_key, None)
+    {
+        return SlowPathControl::continue_at(pc + op::DefineField::LENGTH);
+    }
+
+    let field = constructor.field(instruction.index as usize);
+    let property_key = field.name.storage_key();
+    let from_shape = receiver.shape();
+    let adds_named_property = !property_key.is_number() && from_shape.lookup(&property_key).is_none();
+
+    // 7.3.33 DefineField ( receiver, fieldRecord ), https://tc39.es/ecma262/#sec-definefield
+    asm_try!(vm, pc, receiver.define_field_with_value(vm, &field.name, init_value));
+
+    let shape = receiver.shape();
+    if adds_named_property && field_addition_is_cacheable(&receiver, cache_key) && !shape.is_dictionary() {
+        cache.update(PropertyLookupCacheEntryType::AddOwnProperty, |entry| {
+            entry.key = cache_key;
+            entry.shape = Some(ShapeKey::of(from_shape));
+            entry.new_shape = Some(shape);
+            entry.property_offset = shape.lookup(&property_key).expect("the field was just added").offset;
+        });
+    }
+    SlowPathControl::continue_at(pc + op::DefineField::LENGTH)
+}
+
+/// Whether the addition of a field to `receiver` can go through a cache with entries for `cache_key`, which is 0 if
+/// the field has the same name for every evaluation of the class.
+fn field_addition_is_cacheable(receiver: &Object, cache_key: u64) -> bool {
+    // NB: The embedder has a say in what gets private elements.
+    (cache_key == 0 || !receiver.is_platform_object()) && property_addition_is_cacheable(receiver, None)
 }
 
 /// What a fast for-in snapshot is built from.
@@ -1273,7 +1348,7 @@ fn try_get_fast_property_name_iterator_data(
         if current.has_magical_length_property() {
             shadowing
                 .seen_non_enumerable_properties
-                .insert(ShadowingState::key(&vm.names.length));
+                .insert(ShadowingState::key(&NAMES.length));
         }
 
         current
@@ -1584,7 +1659,7 @@ pub fn try_put_by_id_cache(vm: &Vm, _pc: u32, instruction: &op::PutById, values:
     let cache = executable.property_lookup_cache(instruction.cache as usize);
     let property_key = executable.get_property_key(&instruction.property);
     matches!(
-        put_through_cache(vm, base.as_object(), values.src, cache, 0, Some(property_key)),
+        put_through_cache(base.as_object(), values.src, cache, 0, Some(property_key)),
         CachedPut::Done
     )
 }
@@ -1612,7 +1687,7 @@ pub fn try_get_by_id_cache_on_primitive(
     // NB: Strings have own properties for their indices and their length.
     if base.is_string()
         && (property_key.is_number()
-            || (property_key.is_string() && property_key.as_string() == vm.names.length.as_string()))
+            || (property_key.is_string() && property_key.as_string() == NAMES.length.as_string()))
     {
         return false;
     }
@@ -1673,7 +1748,7 @@ fn try_put_by_value_cache_impl(vm: &Vm, instruction: &op::PutByValue, values: &o
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
     matches!(
-        put_through_cache(vm, base.as_object(), values.src, cache, key.0, None),
+        put_through_cache(base.as_object(), values.src, cache, key.0, None),
         CachedPut::Done
     )
 }

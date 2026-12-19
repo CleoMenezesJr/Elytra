@@ -31,13 +31,10 @@ use super::remove::remove_all_children_with_steps;
 use super::replace::replace;
 use super::replace::replace_all_collecting;
 use super::replace::replace_all_with_nodes;
-use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
 use super::strings::BorrowedString;
 use super::strings::equals_ignoring_ascii_case;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// What an argument of the methods that take nodes and strings is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +87,9 @@ pub(super) fn pre_insert_collecting(
     child: Option<NodeRef>,
     list: &mut RootedNodes<'_>,
 ) -> PreInsertValidity {
-    with_nodes_to_insert(node, list, |nodes| pre_insert(main_thread, node, parent, child, nodes))
+    with_nodes_to_insert(main_thread, node, Some(list), |main_thread, nodes| {
+        pre_insert(main_thread, node, parent, child, nodes)
+    })
 }
 
 /// https://dom.spec.whatwg.org/#convert-nodes-into-a-node
@@ -415,9 +414,12 @@ fn replace_with(
     // 5. If this’s parent is parent, replace this with node within parent.
     //    NOTE: This could have been inserted into node.
     if this.parent() == Some(parent) {
-        return check(with_nodes_to_insert(node, list, |nodes| {
-            replace(main_thread, this, node, parent, nodes)
-        }));
+        return check(with_nodes_to_insert(
+            main_thread,
+            node,
+            Some(list),
+            |main_thread, nodes| replace(main_thread, this, node, parent, nodes),
+        ));
     }
 
     // 6. Otherwise, pre-insert node into parent before viableNextSibling.
@@ -454,12 +456,11 @@ pub(super) fn insert_nodes_or_strings(
 ///
 /// Answers the node it returns, or which DOMException to throw, PreInsertValidity::InvalidAdjacentPosition where `where`
 /// matches no position.
-fn insert_adjacent(
+pub(crate) fn insert_adjacent(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     where_: &BorrowedString,
     node: NodeRef,
-    list: &mut RootedNodes<'_>,
 ) -> Result<Option<NodeRef>, PreInsertValidity> {
     // To insert adjacent, given an element element, string where, and a node node, run the steps associated with the
     // first ASCII case-insensitive match for where:
@@ -494,68 +495,25 @@ fn insert_adjacent(
         //     Throw a "SyntaxError" DOMException.
         return Err(PreInsertValidity::InvalidAdjacentPosition);
     };
-    check(pre_insert_collecting(main_thread, node, parent, child, list))?;
+    // Only insertAdjacentElement and insertAdjacentText use these steps.
+    debug_assert!(node.is_element() || node.node_type() == NodeType::TEXT_NODE);
+    check(pre_insert(main_thread, node, parent, child, &[node]))?;
     Ok(Some(node))
 }
 
-/// Runs insert adjacent given `element`, the string whose raw word is `where_`, and `node`, for DOM::Element, and
-/// answers which DOMException to throw if it throws one. Sets `inserted` to whether it returns the node rather than
-/// null. `list` holds the nodes of inserting.
-/// https://dom.spec.whatwg.org/#insert-adjacent
-///
-/// # Safety
-///
-/// The nodes must be live and rooted for the call, `where_` the raw word of a live string, `list` the core of an empty
-/// DOM::RootedNodeList that lives for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_insert_adjacent(
-    element: &NodeCell,
-    where_: usize,
-    node: &NodeCell,
-    list: &RootedNodeListCore,
-    inserted: &mut bool,
-) -> PreInsertValidity {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
-    let (element, node) = (reference(element), reference(node));
-    // SAFETY: The string is live for the call.
-    let where_ = unsafe { BorrowedString::from_raw(where_) };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-    let result = insert_adjacent(&mut main_thread, element, &where_, node, &mut list);
-    *inserted = matches!(result, Ok(Some(_)));
-    validity_of(result.map(|_| ()))
-}
-
-/// The insertAdjacentText(where, data) method steps on `element`, with the strings whose raw words are `where_` and
-/// `data`, for DOM::Element, which answer which DOMException to throw if they throw one. `list` holds the nodes of
-/// inserting.
+/// The insertAdjacentText(where, data) method steps on `element`, which answer which DOMException to throw if they
+/// throw one.
 /// https://dom.spec.whatwg.org/#dom-element-insertadjacenttext
-///
-/// # Safety
-///
-/// The node must be live, `where_` and `data` the raw words of live strings, `list` the core of an empty
-/// DOM::RootedNodeList that lives for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_insert_adjacent_text(
-    element: &NodeCell,
-    where_: usize,
-    data: usize,
-    list: &RootedNodeListCore,
-) -> PreInsertValidity {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
-    // SAFETY: The strings are live for the call.
-    let (where_, data) = unsafe { (BorrowedString::from_raw(where_), BorrowedString::from_raw(data)) };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-
+pub(crate) fn insert_adjacent_text(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    where_: &BorrowedString,
+    data: BorrowedString,
+) -> Result<(), PreInsertValidity> {
     // 1. Let text be a new Text node whose data is data and node document is this’s node document.
-    let text = create_text(&mut main_thread, element, data.to_utf16_string());
+    let text = create_text(main_thread, element, data.to_utf16_string());
 
     // 2. Run insert adjacent, given this, where, and text.
     //    NOTE: This method returns nothing because it existed before we had a chance to design it.
-    validity_of(insert_adjacent(&mut main_thread, element, &where_, text, &mut list).map(|_| ()))
+    insert_adjacent(main_thread, element, where_, text).map(|_| ())
 }

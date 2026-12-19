@@ -24,13 +24,10 @@
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/MediaQueryList.h>
 #include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/CSS/Screen.h>
-#include <LibWeb/CookieStore/CookieStore.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
-#include <LibWeb/DOM/HTMLCollection.h>
 #include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/RootedNodeList.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -40,14 +37,12 @@
 #include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/External.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
-#include <LibWeb/HTML/Location.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/Navigation.h>
 #include <LibWeb/HTML/Navigator.h>
@@ -72,7 +67,6 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/Speech/SpeechSynthesis.h>
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/Promise.h>
@@ -124,28 +118,51 @@ GC::Ref<GC::Cell> realm_execution_context_of_wrapper_world_for_window(HTML::Wind
 
 extern "C" {
 
-// Called by the Rust bindings of Window, see Bindings/Rust/src/html/named_items.rs. Writes the named item of the
-// window to `out_item`, and returns its kind.
-WEB_API u8 web_html_window_named_item(Web::HTML::Window const&, FlatPtr name, void** out_item);
+// Called by the Rust bindings of Window, see Bindings/Rust/src/html/named_items.rs.
+WEB_API bool web_html_window_named_navigable(Web::HTML::Window&, FlatPtr name, void** out_window_proxy, Web::DOM::Document** out_document);
 
-u8 web_html_window_named_item(Web::HTML::Window const& window, FlatPtr name, void** out_item)
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
+// NB: The steps of the named item of the window that its navigables answer. Writes the window's associated Document to
+//     `out_document`, and returns whether the named objects contain a navigable, writing the named item, its active
+//     WindowProxy or null, to `out_window_proxy` if they do. The Rust bindings run the rest of the steps.
+bool web_html_window_named_navigable(Web::HTML::Window& window, FlatPtr name, void** out_window_proxy, Web::DOM::Document** out_document)
 {
     using namespace Web;
     Bindings::LentUtf16FlyString lent_name { name };
-    auto item = window.named_item(*lent_name);
-    if (auto* window_proxy = item.get_pointer<GC::Ref<HTML::WindowProxy>>()) {
-        *out_item = window_proxy->ptr();
-        return to_underlying(HTML::NamedItemKind::WindowProxy);
+    auto& document = window.associated_document();
+    *out_document = &document;
+
+    // 1. Let objects be the list of named objects of window with the name name.
+    // NOTE: There will be at least one such object, since the algorithm would otherwise not have been invoked by Web IDL.
+    // NB: libweb_rust finds the elements among the named objects, see Rust/src/html/named_properties.rs.
+    // Named objects of Window object window with the name name, for the purposes of the above algorithm, consist of the following:
+    // document-tree child navigables of window's associated Document whose target name is name;
+    GC::RootVector<GC::Ref<HTML::Navigable>> navigables;
+    for (auto& navigable : document.document_tree_child_navigables()) {
+        if ((*lent_name).view() == navigable->target_name().utf16_view())
+            navigables.append(*navigable);
     }
-    if (auto* element = item.get_pointer<GC::Ref<DOM::Element>>()) {
-        *out_item = static_cast<Bindings::Wrappable*>(element->ptr());
-        return to_underlying(HTML::NamedItemKind::Wrappable);
-    }
-    if (auto* collection = item.get_pointer<GC::Ref<DOM::HTMLCollection>>()) {
-        *out_item = static_cast<Bindings::RustInterfaceCell*>(collection->ptr());
-        return to_underlying(HTML::NamedItemKind::HTMLCollection);
-    }
-    return to_underlying(HTML::NamedItemKind::None);
+
+    // 2. If objects contains a navigable, then:
+    if (navigables.is_empty())
+        return false;
+
+    // 1. Let container be the first navigable container in window's associated Document's descendants whose content navigable is in objects.
+    GC::Ptr<HTML::NavigableContainer> container = nullptr;
+    document.for_each_in_subtree_of_type<HTML::NavigableContainer>([&](HTML::NavigableContainer& navigable_container) {
+        auto content_navigable = navigable_container.content_navigable();
+        if (!content_navigable)
+            return TraversalDecision::Continue;
+        if (navigables.contains_slow(GC::Ref { *content_navigable })) {
+            container = navigable_container;
+            return TraversalDecision::Break;
+        }
+        return TraversalDecision::Continue;
+    });
+    // 2. Return container's content navigable's active WindowProxy.
+    VERIFY(container);
+    *out_window_proxy = container->content_navigable()->active_window_proxy().ptr();
+    return true;
 }
 }
 
@@ -206,20 +223,9 @@ void Window::visit_edges(GC::Cell::Visitor& visitor)
         visitor.visit(world);
         visitor.visit(event);
     }
-    visitor.visit(m_screen);
-    visitor.visit(m_location);
     visitor.visit(m_navigator);
     visitor.visit(m_navigation);
     DOM::RustFFI::rust_html_trace_close_watcher_manager(&m_close_watcher_manager, reinterpret_cast<GCVisitor*>(&visitor));
-    visitor.visit(m_cookie_store);
-    visitor.visit(m_speech_synthesis);
-    visitor.visit(m_locationbar);
-    visitor.visit(m_menubar);
-    visitor.visit(m_personalbar);
-    visitor.visit(m_scrollbars);
-    visitor.visit(m_statusbar);
-    visitor.visit(m_toolbar);
-    visitor.visit(m_external);
 }
 
 void Window::finalize()
@@ -834,13 +840,6 @@ void Window::set_name(Utf16View name)
         navigable->id(), session_history_entry_identity(*active_session_history_entry), navigable_target_name);
 }
 
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
-Utf16String Window::status() const
-{
-    // the status attribute on the Window object must, on getting, return the last string it was set to
-    return m_status;
-}
-
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-close
 void Window::close()
 {
@@ -901,22 +900,6 @@ bool Window::closed() const
     return false;
 }
 
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
-void Window::set_status(Utf16View status)
-{
-    // on setting, must set itself to the new value.
-    m_status = Utf16String::from_utf16(status);
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location
-GC::Ref<Location> Window::location()
-{
-    // The Window object's location getter steps are to return this's Location object.
-    if (!m_location)
-        m_location = GC::Heap::the().allocate<Location>(*this);
-    return GC::Ref { *m_location };
-}
-
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history
 GC::Ref<History> Window::history() const
 {
@@ -963,60 +946,6 @@ void Window::focus()
 void Window::blur()
 {
     // The Window blur() method steps are to do nothing.
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-locationbar
-GC::Ref<BarProp> Window::locationbar()
-{
-    if (!m_locationbar)
-        m_locationbar = BarProp::create(*this);
-
-    return *m_locationbar;
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-menubar
-GC::Ref<BarProp> Window::menubar()
-{
-    if (!m_menubar)
-        m_menubar = BarProp::create(*this);
-
-    return *m_menubar;
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-personalbar
-GC::Ref<BarProp> Window::personalbar()
-{
-    if (!m_personalbar)
-        m_personalbar = BarProp::create(*this);
-
-    return *m_personalbar;
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-scrollbars
-GC::Ref<BarProp> Window::scrollbars()
-{
-    if (!m_scrollbars)
-        m_scrollbars = BarProp::create(*this);
-
-    return *m_scrollbars;
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-statusbar
-GC::Ref<BarProp> Window::statusbar()
-{
-    if (!m_statusbar)
-        m_statusbar = BarProp::create(*this);
-
-    return *m_statusbar;
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-toolbar
-GC::Ref<BarProp> Window::toolbar()
-{
-    if (!m_toolbar)
-        m_toolbar = BarProp::create(*this);
-
-    return *m_toolbar;
 }
 
 // https://html.spec.whatwg.org/multipage/window-object.html#dom-frames
@@ -1125,23 +1054,6 @@ GC::Ref<Navigator> Window::navigator()
     if (!m_navigator)
         m_navigator = Navigator::create(*this);
     return GC::Ref { *m_navigator };
-}
-
-// https://cookiestore.spec.whatwg.org/#Window
-GC::Ref<CookieStore::CookieStore> Window::cookie_store()
-{
-    // The cookieStore getter steps are to return this’s associated CookieStore.
-    if (!m_cookie_store)
-        m_cookie_store = CookieStore::CookieStore::create(relevant_settings_object());
-    return *m_cookie_store;
-}
-
-// https://wicg.github.io/speech-api/#tts-section
-GC::Ref<Speech::SpeechSynthesis> Window::speech_synthesis()
-{
-    if (!m_speech_synthesis)
-        m_speech_synthesis = Speech::SpeechSynthesis::create();
-    return *m_speech_synthesis;
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-print
@@ -1302,15 +1214,6 @@ WebIDL::ExceptionOr<GC::Ref<CSS::MediaQueryList>> Window::match_media(Utf16View 
     return media_query_list;
 }
 
-// https://w3c.github.io/csswg-drafts/cssom-view/#dom-window-screen
-GC::Ref<CSS::Screen> Window::screen()
-{
-    // The screen attribute must return the Screen object associated with the Window object.
-    if (!m_screen)
-        m_screen = CSS::Screen::create(*this);
-    return GC::Ref { *m_screen };
-}
-
 GC::Ptr<CSS::VisualViewport> Window::visual_viewport()
 {
     // If the associated document is fully active, the visualViewport attribute must return
@@ -1438,15 +1341,6 @@ GC::Ptr<Selection::Selection> Window::get_selection() const
     return associated_document().get_selection();
 }
 
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
-GC::Ref<External> Window::external()
-{
-    // The external attribute of the Window interface must return an instance of the External interface
-    if (!m_external)
-        m_external = External::create();
-    return *m_external;
-}
-
 // https://html.spec.whatwg.org/multipage/browsers.html#dom-originagentcluster
 bool Window::origin_agent_cluster() const
 {
@@ -1533,14 +1427,6 @@ GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> Window::document_tree
     return names;
 }
 
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
-// NB: A Window exposes a narrower set of elements by name than a Document does. Document's named-element filter also
-//     includes iframe, which a Window instead exposes through its content navigable's target name.
-static bool is_named_element_by_name(DOM::Element const& element)
-{
-    return is<HTMLEmbedElement>(element) || is<HTMLFormElement>(element) || is<HTMLImageElement>(element) || is<HTMLObjectElement>(element);
-}
-
 Vector<Utf16FlyString> Window::supported_property_names() const
 {
     // FIXME: Make the const-correctness of the methods this method calls less cowboy.
@@ -1560,15 +1446,10 @@ Vector<Utf16FlyString> Window::supported_property_names() const
     // - the value of the name content attribute for all embed, form, img, and object elements
     //   that have a non-empty name content attribute and are in a document tree with window's associated Document as their root; and
     // - the ID of all elements that have an ID and are in a document tree with window's associated Document as their root.
-    for (auto element : associated_document().potentially_named_elements()) {
-        if (!is_named_element_by_name(*element))
-            continue;
-        if (auto name = element->name(); name.has_value())
-            property_names.set(*name, AK::HashSetExistingEntryBehavior::Keep);
-    }
-    // NB: libweb_rust keeps the document's elements by ID, see Rust/src/dom/id_map.rs.
-    DOM::RustFFI::rust_dom_for_each_id(&associated_document(), &property_names, [](void* context, size_t id) {
-        static_cast<HashTable<Utf16FlyString>*>(context)->set(Utf16FlyString::from_raw(id), AK::HashSetExistingEntryBehavior::Keep);
+    // NB: libweb_rust keeps the potentially named elements of the document and its elements by ID, see
+    //     Rust/src/html/named_properties.rs.
+    DOM::RustFFI::rust_html_window_for_each_named_element_name(&associated_document(), &property_names, [](void* context, size_t name) {
+        static_cast<HashTable<Utf16FlyString>*>(context)->set(Utf16FlyString::from_raw(name), AK::HashSetExistingEntryBehavior::Keep);
     });
 
     Vector<Utf16FlyString> result;
@@ -1582,94 +1463,9 @@ bool Window::is_supported_property_name(Utf16FlyString const& name) const
 {
     // OPTIMIZATION: Answer membership without constructing the full set of supported names.
     //               In particular, unrelated element IDs need not be visited for a property lookup.
-    auto& document = associated_document();
-    if (DOM::RustFFI::rust_dom_has_element_with_id(&document, name.raw_identity()))
+    if (DOM::RustFFI::rust_html_window_has_named_element(&associated_document(), name.raw_identity()))
         return true;
-    for (auto element : document.potentially_named_elements()) {
-        if (is_named_element_by_name(*element) && element->name() == name)
-            return true;
-    }
     return const_cast<Window&>(*this).document_tree_child_navigable_target_name_property_set().contains(name);
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#named-access-on-the-window-object
-Variant<Empty, GC::Ref<WindowProxy>, GC::Ref<DOM::Element>, GC::Ref<DOM::HTMLCollection>> Window::named_item(Utf16FlyString const& name) const
-{
-    // FIXME: Make the const-correctness of the methods this method calls less cowboy.
-    auto& mutable_this = const_cast<Window&>(*this);
-
-    // To determine the value of a named property name in a Window object window, the user agent must return the value obtained using the following steps:
-
-    // 1. Let objects be the list of named objects of window with the name name.
-    // NOTE: There will be at least one such object, since the algorithm would otherwise not have been invoked by Web IDL.
-    auto objects = mutable_this.named_objects(name.view());
-
-    // 2. If objects contains a navigable, then:
-    if (!objects.navigables.is_empty()) {
-        // 1. Let container be the first navigable container in window's associated Document's descendants whose content navigable is in objects.
-        GC::Ptr<NavigableContainer> container = nullptr;
-        mutable_this.associated_document().for_each_in_subtree_of_type<HTML::NavigableContainer>([&](HTML::NavigableContainer& navigable_container) {
-            auto content_navigable = navigable_container.content_navigable();
-            if (!content_navigable)
-                return TraversalDecision::Continue;
-            if (objects.navigables.contains_slow(GC::Ref { *content_navigable })) {
-                container = navigable_container;
-                return TraversalDecision::Break;
-            }
-            return TraversalDecision::Continue;
-        });
-        // 2. Return container's content navigable's active WindowProxy.
-        VERIFY(container);
-        if (auto window_proxy = container->content_navigable()->active_window_proxy())
-            return GC::Ref { *window_proxy };
-        return Empty {};
-    }
-
-    // 3. Otherwise, if objects has only one element, return that element.
-    if (objects.elements.size() == 1)
-        return objects.elements[0];
-
-    // 4. Otherwise return an HTMLCollection rooted at window's associated Document,
-    //    whose filter matches only named objects of window with the name name. (By definition, these will all be elements.)
-    return DOM::HTMLCollection::create(mutable_this.associated_document(), DOM::HTMLCollection::Scope::Descendants, { .filter = DOM::RustFFI::CollectionFilter::NamedElementsOfWindow, .name = name });
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-nameditem-filter
-Window::NamedObjects Window::named_objects(Utf16View name)
-{
-    // NOTE: Since the Window interface has the [Global] extended attribute, its named properties
-    //       follow the rules for named properties objects rather than legacy platform objects.
-
-    // Named objects of Window object window with the name name, for the purposes of the above algorithm, consist of the following:
-    NamedObjects objects;
-    // document-tree child navigables of window's associated Document whose target name is name;
-    auto children = associated_document().document_tree_child_navigables();
-    for (auto& navigable : children) {
-        auto const& target_name = navigable->target_name();
-        if (name == target_name.utf16_view()) {
-            objects.navigables.append(*navigable);
-        }
-    }
-
-    // embed, form, img, or object elements that have a name content attribute whose value is name
-    // and are in a document tree with window's associated Document as their root; and
-    for (auto element : associated_document().potentially_named_elements()) {
-        if (!is_named_element_by_name(*element))
-            continue;
-        // NB: An element whose ID is also name is added with the elements by ID below.
-        if (auto id = element->id(); id.has_value() && id->view() == name)
-            continue;
-        if (auto element_name = element->name(); element_name.has_value() && element_name->view() == name)
-            objects.elements.append(*element);
-    }
-
-    // elements whose ID is name and that are in a document tree with window's associated Document as their root.
-    DOM::RootedNodeList elements_with_id;
-    DOM::elements_with_id(associated_document(), name, DOM::InTreeOrder::Yes, elements_with_id);
-    for (auto const& element : elements_with_id.nodes())
-        objects.elements.append(static_cast<DOM::Element&>(*element));
-
-    return objects;
 }
 
 bool Window::find(Utf16View string)

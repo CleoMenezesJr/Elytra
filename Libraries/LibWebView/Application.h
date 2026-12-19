@@ -149,6 +149,7 @@ public:
     ErrorOr<void, String> reload_extension(StringView id);
     // The directory of the extension with the name that tests load, if this browser runs tests.
     virtual Optional<ByteString> test_extension_directory(StringView) const { return {}; }
+    virtual Vector<ByteString> native_messaging_host_directories() const;
     // Loads the extension in the directory as a new one, see ExtensionRegistry::load_with_new_id_for_testing().
     ErrorOr<NonnullRefPtr<Extension>, String> load_extension_with_new_id_for_testing(StringView directory);
     // Loads the extension with the ID again as it loads when the browser starts, but starts its background page only
@@ -290,6 +291,7 @@ public:
     virtual OwnPtr<ExtensionSidebar> create_extension_sidebar(ViewImplementation&, u64 window_id, String extension_id);
     virtual OwnPtr<ExtensionPopup> create_extension_popup(ViewImplementation& owner_view, String extension_id);
     // An extension was loaded.
+    virtual Vector<String> browser_shortcuts() const { return {}; }
     virtual void extensions_did_change() { }
     // Asks the user whether to install the extension, which the UI answers with answer_extension_install(). A browser
     // without a UI installs nothing.
@@ -420,10 +422,11 @@ public:
     // Hands the Compositor its end of a video presentation channel for the renderer. False if the renderer has no
     // Compositor connection to pair it with.
     bool connect_video_presentation_to_compositor(WebContentClient&, IPC::TransportHandle compositor_end);
-    ErrorOr<IPC::TransportHandle> connect_new_compositor_canvas_client();
+    void connect_worker_to_compositor(WebWorkerClient&);
     // Counts the Compositor processes that were launched, so that a client can tell which one it is connected to.
     u64 compositor_generation() const { return m_compositor_generation; }
     size_t compositor_restart_count() const { return m_compositor_restart_count; }
+    void set_compositor_stable_uptime_for_testing(AK::Duration uptime) { m_compositor_stable_uptime = uptime; }
     void register_compositor_context(WebContentClient&, Web::CompositorContextId, Optional<Web::PageId> page_id);
     ErrorOr<void> try_register_compositor_context(WebContentClient&, Web::CompositorContextId, Optional<Web::PageId> page_id);
     void update_compositor_viewport(Web::CompositorContextId, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress = Compositing::WindowResizingInProgress::No);
@@ -583,7 +586,7 @@ public:
     using CompositorGpuDeviceCallback = Function<void(CompositorGpuDevice const&)>;
     void when_compositor_gpu_device_is_known(CompositorGpuDeviceCallback);
 
-    // Calls back once the features are decided from this launch's probe rather than from cached facts.
+    // Wait for this launch's probe only until the startup deadline, then use the facts available.
     void when_platform_features_are_current(Function<void()>);
     PlatformFeatures::ProcessFeatures platform_features_for(FeatureProcess) const;
     // Whether GPU painting is in the features the Compositor was last launched with. Until the Compositor first launches,
@@ -635,6 +638,8 @@ protected:
     bool keeps_spare_web_content_process() const;
 
 private:
+    friend struct SystemProbeTestAccess;
+
     ErrorOr<void> create_profile(Optional<StringView> profile_name, Optional<StringView> profile_path, bool temporary_profile);
     void create_mach_port_server(ByteString const& profile_identity);
     void update_website_color_scheme();
@@ -650,6 +655,7 @@ private:
     CompositorLaunch prepare_platform_features();
     JsonArray platform_features_json(Optional<FeatureProcess>) const;
     void system_facts_arrived(SystemFacts const&);
+    void run_platform_feature_callbacks();
     void reevaluate_platform_features();
     ErrorOr<void> launch_compositor_process();
     void bring_up_compositor_process();
@@ -895,6 +901,7 @@ private:
     OwnPtr<RequestServerManager> m_request_server_manager;
     OwnPtr<ImageDecoderManager> m_image_decoder_manager;
     RefPtr<CompositorClient> m_compositor_client;
+    Vector<WeakPtr<WebWorkerClient>> m_workers_awaiting_compositor;
 
     struct PendingScreenshot {
         WeakPtr<WebContentClient> client;
@@ -924,6 +931,8 @@ private:
     Optional<CompositorGpuDevice> m_compositor_gpu_device;
     Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;
     size_t m_compositor_restart_count { 0 };
+    MonotonicTime m_compositor_launch_time { MonotonicTime::now() };
+    AK::Duration m_compositor_stable_uptime { AK::Duration::from_seconds(60) };
     // Set when the Browser ends a Compositor to relaunch it with other features, which does not count as a crash.
     bool m_compositor_relaunch_is_planned { false };
     RefPtr<Core::Timer> m_compositor_relaunch_timer;
@@ -936,6 +945,7 @@ private:
     SystemFacts m_system_facts;
     Optional<PlatformFeatureDecisions> m_platform_feature_decisions;
     OwnPtr<SystemProbeClient> m_system_probe;
+    RefPtr<Core::Timer> m_platform_features_startup_timer;
     Vector<Function<void()>> m_callbacks_awaiting_current_platform_features;
 
     enum class CompositorRecoveryState {
@@ -960,6 +970,15 @@ private:
 
     // The RequestServer clients of the UI process itself, which may use the cookies of any site.
     HashTable<int> m_unrestricted_request_server_clients;
+
+    struct PromptForCredentials {
+        WeakPtr<ViewImplementation> view;
+        Optional<u64> authentication_request;
+    };
+    void prompt_for_credentials(int client_id, u64 prompt_id, ViewImplementation&, NonnullRefPtr<BrowsingSession>, Utf16String top_level_site, URL::URL, ByteString realm, Function<void(Optional<u64> entry_id)> on_complete);
+    void close_prompt_for_credentials(int client_id, u64 prompt_id);
+    // The prompts of each RequestServer client, by the ID the client gave them.
+    HashMap<int, HashMap<u64, PromptForCredentials>> m_prompts_for_credentials;
 
     // Whether a RequestServer client may use cookies in the given context for a request for url.
     bool request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const&) const;

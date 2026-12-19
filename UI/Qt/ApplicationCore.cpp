@@ -61,6 +61,7 @@ ApplicationCore::~ApplicationCore()
 Hub::UIInfo ApplicationCore::current_ui_info() const
 {
     Hub::UIInfo info;
+    info.browser_shortcuts = browser_shortcuts();
     info.ui_font_family = ui_font_family();
     info.system_font_family = system_font_family();
     info.interface_color_scheme = interface_color_scheme();

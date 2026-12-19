@@ -111,13 +111,10 @@ pub struct FfiAnimationInvalidation {
 
 /// One final style assignment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(C)]
 pub struct FfiStyleDelta {
     pub style_node: u32,
     pub old_style_record: u64,
     pub new_style_record: u64,
-    pub reaction: u8,
-    pub inherited_style_groups: u8,
     pub pseudo_kind: u8,
     /// The non-inherited style groups an engine-computed element read straight from its parent
     /// through an explicit `inherit`, which the host marks the parent with; all of them when
@@ -141,7 +138,23 @@ pub struct FfiStyleDelta {
     pub composed_by_the_host: bool,
 }
 
-impl FfiStyleDelta {}
+impl FfiStyleDelta {
+    /// Each element with its pseudo-elements. Skip rows for a hidden element's pseudo-elements
+    /// where the element has no row of its own.
+    pub(crate) fn element_groups(rows: &[Self]) -> impl Iterator<Item = &[Self]> {
+        rows.chunk_by(|a, b| a.style_node == b.style_node && b.pseudo_kind != u8::MAX)
+            .filter(|group| group[0].pseudo_kind == u8::MAX)
+    }
+
+    /// A published element always receives a recomputed style. Its pseudo-elements follow in the same update.
+    pub(crate) fn reaction(&self) -> u8 {
+        use super::input_types::{STYLE_REACTION_PUBLISHED_STYLE, STYLE_REACTION_RECOMPUTE_STYLE};
+        match self.pseudo_kind {
+            u8::MAX => STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE,
+            _ => STYLE_REACTION_PUBLISHED_STYLE,
+        }
+    }
+}
 
 /// An engine record a demand settled.
 #[derive(Clone, Copy, Debug)]
@@ -166,9 +179,9 @@ impl Default for FfiEngineComputedRecord {
 pub const PSEUDO_RECORD_SLOTS: usize = 11;
 
 #[derive(Default)]
-pub(crate) struct FfiStyleUpdateOutput {
-    answers: Vec<FfiStyleDelta>,
-    reclaimed_style_atoms: Vec<super::atoms::ReclaimedStyleAtom>,
+pub(super) struct StyleUpdateOutput {
+    pub(super) rows: Vec<FfiStyleDelta>,
+    pub(super) reclaimed_style_atoms: Vec<super::atoms::ReclaimedStyleAtom>,
 }
 
 /// A host-owned object the engine names but never follows.
@@ -828,6 +841,7 @@ pub mod element_construction_fact {
     /// A select element that renders as a drop-down box, rather than as a list box.
     pub const IS_DROP_DOWN_SELECT_ELEMENT: u32 = 1 << 21;
     pub const IS_SVG_MARKER_ELEMENT: u32 = 1 << 22;
+    pub const IS_HTML_IMAGE_ELEMENT: u32 = 1 << 23;
 }
 
 /// Which principal box an element asks for before its computed style has a say. The element's own
@@ -1660,11 +1674,11 @@ pub(crate) fn intern_native_text(engine: &mut StyleEngine, units: &[u16]) -> Sty
 ///
 /// # Safety
 /// The host lends the buffers `computation_inputs` names for this call.
-pub(crate) unsafe fn run_style_update(
+pub(super) unsafe fn run_style_update(
     engine: &mut StyleEngine,
     root: StyleNodeID,
     mut computation_inputs: FfiDocumentStyleComputationInputs,
-) -> FfiStyleUpdateOutput {
+) -> StyleUpdateOutput {
     // SAFETY: Guaranteed by the caller.
     unsafe { engine.document_resource_contexts.take_in(&mut computation_inputs) };
     // SAFETY: The host lends the media environment the inputs name for this call.
@@ -1702,21 +1716,9 @@ pub(crate) unsafe fn run_style_update(
         )
     };
     engine.document_style_computation_inputs = computation_inputs;
-    FfiStyleUpdateOutput {
-        answers: engine.run_style_update(root),
+    StyleUpdateOutput {
+        rows: engine.run_style_update(root),
         reclaimed_style_atoms: std::mem::take(&mut engine.host.reclaimed_style_atoms),
-    }
-}
-
-impl FfiStyleUpdateOutput {
-    /// The rows the transaction answered.
-    pub(crate) fn answers(&self) -> &[FfiStyleDelta] {
-        &self.answers
-    }
-
-    /// The atoms the engine reclaimed as it took the transaction.
-    pub(crate) fn reclaimed_style_atoms(&self) -> &[super::atoms::ReclaimedStyleAtom] {
-        &self.reclaimed_style_atoms
     }
 }
 

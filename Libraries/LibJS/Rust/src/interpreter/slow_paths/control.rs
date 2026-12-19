@@ -13,7 +13,7 @@ use super::throw_error;
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
-use crate::bytecode::operand::{DisposableResourceKind, FINALLY_THROW};
+use crate::bytecode::operand::{DisposableResourceKind, FINALLY_THROW, StringTableIndex};
 use crate::debugger::PauseReason;
 use crate::interpreter::runtime_functions::{SlowPathControl, asm_try, handle_asm_exception};
 use crate::interpreter::vm::Vm;
@@ -26,7 +26,8 @@ use crate::runtime::array_iterator::{
     ArrayIterator, iterated_array_like_element, iterated_array_like_length, uses_builtin_array_iterator,
 };
 use crate::runtime::async_from_sync_iterator_prototype::create_async_from_sync_iterator;
-use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr, completion_type_from_bytecode};
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr};
 use crate::runtime::disposable_resource_stack::{AsyncDisposeResourcesStep, DisposableResourceStack};
 use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
@@ -38,6 +39,7 @@ use crate::runtime::iterator::{
 use crate::runtime::map::Map;
 use crate::runtime::map_iterator::map_iteration_is_unobservable;
 use crate::runtime::object::{IndexedStorageKind, IntegrityLevel, PropertyKind};
+use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -268,33 +270,36 @@ pub fn get_template_object(
     pc: u32,
     instruction: &op::GetTemplateObject,
     values: &mut op::GetTemplateObjectValues,
-    strings: &[Value],
 ) -> SlowPathControl {
-    let cache = vm.current_executable().template_object_cache(instruction.cache);
+    let executable = vm.current_executable();
+    let cache = executable.template_object_cache(instruction.site);
 
     if let Some(cached_template_object) = cache.cached_template_object() {
         values.dst = Value::from_object(cached_template_object);
-        return SlowPathControl::continue_at(pc + instruction.length());
+        return SlowPathControl::continue_at(pc + op::GetTemplateObject::LENGTH);
     }
 
-    let strings = super::operand_list(vm, instruction.strings_are_in_array, strings);
-    let strings = strings.values();
-    let strings = &*strings;
+    let strings = &executable.code().template_strings()[instruction.site as usize];
     let realm = current_realm(vm);
-    let count = crate::u32_from_usize(strings.len()) / 2;
-    let template_object = Array::create(vm, realm, u64::from(count), None).must();
-    let raw_object = Array::create(vm, realm, u64::from(count), None).must();
+    let count = strings.len() as u64;
+    let template_object = Array::create(vm, realm, count, None).must();
+    let raw_object = Array::create(vm, realm, count, None).must();
 
     let enumerable = PropertyAttributes::new(Attribute::ENUMERABLE);
-    for index in 0..count {
-        template_object.indexed_put(index, strings[index as usize], enumerable);
-        raw_object.indexed_put(index, strings[(count + index) as usize], enumerable);
+    let value_of = |string: StringTableIndex| {
+        let string = &executable.string_table()[string.0 as usize];
+        Value::from_string(PrimitiveString::create_interned(vm, string))
+    };
+    for (index, string) in strings.iter().enumerate() {
+        let index = crate::u32_from_usize(index);
+        template_object.indexed_put(index, string.cooked.map_or(Value::UNDEFINED, value_of), enumerable);
+        raw_object.indexed_put(index, value_of(string.raw), enumerable);
     }
 
     raw_object.set_integrity_level(vm, IntegrityLevel::Frozen).must();
     template_object.define_direct_property(
         vm,
-        &vm.names.raw,
+        &NAMES.raw,
         Value::from_object(raw_object),
         PropertyAttributes::default(),
     );
@@ -302,7 +307,7 @@ pub fn get_template_object(
 
     cache.set_cached_template_object(template_object);
     values.dst = Value::from_object(template_object);
-    SlowPathControl::continue_at(pc + instruction.length())
+    SlowPathControl::continue_at(pc + op::GetTemplateObject::LENGTH)
 }
 
 pub fn new_regexp(vm: &Vm, pc: u32, instruction: &op::NewRegExp, values: &mut op::NewRegExpValues) -> SlowPathControl {
@@ -457,10 +462,12 @@ pub fn iterator_close_slow_path(
     instruction: &op::IteratorClose,
     values: &mut op::IteratorCloseValues,
 ) -> SlowPathControl {
-    let completion = Completion::new(
-        completion_type_from_bytecode(instruction.completion_type),
-        values.completion_value,
-    );
+    // NB: The thrown value can be undefined.
+    let completion = if instruction.exception.get().is_some() {
+        Completion::new(CompletionType::Throw, values.exception)
+    } else {
+        Completion::normal(Value::UNDEFINED)
+    };
     let executable = vm.current_executable();
     let cache = executable.property_lookup_cache(instruction.cache as usize);
 
@@ -598,19 +605,19 @@ pub fn create_async_from_sync_iterator_slow_path(
     let iterator_object = Object::create(vm, realm, None);
     iterator_object.define_direct_property(
         vm,
-        &vm.names.iterator,
+        &NAMES.iterator,
         Value::from_object(async_from_sync_iterator.iterator()),
         DEFAULT_ATTRIBUTES,
     );
     iterator_object.define_direct_property(
         vm,
-        &vm.names.nextMethod,
+        &NAMES.nextMethod,
         async_from_sync_iterator.next_method(),
         DEFAULT_ATTRIBUTES,
     );
     iterator_object.define_direct_property(
         vm,
-        &vm.names.done,
+        &NAMES.done,
         Value::from_bool(async_from_sync_iterator.done()),
         DEFAULT_ATTRIBUTES,
     );
@@ -758,12 +765,6 @@ pub fn throw_if_nullish(vm: &Vm, pc: u32, values: &op::ThrowIfNullishValues) -> 
 
 pub fn throw_not_a_function(vm: &Vm, pc: u32, values: &op::ThrowNotAFunctionValues) -> SlowPathControl {
     throw_error(vm, pc, ErrorKind::TypeError, ErrorType::NotAFunction, &[&values.src])
-}
-
-pub fn get_argument_count(vm: &Vm, pc: u32, values: &mut op::GetArgumentCountValues) -> SlowPathControl {
-    let passed_argument_count = vm.running_execution_context_ref().passed_argument_count.get();
-    values.dst = Value::from_f64(f64::from(passed_argument_count));
-    SlowPathControl::continue_at(pc + op::GetArgumentCount::LENGTH)
 }
 
 pub fn throw_const_assignment(vm: &Vm, pc: u32) -> SlowPathControl {

@@ -17,7 +17,9 @@ use crate::ast::SyntaxTree;
 use crate::bytecode::executable_data::ConstantValue;
 use crate::bytecode::executable_data::EnvironmentLayout;
 use crate::bytecode::executable_data::ExecutableCacheCounts;
+use crate::bytecode::executable_data::InstanceElements;
 use crate::bytecode::executable_data::PendingClassBlueprint;
+use crate::bytecode::executable_data::TemplateStrings;
 use crate::bytecode::instruction::typed as op;
 use crate::bytecode::operand::*;
 use crate::bytecode::source_map::SourceOffset;
@@ -28,6 +30,7 @@ use super::constants::ConstantTable;
 use super::environment::BindingLocation;
 use super::environment::EnclosingEnvironmentScope;
 use super::environment::EnvironmentCoordinateScope;
+use super::members::PropertyKey;
 use super::names::NameClass;
 use super::names::NameTables;
 
@@ -100,6 +103,8 @@ pub struct Generator<'t> {
     /// starts with `EnterCoercingThis`.
     pub(super) coerces_this: bool,
     pub(super) enclosing_environment_scope: Option<Arc<EnclosingEnvironmentScope>>,
+    /// What the function adds to its `this` if it is the constructor of a class with fields or private methods.
+    pub(super) instance_elements: Option<&'t InstanceElements>,
     pub(super) variable_environment_coordinate_scope_index: Option<usize>,
     /// The code around the function, if this is no program.
     pub(super) enclosing_code: Option<Arc<EnclosingCode>>,
@@ -107,26 +112,12 @@ pub struct Generator<'t> {
     pub(super) class_blueprints: Vec<PendingClassBlueprint>,
 
     pub(super) cache_counts: ExecutableCacheCounts,
-    pub(super) template_object_cache_count: u32,
+    pub(super) template_strings: Vec<TemplateStrings>,
     pub(super) object_property_iterator_cache_count: u32,
 }
 
 // A dead segment discards the instruction and its placeholder index. Emission into a live function head
 // uses that segment's own cursor and reserves slots as usual.
-macro_rules! next_cache_method {
-    ($method:ident, $field:ident) => {
-        #[inline(always)]
-        pub(super) fn $method(&mut self) -> u32 {
-            if self.is_stream_dead() {
-                return 0;
-            }
-            let index = self.$field;
-            self.$field += 1;
-            index
-        }
-    };
-}
-
 macro_rules! next_shared_slot_method {
     ($method:ident, $field:ident, $index:ty) => {
         #[inline(always)]
@@ -177,11 +168,12 @@ impl<'t> Generator<'t> {
             keeps_own_environments: false,
             coerces_this: false,
             enclosing_environment_scope: None,
+            instance_elements: None,
             variable_environment_coordinate_scope_index: None,
             enclosing_code,
             class_blueprints: Vec::new(),
             cache_counts: ExecutableCacheCounts::default(),
-            template_object_cache_count: 0,
+            template_strings: Vec::new(),
             object_property_iterator_cache_count: 0,
         }
     }
@@ -245,18 +237,17 @@ impl<'t> Generator<'t> {
         (&raw const marker as usize) < self.stack_limit
     }
 
-    /// If `operand` is a constant string that is not an array index, intern it as a property key and return the index.
-    pub(super) fn try_constant_string_to_property_key(&mut self, operand: Operand) -> Option<PropertyKeyTableIndex> {
+    pub(super) fn property_key_of_operand(&mut self, operand: Operand) -> PropertyKey {
         let context = &mut *self.context;
-        let ConstantValue::String(string) = context.constants.get(operand)? else {
-            return None;
+        let Some(ConstantValue::String(string)) = context.constants.get(operand) else {
+            return PropertyKey::Computed(operand);
         };
         // NB: An array-index string is a number as a property key, so it can't be accessed by name.
         let text = Utf16View::of_string(string);
         if text.as_array_index().is_some() {
-            return None;
+            return PropertyKey::Computed(operand);
         }
-        Some(context.names.intern_property_key_text(self.tree, text))
+        PropertyKey::Named(context.names.intern_property_key_text(self.tree, text))
     }
 
     // --- Instruction emission ---
@@ -271,15 +262,20 @@ impl<'t> Generator<'t> {
 
     // --- Cache index allocation ---
 
+    #[inline(always)]
+    pub(super) fn next_object_property_iterator_cache(&mut self) -> u32 {
+        if self.is_stream_dead() {
+            return 0;
+        }
+        let index = self.object_property_iterator_cache_count;
+        self.object_property_iterator_cache_count += 1;
+        index
+    }
+
     next_shared_slot_method!(next_property_lookup_cache, property_lookup, u32);
     next_shared_slot_method!(next_global_variable_cache, global_variable, u32);
     next_shared_slot_method!(next_environment_coordinate_cache, environment_coordinate, u32);
-    next_cache_method!(next_template_object_cache, template_object_cache_count);
     next_shared_slot_method!(next_object_shape_cache, object_shape, u32);
-    next_cache_method!(
-        next_object_property_iterator_cache,
-        object_property_iterator_cache_count
-    );
     next_shared_slot_method!(next_arith_feedback, arith_feedback, u16);
     next_shared_slot_method!(next_value_feedback, value_feedback, u16);
     next_shared_slot_method!(next_call_feedback, call_feedback, u16);

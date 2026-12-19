@@ -11,6 +11,8 @@
 //! interpreter.flap. The input is the exact byte stream the interpreter
 //! executes: operands are flat slot indices, labels are absolute byte offsets.
 
+use super::FrameLayout;
+use super::SlotKind;
 use ak::Zone;
 use ak::ZoneVec;
 
@@ -212,6 +214,19 @@ pub fn inlining_size(instructions: &[DecodedInstruction]) -> usize {
         .count()
 }
 
+/// How many of the instructions of a callee with frames of `layout` count
+/// for the limits on inlining it: all but the definitions of fields with
+/// constant values, which are little more than a store each.
+pub fn inlined_instruction_count(instructions: &[DecodedInstruction], layout: &FrameLayout) -> usize {
+    instructions
+        .iter()
+        .filter(|decoded| match decoded.instruction {
+            Instruction::DefineField { value, .. } => !matches!(layout.slot_kind(value), SlotKind::Constant(_)),
+            _ => true,
+        })
+        .count()
+}
+
 impl Instruction<'_> {
     /// The property lookup cache whose entries compiled code speculates on
     /// for this instruction, as shape checks that exit with
@@ -224,7 +239,8 @@ impl Instruction<'_> {
             | Instruction::GetByValue { cache, .. }
             | Instruction::PutByValue { cache, .. }
             | Instruction::GetPrivateById { cache, .. }
-            | Instruction::PutPrivateById { cache, .. } => Some(cache),
+            | Instruction::PutPrivateById { cache, .. }
+            | Instruction::DefineField { cache, .. } => Some(cache),
             _ => None,
         }
     }
@@ -365,6 +381,7 @@ pub fn decode_all<'a>(bytes: &[u8], zone: &'a Zone) -> Result<&'a [DecodedInstru
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytecode::test_support::assemble;
 
     fn operand(index: u32) -> Operand {
         Operand::from_raw(index)
@@ -453,7 +470,6 @@ mod tests {
 
         let decoded = decode_instruction(&bytes, 0, crate::test_zone()).unwrap();
         assert_eq!(decoded.length as usize, bytes.len());
-        assert_eq!(decoded.length as usize, call.encoded_size());
         assert_eq!(decoded.instruction, call);
         assert_eq!(
             operands_with_roles(&decoded.instruction),
@@ -514,18 +530,12 @@ mod tests {
             Instruction::Yield { value: operand(5) },
             Instruction::Return { value: operand(5) },
         ];
-        let mut bytes = Vec::new();
-        for instruction in &instructions {
-            instruction.encode(&mut bytes);
-        }
-
-        let decoded = decode_all(&bytes, crate::test_zone()).unwrap();
+        let program = assemble(|_| instructions.to_vec());
+        let decoded = program.instructions();
         assert_eq!(decoded.len(), instructions.len());
-        let mut pc = 0;
-        for (decoded, instruction) in decoded.iter().zip(&instructions) {
-            assert_eq!(&decoded.instruction, instruction);
-            assert_eq!(decoded.pc, pc);
-            pc += u32::try_from(instruction.encoded_size()).unwrap();
+        for (index, decoded) in decoded.iter().enumerate() {
+            assert_eq!(decoded.instruction, instructions[index]);
+            assert_eq!(decoded.pc, program.offsets[index]);
         }
 
         assert_eq!(

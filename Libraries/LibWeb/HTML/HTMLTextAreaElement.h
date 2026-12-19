@@ -55,7 +55,7 @@ public:
 
     // ^FormAssociatedTextControlElement
     virtual HTMLElement& text_control_to_html_element() override { return *this; }
-    virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return this; }
+    virtual GC::Ptr<DOM::Element const> text_control_scroll_container() const override { return this; }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-mutable
     virtual bool is_mutable() const override;
@@ -66,9 +66,6 @@ private:
     explicit HTMLTextAreaElement(DOM::RustMadePrefix);
 
     virtual void visit_edges(Cell::Visitor&) override;
-
-    // ^DOM::Element
-    virtual i32 default_tab_index_value() const override;
 
     // NB: libweb_rust finds this right after the bases of the element, see Rust/src/html/text_area.rs.
     DOM::RustFFI::TextAreaCore m_text_area_core {};

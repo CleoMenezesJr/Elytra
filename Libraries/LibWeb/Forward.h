@@ -48,7 +48,6 @@ GC_UNTRACED_CAPTURE(Web::Fetch::Engine::FetchLoad);
 GC_UNTRACED_CAPTURE_WITH_ROOTED_CALLBACKS(Web::Fetch::Engine::WholeBodyTransport);
 GC_UNTRACED_CAPTURE(Gfx::Typeface);
 GC_UNTRACED_CAPTURE(HTTP::HeaderList);
-GC_UNTRACED_CAPTURE(HTTP::MemoryCache);
 GC_UNTRACED_CAPTURE(URL::URL);
 GC_UNTRACED_CAPTURE(URL::Origin);
 
@@ -159,6 +158,7 @@ class CanvasCaptureMediaStreamTrack;
 class CanvasCaptureSource;
 class MediaStream;
 class MediaStreamTrack;
+class TrackMedia;
 
 }
 
@@ -167,7 +167,6 @@ namespace Web::WebRTC {
 class RTCDataChannel;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
-class RTCError;
 class RTCPeerConnection;
 class RTCRtpReceiver;
 class RTCRtpScriptTransform;
@@ -178,12 +177,6 @@ class RTCSctpTransport;
 class RTCSessionDescription;
 class RTCSFrameReceiverTransform;
 class RTCSFrameSenderTransform;
-
-}
-
-namespace Web::Clipboard {
-
-class Clipboard;
 
 }
 
@@ -201,21 +194,8 @@ class Directive;
 
 }
 
-namespace Web::CookieStore {
-
-class CookieStore;
-
-}
-
-namespace Web::CredentialManagement {
-
-class CredentialsContainer;
-
-}
-
 namespace Web::Crypto {
 
-class Crypto;
 class CryptoKey;
 class SubtleCrypto;
 
@@ -225,8 +205,6 @@ namespace Web::CSS {
 
 enum class ElementBoxKind : u8;
 
-class Angle;
-class AnglePercentage;
 class CalculatedStyleValue;
 class CustomPropertyData;
 enum class IsAnimationOverlay : bool;
@@ -253,12 +231,10 @@ class FontComputer;
 class FontFace;
 class FontFaceState;
 class FontFaceSet;
-class FrequencyPercentage;
 class HighlightRegistry;
 class KeywordStyleValue;
 class Length;
 class LengthPercentage;
-class LengthPercentageOrAuto;
 class LengthStyleValue;
 class MediaList;
 class MediaQueryList;
@@ -267,18 +243,13 @@ class NumericType;
 class Percentage;
 class PercentageStyleValue;
 class PropertyNameAndID;
-class Resolution;
-class Screen;
 class Selector;
 class StyleComputer;
 class StylePropertyMap;
-class StylePropertyMapReadOnly;
 class StyleScope;
 class StyleSheetImport;
-class StyleSheetList;
 class StyleValue;
 class StyleValueList;
-class TimePercentage;
 class URL;
 class VisualViewport;
 
@@ -399,15 +370,12 @@ class DocumentLoadEventDelayer;
 class DocumentObserver;
 class DocumentType;
 class DOMEventListener;
-class DOMImplementation;
 class DOMTokenList;
 class Element;
 class Event;
 class EventHandler;
 class EventTarget;
-class FragmentDirective;
 class HTMLCollection;
-class IDLEventListener;
 class MutationObserver;
 class NamedNodeMap;
 class Node;
@@ -441,12 +409,6 @@ namespace Web::Editing {
 
 class EditCommand;
 enum class HistoryAction : u8;
-
-}
-
-namespace Web::EncryptedMediaExtensions {
-
-class MediaKeySystemAccess;
 
 }
 
@@ -516,7 +478,6 @@ class FileList;
 namespace Web::Gamepad {
 
 class NavigatorGamepadPartial;
-class Gamepad;
 
 }
 
@@ -534,7 +495,6 @@ class DOMMatrixReadOnly;
 class DOMPoint;
 class DOMPointReadOnly;
 class DOMRect;
-class DOMRectList;
 class DOMRectReadOnly;
 
 }
@@ -547,7 +507,6 @@ enum class HoverUpdatePoint : u8;
 class AudioTrack;
 class AudioTrackList;
 class AutoplaySettings;
-class BarProp;
 class BrowsingContext;
 class Canvas2DContextBase;
 class CanvasHost;
@@ -556,8 +515,6 @@ class CheckUnloadingCanceledState;
 class ClassicScript;
 class CustomElementDefinition;
 class CustomElementRegistry;
-class CustomStateSet;
-class DataTransfer;
 class DecodedImageData;
 class DedicatedWorkerThreadLink;
 class DocumentState;
@@ -565,12 +522,10 @@ class DOMStringList;
 class DOMStringMap;
 class DragDataStore;
 class EventLoop;
-class External;
 class FormAssociatedElement;
 class FormAssociatedTextControlElement;
 class History;
 class HistoryExecutor;
-class HTMLAllCollection;
 class HTMLAnchorElement;
 class HTMLAreaElement;
 class HTMLAudioElement;
@@ -653,7 +608,6 @@ class Location;
 class MediaError;
 class MediaStreamPlayback;
 class MessagePort;
-class MimeTypeArray;
 class Navigable;
 class NavigableContainer;
 class Navigation;
@@ -661,10 +615,8 @@ struct NavigationAPIMethodTracker;
 class NavigationObserver;
 class Navigator;
 class OffscreenCanvas;
-class PluginArray;
 class RemoteNavigable;
 class RemoteWindow;
-class Sanitizer;
 class ScriptCompilation;
 class ScriptRegistry;
 class SessionHistoryEntry;
@@ -674,7 +626,6 @@ class Storage;
 class TextTrack;
 class TextTrackList;
 class TimeRanges;
-class UserActivation;
 class VideoTrack;
 class VideoTrackList;
 class VisibilityStateEntry;
@@ -687,8 +638,6 @@ class WorkerEnvironmentSettingsObject;
 class WorkerGlobalScope;
 class WorkletEnvironmentSettingsObject;
 class WorkletGlobalScope;
-class WorkerLocation;
-class WorkerNavigator;
 
 using CanvasDirection = Bindings::CanvasDirection;
 using CanvasLineCap = Bindings::CanvasLineCap;
@@ -716,12 +665,6 @@ struct SourceSnapshotParams;
 namespace Web::HighResolutionTime {
 
 class Performance;
-
-}
-
-namespace Web::IndexedDB {
-
-class IDBFactory;
 
 }
 
@@ -762,12 +705,6 @@ class MathMLAnchorElement;
 class MathMLElement;
 class MathMLMiElement;
 class MathMLMspaceElement;
-
-}
-
-namespace Web::MediaCapabilitiesAPI {
-
-class MediaCapabilities;
 
 }
 
@@ -813,12 +750,6 @@ class PerformanceEntry;
 
 }
 
-namespace Web::PermissionsAPI {
-
-class Permissions;
-
-}
-
 namespace Web::PictureInPicture {
 
 class PictureInPictureController;
@@ -852,10 +783,7 @@ namespace Web::ServiceWorker {
 
 struct CacheStorageRequest;
 
-class CacheStorage;
-class Clients;
 class ServiceWorker;
-class ServiceWorkerContainer;
 class ServiceWorkerRegistration;
 
 using ServiceWorkerState = Bindings::ServiceWorkerState;
@@ -864,24 +792,11 @@ using WorkerType = Bindings::WorkerType;
 
 }
 
-namespace Web::Speech {
-
-class SpeechSynthesis;
-
-}
-
 namespace Web::Streams {
 
 class ReadableStream;
 class ReadableStreamDefaultReader;
 class ReadRequest;
-class WritableStream;
-
-}
-
-namespace Web::StorageAPI {
-
-class StorageManager;
 
 }
 
@@ -1004,13 +919,6 @@ struct InputState;
 
 }
 
-namespace Web::WebLocks {
-
-class Lock;
-class LockManager;
-
-}
-
 namespace Web::XHR {
 
 class FormData;
@@ -1023,10 +931,8 @@ struct FormDataEntry;
 namespace Web::TrustedTypes {
 
 class TrustedHTML;
-class TrustedHTMLParserOptions;
 class TrustedScript;
 class TrustedScriptURL;
 class TrustedTypePolicy;
-class TrustedTypePolicyFactory;
 
 }

@@ -22,6 +22,7 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibGfx/SharedImageBuffer.h>
+#include <LibURL/InternalURLs.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/Infra/Strings.h>
@@ -37,6 +38,7 @@
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/HelperProcess.h>
@@ -175,6 +177,13 @@ ViewImplementation::~ViewImplementation()
     // a change in what the tab shows.
     on_url_change = nullptr;
     on_tab_indicator_change = nullptr;
+    // Neither must the requests for credentials of the navigations that end with the view.
+    on_request_authentication = nullptr;
+    on_cancel_authentication_request = nullptr;
+    on_page_cover_change = nullptr;
+    m_authentication_requests.clear();
+    m_shown_authentication_request.clear();
+    m_page_cover_hold_of_the_shown_authentication_request = nullptr;
     // Closing the page ends its WebAuthn ceremonies, which must not reach for a prompt of the frontend either.
     on_request_passkey_choice = nullptr;
     on_request_security_key_prompt = nullptr;
@@ -511,6 +520,9 @@ void ViewImplementation::update_displayed_url()
     auto displayed_url = url();
     if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value())
         displayed_url = *browser_ui_load_url;
+    // NB: The page that the view shows is covered, so that it is not taken for the one that asks to sign in.
+    if (m_url_of_the_navigation_that_covers_the_page.has_value())
+        displayed_url = *m_url_of_the_navigation_that_covers_the_page;
     auto displayed_url_without_fragment_directive = displayed_url;
     if (auto const& raw_fragment = displayed_url_without_fragment_directive.fragment(); raw_fragment.has_value()) {
         if (auto position = raw_fragment->find(":~:"sv); position.has_value())
@@ -1174,7 +1186,7 @@ void ViewImplementation::did_request_certificate_warning(Badge<WebContentPage>, 
     }
 
     m_certificate_warning = move(warning);
-    load(traversable().prepare_navigation(URL::URL::about("certificate"sv), {}, Web::Bindings::NavigationHistoryBehavior::Replace));
+    load(traversable().prepare_navigation(URL::about_certificate(), {}, Web::Bindings::NavigationHistoryBehavior::Replace));
 }
 
 void ViewImplementation::answer_certificate_warning(Badge<CertificateUI>, URL::URL const& url, StringView fingerprint, bool trust)
@@ -1219,7 +1231,7 @@ void ViewImplementation::reload(BypassCache bypass_cache)
         return;
     }
 
-    if (m_certificate_warning.has_value() && url().equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
+    if (m_certificate_warning.has_value() && url().equals(URL::about_certificate(), URL::ExcludeFragment::Yes)) {
         auto const& settings = Application::settings();
         auto const& warning = *m_certificate_warning;
         if (!settings.config_variable_as_bool(ConfigVariableID::OfferToTrustSelfSignedCertificates)
@@ -1360,7 +1372,7 @@ void ViewImplementation::did_not_apply_reload()
 void ViewImplementation::did_commit_history_step()
 {
     // A pending certificate warning belongs to the about:certificate page that shows it.
-    if (m_certificate_warning.has_value() && !url().equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+    if (m_certificate_warning.has_value() && !url().equals(URL::about_certificate(), URL::ExcludeFragment::Yes))
         m_certificate_warning.clear();
 
     did_update_url();
@@ -1662,8 +1674,20 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
 // Input waits while the compositor decides whether it forwards a key event, so a key it hands back is not overtaken.
 void ViewImplementation::send_queued_input_events()
 {
+    bool awaiting_scroll_change = false;
     bool has_earlier_pinch_yet_to_zoom = false;
     for (size_t index = 0; index < m_pending_input_events.size(); ++index) {
+        auto const& event = m_pending_input_events[index].event;
+        // A middle press may start a scroll, and its release or Escape may end it. Wait for the page to say which
+        // happened before deciding whether a later press ends the scroll.
+        if (auto const* key = event.get_pointer<Web::KeyEvent>(); key && key->type == Web::KeyEvent::Type::KeyDown && key->key == Web::UIEvents::KeyCode::Key_Escape && m_middle_button_scroll.has_value())
+            awaiting_scroll_change = true;
+        if (auto const* mouse = event.get_pointer<Web::MouseEvent>(); mouse && is_mouse_input(*mouse)) {
+            if (awaiting_scroll_change && mouse->type == Web::MouseEvent::Type::MouseDown)
+                return;
+            if (mouse->button == Web::UIEvents::MouseButton::Middle && first_is_one_of(mouse->type, Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseUp))
+                awaiting_scroll_change = true;
+        }
         // Pinches in different processes share the tab's visual viewport. A later pinch must not zoom it before an
         // earlier frame has dispatched its wheel event and, if uncanceled, returned for the zoom. A pinch the
         // compositor zoomed for holds back nothing, so a busy page does not hold back the zoom.
@@ -1673,6 +1697,9 @@ void ViewImplementation::send_queued_input_events()
             send_input_event(index);
         if (auto const* pinch_event = m_pending_input_events[index].event.get_pointer<Web::PinchEvent>())
             has_earlier_pinch_yet_to_zoom = !pinch_event->async_zoom_performed_default_action;
+        // The press goes straight to the page. Its release through the compositor could otherwise arrive first.
+        if (auto const* mouse = event.get_pointer<Web::MouseEvent>(); mouse && mouse->ends_middle_button_scroll)
+            return;
         if (m_pending_input_events[index].awaits_compositor_dispatch())
             return;
     }
@@ -1718,7 +1745,7 @@ void ViewImplementation::send_input_event(size_t index)
             else
                 pending.endpoint->async_key_event(event.clone_without_browser_data());
         },
-        [&](Web::MouseEvent const& event) {
+        [&](Web::MouseEvent& event) {
             // The compositor scrolls or drags a scrollbar for the event when it can, then forwards the event to
             // WebContent behind the scroll updates that produced, consumes it, or hands it back for direct dispatch.
             // NB: A locked pointer neither scrolls nor drags a scrollbar, and its events go to the pointer-lock target
@@ -1726,13 +1753,30 @@ void ViewImplementation::send_input_event(size_t index)
             //     The lock is the one held as the event leaves, as an event may wait behind a key event for the
             //     compositor while a lock begins or ends. The event of a lock that ended goes to the page, which drops
             //     it unless it is the release of a button.
-            if (is_mouse_input(event) && m_pointer_lock_holder.has_value() && m_pointer_lock_holder->granted) {
+            bool pointer_locked = is_mouse_input(event) && m_pointer_lock_holder.has_value() && m_pointer_lock_holder->granted;
+            if (pointer_locked)
                 pending.endpoint = m_pointer_lock_holder->page;
+
+            if (event.type == Web::MouseEvent::Type::MouseDown && is_mouse_input(event) && m_middle_button_scroll.has_value()) {
+                auto scroll = m_middle_button_scroll.release_value();
+                auto navigable = traversable().find(scroll.navigable_id);
+                if (navigable.has_value() && scroll.document.ptr() == &navigable->active_document()) {
+                    if (auto host = scroll.document->host(); host && host->is_open()) {
+                        event.ends_middle_button_scroll = true;
+                        pending.user_activation_time.clear();
+                        m_inputs_to_open_links_in_new_tabs.remove_all_matching([&](auto const& input) { return input.event_id == event.id; });
+                        if (host != pending.endpoint)
+                            host->async_end_middle_button_scroll_for_press(scroll.input_event_id);
+                    }
+                }
+            }
+
+            if (pointer_locked) {
                 if (auto root_navigable_id = m_pointer_lock_holder->root_navigable_id; root_navigable_id.has_value())
                     pending.endpoint->async_mouse_event_in_hosted_root(*root_navigable_id, event.clone_without_browser_data());
                 else
                     pending.endpoint->async_mouse_event(event.clone_without_browser_data());
-            } else if (event.locked_pointer_movement.has_value())
+            } else if (event.locked_pointer_movement.has_value() || event.ends_middle_button_scroll)
                 pending.endpoint->async_mouse_event(event.clone_without_browser_data());
             else if (!event.pointer_data.ptr() && pending.endpoint->handle_and_dispatch_mouse_event_in_compositor(event))
                 pending.routed_through_compositor = true;
@@ -1893,6 +1937,15 @@ Web::UIEvents::KeyModifier ViewImplementation::history_traversal_key_modifier()
 #endif
 }
 
+static bool dispatch_extension_command(ViewImplementation& view, Web::KeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    if (event.type != Web::KeyEvent::Type::KeyDown || !Application::has_extension_registry() || Application::extension_registry().extensions().is_empty())
+        return false;
+    auto shortcut = ExtensionActions::command_shortcut(event);
+    return !shortcut.is_empty() && ExtensionActions::dispatch_command(view, shortcut, event.repeat);
+}
+
 static bool is_history_traversal_key_event(Web::KeyEvent const& event)
 {
     if (event.type != Web::KeyEvent::Type::KeyDown)
@@ -1903,7 +1956,7 @@ static bool is_history_traversal_key_event(Web::KeyEvent const& event)
     return event.modifiers == modifier || event.modifiers == (modifier | Web::UIEvents::Mod_Keypad);
 }
 
-void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result)
+void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
 {
     // Adjacent events can be handled by different processes, which finish them in no particular order.
     auto index = m_pending_input_events.find_first_index_if([&](auto const& pending) { return Web::input_event_id(pending.event) == event_id; });
@@ -1945,6 +1998,15 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
             pending_input.routed_through_compositor = false;
             send_queued_input_events();
             return;
+        }
+    }
+
+    if (scrolling_navigable_id.has_value() && pending_input.sent && event_result == Web::EventResult::Handled) {
+        auto const* mouse = pending_input.event.get_pointer<Web::MouseEvent>();
+        if (mouse && is_mouse_input(*mouse) && mouse->type == Web::MouseEvent::Type::MouseDown && mouse->button == Web::UIEvents::MouseButton::Middle && !mouse->ends_middle_button_scroll) {
+            auto navigable = reporting_page.hosted_navigable(*scrolling_navigable_id);
+            if (navigable.has_value() && reporting_page.hosts_active_document_of(*navigable))
+                m_middle_button_scroll = MiddleButtonScroll { event_id, *scrolling_navigable_id, navigable->active_document().make_weak_ptr() };
         }
     }
 
@@ -1998,6 +2060,9 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
         traverse_the_history_by_delta(key_event->key == Web::UIEvents::KeyCode::Key_Left ? -1 : 1);
         return;
     }
+
+    if (auto const* key = event.get_pointer<Web::KeyEvent>(); key && dispatch_extension_command(*this, *key))
+        return;
 
     // Here we handle events that were not consumed by the WebContent. Propagate the event back
     // to the concrete view implementation.
@@ -2432,14 +2497,14 @@ NonnullRefPtr<Core::Promise<Optional<String>>> ViewImplementation::selected_text
     });
 }
 
-NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> ViewImplementation::selected_text_for_dictionary_lookup()
+NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> ViewImplementation::request_dictionary_lookup(Optional<Web::DevicePixelPoint> position)
 {
     auto promise = Core::Promise<Optional<DictionaryLookup>>::construct();
     auto request_id = m_next_selection_request_id++;
-    m_pending_selected_text_for_lookup_requests.set(request_id, promise);
+    m_pending_dictionary_lookup_requests.set(request_id, promise);
     auto& host = focused_navigable_host();
     m_selection_request_pages.set(request_id, host.id());
-    host.async_get_selected_text_for_lookup(request_id);
+    host.async_get_dictionary_lookup(request_id, position);
 
     return promise->map<Optional<DictionaryLookup>>([](auto& lookup) -> Optional<DictionaryLookup> {
         if (!lookup.has_value())
@@ -2455,36 +2520,15 @@ NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> ViewImplementation::sel
     });
 }
 
-void ViewImplementation::did_receive_selected_text_for_lookup(Badge<WebContentPage>, WebContentPage const& answering_page, u64 request_id, Optional<DictionaryLookup> lookup)
+void ViewImplementation::did_receive_dictionary_lookup(Badge<WebContentPage>, WebContentPage const& answering_page, u64 request_id, Optional<DictionaryLookup> lookup)
 {
     if (m_selection_request_pages.get(request_id) != answering_page.id())
         return;
     m_selection_request_pages.remove(request_id);
-    auto promise = m_pending_selected_text_for_lookup_requests.take(request_id);
+    auto promise = m_pending_dictionary_lookup_requests.take(request_id);
     if (!promise.has_value())
         return;
     promise.value()->resolve(move(lookup));
-}
-
-NonnullRefPtr<Core::Promise<bool>> ViewImplementation::select_word_for_dictionary_lookup(Gfx::IntPoint widget_position)
-{
-    auto promise = Core::Promise<bool>::construct();
-    auto request_id = m_next_selection_request_id++;
-    m_pending_select_word_for_dictionary_lookup_requests.set(request_id, promise);
-
-    // The word is selected in the page the lookup then asks for the selection, in the viewport of its local root.
-    auto& host = focused_navigable_host();
-    auto position = to_content_position(widget_position).to_type<Web::DevicePixels>() - traversable().focused_navigable_host_offset();
-    host.async_select_word_for_dictionary_lookup(request_id, position);
-    return promise;
-}
-
-void ViewImplementation::did_select_word_for_dictionary_lookup(Badge<WebContentPage>, u64 request_id, bool selected)
-{
-    auto promise = m_pending_select_word_for_dictionary_lookup_requests.take(request_id);
-    if (!promise.has_value())
-        return;
-    promise.value()->resolve(selected);
 }
 
 bool ViewImplementation::look_up_selected_text_at(Gfx::IntPoint widget_position)
@@ -2492,29 +2536,12 @@ bool ViewImplementation::look_up_selected_text_at(Gfx::IntPoint widget_position)
     if (!on_request_dictionary_lookup)
         return false;
 
-    auto weak_this = make_weak_ptr();
-    selected_text_for_dictionary_lookup()->when_resolved([weak_this, widget_position](auto& lookup) {
-        if (!weak_this)
+    auto position = to_content_position(widget_position).to_type<Web::DevicePixels>() - traversable().focused_navigable_host_offset();
+    request_dictionary_lookup(position)->when_resolved([weak_this = make_weak_ptr(), widget_position](auto& lookup) {
+        if (!weak_this || !lookup.has_value())
             return;
-
-        if (lookup.has_value()) {
-            auto lookup_position = lookup->baseline_origin.has_value() ? weak_this->to_widget_position(*lookup->baseline_origin) : widget_position;
-            weak_this->on_request_dictionary_lookup(*lookup, lookup_position);
-            return;
-        }
-
-        weak_this->select_word_for_dictionary_lookup(widget_position)->when_resolved([weak_this, widget_position](bool& selected) {
-            if (!weak_this || !selected)
-                return;
-
-            weak_this->selected_text_for_dictionary_lookup()->when_resolved([weak_this, widget_position](auto& lookup) {
-                if (!weak_this || !lookup.has_value())
-                    return;
-
-                auto lookup_position = lookup->baseline_origin.has_value() ? weak_this->to_widget_position(*lookup->baseline_origin) : widget_position;
-                weak_this->on_request_dictionary_lookup(*lookup, lookup_position);
-            });
-        });
+        auto lookup_position = lookup->baseline_origin.has_value() ? weak_this->to_widget_position(*lookup->baseline_origin) : widget_position;
+        weak_this->on_request_dictionary_lookup(*lookup, lookup_position);
     });
     return true;
 }
@@ -2621,9 +2648,9 @@ void ViewImplementation::request_accessibility_tree()
     page().async_request_accessibility_tree();
 }
 
-void ViewImplementation::perform_accessibility_action(i64 node_id, String action, Optional<double> value)
+void ViewImplementation::perform_accessibility_action(i64 node_id, String action, WebView::AccessibilityActionValue value)
 {
-    page().async_perform_accessibility_action(node_id, move(action), value);
+    page().async_perform_accessibility_action(node_id, move(action), move(value));
 }
 
 void ViewImplementation::start_node_picker(DevTools::DevToolsDelegate::OnNodePickerEvent on_node_picker_event)
@@ -3723,6 +3750,92 @@ void ViewImplementation::prompt_closed(Optional<Utf16String> const& response)
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_prompt_closed(response);
     });
+}
+
+Optional<ViewImplementation::AuthenticationRequestId> ViewImplementation::request_authentication(URL::URL const& url, NavigatesTopLevelTraversable navigates_top_level_traversable, Function<void(AuthenticationResult)> on_complete)
+{
+    if (!on_request_authentication)
+        return {};
+    auto id = m_next_authentication_request_id++;
+    m_authentication_requests.append({ id, url, navigates_top_level_traversable, move(on_complete) });
+    show_the_next_authentication_request();
+    return id;
+}
+
+void ViewImplementation::show_the_next_authentication_request()
+{
+    if (m_shown_authentication_request.has_value() || m_authentication_requests.is_empty() || !on_request_authentication)
+        return;
+    auto const& request = m_authentication_requests.first();
+    m_shown_authentication_request = request.id;
+    if (request.navigates_top_level_traversable == NavigatesTopLevelTraversable::Yes)
+        cover_the_page_for_the_shown_authentication_request(request.url);
+    on_request_authentication(request.id, request.url, request.navigates_top_level_traversable);
+}
+
+void ViewImplementation::cover_the_page_for_the_shown_authentication_request(URL::URL const& url)
+{
+    m_url_of_the_navigation_that_covers_the_page = url;
+    update_displayed_url();
+
+    if (auto hold = m_page_cover_hold.strong_ref()) {
+        m_page_cover_hold_of_the_shown_authentication_request = move(hold);
+        return;
+    }
+    auto hold = PageCoverHold::create([weak_this = make_weak_ptr()] {
+        if (!weak_this)
+            return;
+        weak_this->m_url_of_the_navigation_that_covers_the_page.clear();
+        weak_this->update_displayed_url();
+        if (weak_this->on_page_cover_change)
+            weak_this->on_page_cover_change(false);
+    });
+    m_page_cover_hold = hold;
+    m_page_cover_hold_of_the_shown_authentication_request = move(hold);
+    if (on_page_cover_change)
+        on_page_cover_change(true);
+}
+
+void ViewImplementation::cancel_authentication_request(AuthenticationRequestId id)
+{
+    auto index = m_authentication_requests.find_first_index_if([&](auto const& request) { return request.id == id; });
+    if (!index.has_value())
+        return;
+    m_authentication_requests.remove(*index);
+    if (m_shown_authentication_request != id)
+        return;
+
+    m_shown_authentication_request.clear();
+    // The page stays covered if the next request covers it as well.
+    auto page_cover_hold = move(m_page_cover_hold_of_the_shown_authentication_request);
+    if (on_cancel_authentication_request)
+        on_cancel_authentication_request(id);
+    show_the_next_authentication_request();
+}
+
+void ViewImplementation::authentication_closed(AuthenticationRequestId id, Optional<AuthenticationStore::Credentials> credentials)
+{
+    // The UI may close a request that was cancelled before it heard so.
+    if (m_shown_authentication_request != id)
+        return;
+    m_shown_authentication_request.clear();
+    // The steps of the request may keep the page covered.
+    auto page_cover_hold = move(m_page_cover_hold_of_the_shown_authentication_request);
+    auto request = m_authentication_requests.take_first();
+
+    // The requests that wait hear of the credentials first, or the user would be asked once for each of them.
+    Vector<AuthenticationRequest> waiting_requests;
+    if (credentials.has_value())
+        waiting_requests = exchange(m_authentication_requests, {});
+
+    if (credentials.has_value())
+        request.on_complete(credentials.release_value());
+    else
+        request.on_complete(Empty {});
+    for (auto& waiting_request : waiting_requests)
+        waiting_request.on_complete(CredentialsOfAnotherRequest {});
+
+    show_the_next_authentication_request();
 }
 
 // The UI shows one dialog of a kind at a time, so a page asking while another page's is open is told it closed.
@@ -6330,7 +6443,7 @@ void ViewImplementation::request_context_menu_dictionary_lookup(Function<void(Op
         return;
     }
 
-    selected_text_for_dictionary_lookup()->when_resolved([on_complete = move(on_complete)](auto& lookup) mutable {
+    request_dictionary_lookup({})->when_resolved([on_complete = move(on_complete)](auto& lookup) mutable {
         on_complete(lookup);
     });
 }
@@ -6346,9 +6459,8 @@ void ViewImplementation::reject_pending_selection_requests()
     };
 
     reject_requests(m_pending_selected_text_requests);
-    reject_requests(m_pending_selected_text_for_lookup_requests);
+    reject_requests(m_pending_dictionary_lookup_requests);
     m_selection_request_pages.clear();
-    reject_requests(m_pending_select_word_for_dictionary_lookup_requests);
 }
 
 SpellChecker::DocumentTag ViewImplementation::spell_document_tag()
@@ -6721,13 +6833,12 @@ void ViewImplementation::request_close_preflight(Function<void(bool)> on_complet
     auto request_id = m_next_close_preflight_request_id++;
     auto page_id = page().id();
     m_pending_close_preflight_requests.set(request_id, { page_id, move(on_complete) });
-    page().async_request_close_preflight(request_id);
-}
-
-void ViewImplementation::did_complete_close_preflight(Badge<WebContentPage>, u64 request_id, bool approved)
-{
-    if (auto request = m_pending_close_preflight_requests.take(request_id); request.has_value())
-        request->on_complete(approved);
+    traversable().request_close_preflight([weak_this = make_weak_ptr(), request_id](bool approved) {
+        if (!weak_this)
+            return;
+        if (auto request = weak_this->m_pending_close_preflight_requests.take(request_id); request.has_value())
+            request->on_complete(approved);
+    });
 }
 
 Function<void()> ViewImplementation::prepare_for_close_without_prompting()

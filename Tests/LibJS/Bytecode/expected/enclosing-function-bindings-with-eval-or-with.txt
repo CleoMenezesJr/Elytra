@@ -26,9 +26,9 @@ outer$6e5879f7 enclosing-function-bindings-with-eval-or-with.js:2:9
 block0:
   [   0] Enter
   [   1] NewFunction dst:reg5, shared_function_data_index:0 (evaluates)
-  [   6] SetVariableBinding `evaluates`, src:reg5
+  [   6] SetInitializedBinding `evaluates`, src:reg5
   [   b] NewFunction dst:reg6, shared_function_data_index:1 (withObject)
-  [  10] SetVariableBinding `withObject`, src:reg6
+  [  10] SetInitializedBinding `withObject`, src:reg6
   [  15] InitializeLexicalBinding `a`, src:Int32(1)
   [  1a] GetInitializedBinding value_feedback:0, dst:reg7, `evaluates`
   [  21] Call call_feedback:0, dst:reg7, callee:reg7, this_value:Undefined
@@ -37,8 +37,8 @@ block0:
   [  36] NewObject dst:reg9
   [  3a] Call call_feedback:2, dst:reg8, callee:reg8, this_value:Undefined, arguments:[reg9]
   [  42] Call call_feedback:3, dst:reg8, callee:reg8, this_value:Undefined
-  [  49] NewArray dst:reg9, elements:[reg7, reg8]
-  [  4e] Return value:reg9
+  [  49] NewArray dst:reg7, elements:[reg7, reg8]
+  [  4e] Return value:reg7
 
 
 evaluates$785a5910 enclosing-function-bindings-with-eval-or-with.js:4:13

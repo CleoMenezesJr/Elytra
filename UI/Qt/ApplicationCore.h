@@ -140,6 +140,9 @@ protected:
     WebView::BrowserOptions m_browser_options;
     Optional<int> m_exit_status_if_done;
 
+    // The shortcuts of the browser's own commands, which extensions cannot take, in the Hub's notation.
+    virtual Vector<String> browser_shortcuts() const { return {}; }
+
     // What the UI tells the Hub of itself and of the platform, in current_ui_info().
     virtual Optional<String> ui_font_family() const = 0;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const = 0;

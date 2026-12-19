@@ -17,7 +17,6 @@
 #include <LibGfx/FontCascadeList.h>
 #include <LibGfx/InterpolationColorSpace.h>
 #include <LibGfx/ScalingMode.h>
-#include <LibWeb/CSS/Angle.h>
 #include <LibWeb/CSS/CountersSet.h>
 #include <LibWeb/CSS/Display.h>
 #include <LibWeb/CSS/EasingFunction.h>
@@ -52,17 +51,6 @@ class AnimatedProperties;
 class ComputedStyleRecordView;
 class StyleComputer;
 class StyleScope;
-
-// https://drafts.csswg.org/css-contain-2/#containment-types
-struct Containment {
-    bool size_containment : 1 { false };
-    bool inline_size_containment : 1 { false };
-    bool layout_containment : 1 { false };
-    bool style_containment : 1 { false };
-    bool paint_containment : 1 { false };
-
-    bool operator==(Containment const&) const = default;
-};
 
 struct ContainerType {
     bool is_size_container : 1 { false };
@@ -415,13 +403,6 @@ private:
         default:
             return nullptr;
         }
-    }
-
-    static LengthPercentageOrAuto length_percentage_or_auto(ComputedValuesFFI::ComputedLengthPercentageOrAuto const& value)
-    {
-        if (value.is_auto)
-            return LengthPercentageOrAuto::make_auto();
-        return LengthPercentage::view(value.value);
     }
 
     static size_t property_bitmap_index(PropertyID property_id)

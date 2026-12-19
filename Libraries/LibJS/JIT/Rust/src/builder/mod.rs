@@ -51,10 +51,6 @@ pub use handling::GenericInfo;
 pub use handling::Handling;
 pub use handling::handling;
 pub use speculation::OperationInput;
-// NB: Only tests outside the builder need it.
-#[cfg(test)]
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) use osr::is_loop_back_edge;
 
 use crate::CompileFailure;
 use crate::bytecode::DecodedInstruction;
@@ -1552,7 +1548,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     fn build_instruction(&mut self) -> Result<Flow, CompileFailure> {
         let instructions = self.function.instructions;
         let instruction = &instructions[self.function.instruction_index].instruction;
-        if osr::is_loop_back_edge(instruction.opcode()) {
+        if instruction.opcode().is_loop_back_edge() {
             self.emit_checked(Op::CheckInterrupt, &[], None);
         }
         if replaces_environments(instruction.opcode()) {
@@ -1594,10 +1590,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             }
             // NB: Only what decodes the next instruction reads its operands.
             Instruction::WideNameIndices { .. } => {}
-            Instruction::MovSrcUndefined { dst } => {
-                let undefined = self.constant(value::UNDEFINED);
-                self.write(dst, undefined)?;
-            }
             Instruction::Jump { target } | Instruction::JumpLoop { target } => {
                 let target = self.block_for_label(target)?;
                 self.end_with_jump(target)?;
@@ -1638,13 +1630,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             | Instruction::StrictlyEqualsRhsInt32 { .. }
             | Instruction::StrictlyInequalsRhsInt32 { .. }
             | Instruction::JumpStrictlyEquals { .. }
-            | Instruction::JumpStrictlyInequals { .. }
             | Instruction::JumpStrictlyEqualsRhsInt32 { .. }
-            | Instruction::JumpStrictlyInequalsRhsInt32 { .. }
             | Instruction::JumpStrictlyEqualsLoop { .. }
-            | Instruction::JumpStrictlyInequalsLoop { .. }
-            | Instruction::JumpStrictlyEqualsLoopRhsInt32 { .. }
-            | Instruction::JumpStrictlyInequalsLoopRhsInt32 { .. } => {
+            | Instruction::JumpStrictlyEqualsLoopRhsInt32 { .. } => {
                 return self.build_strict_equality(instruction).map(Some);
             }
             Instruction::Return { value } => {
@@ -1690,12 +1678,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             Instruction::InitializeLexicalBinding { src, cache }
             | Instruction::SetInitializedBinding { src, cache } => {
                 return self
-                    .build_store_binding(FrameField::LexicalEnvironment, src, cache, InitializationCheck::Elided)
-                    .map(Some);
-            }
-            Instruction::SetVariableBinding { src, cache } => {
-                return self
-                    .build_store_binding(FrameField::VariableEnvironment, src, cache, InitializationCheck::Elided)
+                    .build_store_binding(src, cache, InitializationCheck::Elided)
                     .map(Some);
             }
             Instruction::GetLexicalEnvironment { dst } => {
@@ -1786,10 +1769,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 object,
                 src,
                 shape_cache_index,
-                property_slot,
+                property_offset,
                 ..
             } => {
-                if !self.try_build_init_object_literal_property(object, src, shape_cache_index, property_slot.into())? {
+                if !self.try_build_init_object_literal_property(object, src, shape_cache_index, property_offset)? {
                     return Ok(None);
                 }
             }
@@ -1808,14 +1791,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
-            Instruction::BindThisFromSuperCall { result } => {
-                if !self.try_build_bind_this_defining_fields(result)? {
-                    if let Some(flow) = self.try_build_bind_this_initializing_instance_elements(instruction, result)? {
-                        return Ok(Some(flow));
-                    }
-                    if !self.try_build_bind_this_from_super_call(result)? {
-                        return Ok(None);
-                    }
+            Instruction::BindThisFromSuperCall { result, .. } => {
+                if !self.try_build_bind_this_from_super_call(result)? {
+                    return Ok(None);
                 }
             }
             Instruction::SuperCall { .. } | Instruction::SuperCallWithForwardedArguments { .. } => {
@@ -1939,7 +1917,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(None);
                 }
             }
-            Instruction::GetImport { dst, import_index, .. } => {
+            Instruction::GetImport { dst, import_index } => {
                 if !self.try_build_get_import(dst, import_index)? {
                     return Ok(None);
                 }
@@ -1987,6 +1965,25 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(Some(Flow::Continue));
                 }
                 if !self.try_build_put_by_id(base, src, cache)? && !self.try_build_add_named(base, src, cache)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::AddPrivateMethods { object } => {
+                if !self.try_build_add_private_methods(object)? {
+                    return Ok(None);
+                }
+            }
+            Instruction::CallFieldInitializer { dst, object, index } => {
+                return self.try_inline_field_initializer(dst, object, index);
+            }
+            Instruction::DefineField {
+                object,
+                index,
+                value,
+                cache,
+                ..
+            } => {
+                if !self.try_build_define_field(object, index, value, cache)? {
                     return Ok(None);
                 }
             }

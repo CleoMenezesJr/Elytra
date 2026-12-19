@@ -9,6 +9,7 @@
 #include <AK/Debug.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <AK/LexicalPath.h>
 #include <AK/Math.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
@@ -66,6 +67,7 @@
 #include <LibWebView/ExtensionCookies.h>
 #include <LibWebView/ExtensionDownloads.h>
 #include <LibWebView/ExtensionIdentity.h>
+#include <LibWebView/ExtensionNativeApplication.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -114,6 +116,7 @@
 #include <LibWebView/WebUI/ExtensionsUI.h>
 #include <LibWebView/WebUI/SettingsUI.h>
 #include <LibWebView/WebUI/SupportUI.h>
+#include <LibWebView/WebWorkerClient.h>
 #include <LibWebView/WorkerAgentManager.h>
 
 #if !defined(AK_OS_WINDOWS)
@@ -163,6 +166,11 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
     virtual void appearance_changed() override
     {
         Application::the().appearance_changed({});
+    }
+
+    virtual void new_tab_page_url_changed() override
+    {
+        Application::the().extension_settings_may_have_changed();
     }
 
     virtual void tab_settings_changed() override
@@ -281,6 +289,7 @@ Application::Application(Optional<ByteString> ladybird_binary_path)
     for (auto type : helper_types)
         keep_executable(process_name_from_type(type));
     keep_executable("ladybird-probe"sv);
+    keep_executable("ladybird-symbolizer"sv);
 #endif
 }
 
@@ -356,6 +365,7 @@ Application::~Application()
     if (m_extension_registry)
         m_extension_registry->unload_all_for_exit();
     m_extension_registry = nullptr;
+    ExtensionNativeApplication::end_all_for_exit();
 
     m_spare_web_content_process = nullptr;
 
@@ -456,6 +466,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     bool disable_http_disk_cache = false;
     bool disable_content_blocker = false;
     bool disable_sandbox = false;
+    bool disable_zygote = false;
     bool force_video_decoder_server = false;
     Vector<ByteString> content_blocker_list_paths;
     Optional<StringView> resource_substitution_map_path;
@@ -574,6 +585,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     args_parser.add_option(web_content_memory_limit_in_mebibytes, "How much memory a WebContent process may use before it is ended, 0 for no limit", "web-content-memory-limit", 0, "MiB");
     args_parser.add_option(disable_content_blocker, "Disable content blocker", "disable-content-blocker");
     args_parser.add_option(disable_sandbox, "Disable helper process sandboxing", "disable-sandbox");
+    args_parser.add_option(disable_zygote, "Start every renderer from its executable, and none as a copy of the zygote", "disable-zygote");
     args_parser.add_option(force_video_decoder_server, "Also decode video that has no hardware decoder in the VideoDecoderServer", "force-video-decoder-server");
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
@@ -735,6 +747,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         .devtools_port = devtools_port,
         .enable_content_blocker = disable_content_blocker ? EnableContentBlocker::No : EnableContentBlocker::Yes,
         .disable_sandbox = disable_sandbox ? DisableSandbox::Yes : DisableSandbox::No,
+        .disable_zygote = disable_zygote ? DisableZygote::Yes : DisableZygote::No,
         .force_video_decoder_server = force_video_decoder_server ? ForceVideoDecoderServer::Yes : ForceVideoDecoderServer::No,
     };
 
@@ -927,6 +940,7 @@ void Application::initialize_extensions(ProfileOwnership ownership)
     auto ui_locale = m_settings->languages().is_empty() ? "en-US"_string : m_settings->languages().first();
     auto uuids_path = LexicalPath::join(profile().paths().data, "Extensions"sv, "ExtensionUUIDs.json"sv).string();
     m_extension_registry = make<ExtensionRegistry>(move(uuids_path), ui_locale);
+    m_extension_registry->reserve_browser_shortcuts(browser_shortcuts());
     m_extension_registry->set_allow_unsigned(settings().config_variable_as_bool(ConfigVariableID::AllowUnsignedExtensions));
 
     // NB: An installed extension never stops the browser from starting. One that cannot load is skipped. The ones that
@@ -1064,6 +1078,58 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     return {};
 }
 
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests#manifest_location
+// The directories in which Firefox looks for the manifests of native messaging hosts.
+//
+// Ladybird looks in these after its own directory. It runs the extensions of Firefox, and an application that works
+// with one of them has a manifest here once the user has set it up for Firefox, with the IDs of the same extensions.
+// Few applications know of Ladybird's directory, and with these theirs work in Ladybird without another step.
+static Vector<ByteString> firefox_native_messaging_host_directories()
+{
+    Vector<ByteString> directories;
+#if defined(AK_OS_MACOS)
+    directories.append(ByteString::formatted("{}/Library/Application Support/Mozilla/NativeMessagingHosts", Core::StandardPaths::home_directory()));
+    directories.append("/Library/Application Support/Mozilla/NativeMessagingHosts"sv);
+#elif defined(AK_OS_WINDOWS)
+    // FIXME: Find the manifests that the registry names, under Software\Mozilla\NativeMessagingHosts.
+#else
+    directories.append(ByteString::formatted("{}/mozilla/native-messaging-hosts", Core::StandardPaths::config_directory()));
+    directories.append(ByteString::formatted("{}/.mozilla/native-messaging-hosts", Core::StandardPaths::home_directory()));
+    directories.append("/usr/lib/mozilla/native-messaging-hosts"sv);
+    directories.append("/usr/lib64/mozilla/native-messaging-hosts"sv);
+#endif
+    return directories;
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests#native_messaging_manifests
+// The directories with the manifests of native messaging hosts, in the order in which a host is looked for. The
+// manifest of a host is the file with the name of the host and ".json", and a host is that of the first directory
+// whose manifest allows the extension.
+//
+// The first is Ladybird's own directory, which is where an application that supports Ladybird puts its manifest:
+//
+//     macOS    ~/Library/Application Support/Ladybird/NativeMessagingHosts
+//     Windows  %APPDATA%\Ladybird\NativeMessagingHosts
+//     others   $XDG_CONFIG_HOME/Ladybird/NativeMessagingHosts, where $XDG_CONFIG_HOME is ~/.config if not set
+//
+// The manifest is one for Firefox, whose extensions Ladybird runs: "allowed_extensions" has the IDs of the extensions
+// that may start the host. Having a directory of its own lets an application support Ladybird apart from Firefox, and
+// lets the user choose a host for Ladybird alone, as what is here goes before what Firefox has.
+Vector<ByteString> Application::native_messaging_host_directories() const
+{
+    // FIXME: In a Flatpak, the sandbox keeps the browser from finding and starting applications outside of it.
+
+#if defined(AK_OS_MACOS)
+    auto root = Core::StandardPaths::user_data_directory();
+#else
+    auto root = Core::StandardPaths::config_directory();
+#endif
+    Vector<ByteString> directories;
+    directories.append(LexicalPath::join(root, "Ladybird"sv, "NativeMessagingHosts"sv).string());
+    directories.extend(firefox_native_messaging_host_directories());
+    return directories;
+}
+
 ErrorOr<void, String> Application::reload_extension(StringView id)
 {
     TRY(unload_extension(id));
@@ -1119,6 +1185,7 @@ void Application::did_load_extension(NonnullRefPtr<Extension> const& extension)
 {
     // NB: An extension that loads again sets the URL anew, if it sets one.
     m_uninstall_urls_of_removed_extensions.remove(extension->id());
+    extension_settings_may_have_changed();
     ExtensionTabs::extension_did_load(*extension);
     ExtensionWebNavigation::extension_did_load(*extension);
     if (extension->background_page_url().has_value()) {
@@ -1309,6 +1376,8 @@ bool Application::extension_permissions_did_change(Extension& extension, String 
     });
     if (!extension.has_api_permission("identity"sv))
         ExtensionIdentity::cancel_for_extension(extension.uuid());
+    if (!extension.has_api_permission("nativeMessaging"sv))
+        ExtensionPorts::close_native_ports(extension.uuid(), "The extension no longer has the nativeMessaging permission"sv);
     ExtensionWebRequests::extension_permissions_did_change(extension);
     if (had_side_panel_permission != extension.has_side_panel_permission()) {
         if (!extension.has_sidebar())
@@ -1987,6 +2056,61 @@ void Application::did_disconnect_request_server_client(int client_id)
 {
     m_request_server_client_sessions.remove(client_id);
     m_unrestricted_request_server_clients.remove(client_id);
+
+    if (auto prompts = m_prompts_for_credentials.take(client_id); prompts.has_value()) {
+        for (auto const& [prompt_id, prompt] : *prompts) {
+            if (auto* view = prompt.view.ptr(); view && prompt.authentication_request.has_value())
+                view->cancel_authentication_request(*prompt.authentication_request);
+        }
+    }
+}
+
+void Application::prompt_for_credentials(int client_id, u64 prompt_id, ViewImplementation& view, NonnullRefPtr<BrowsingSession> session, Utf16String top_level_site, URL::URL url, ByteString realm, Function<void(Optional<u64> entry_id)> on_complete)
+{
+    if (!view.on_request_authentication) {
+        on_complete({});
+        return;
+    }
+
+    // The view may run the steps before it returns.
+    m_prompts_for_credentials.ensure(client_id).set(prompt_id, { view.make_weak_ptr(), {} });
+    auto authentication_request = view.request_authentication(url, ViewImplementation::NavigatesTopLevelTraversable::No, [client_id, prompt_id, weak_view = view.make_weak_ptr(), session, top_level_site, url, realm, on_complete = move(on_complete)](auto result) mutable {
+        auto& application = the();
+        if (auto prompts = application.m_prompts_for_credentials.get(client_id); prompts.has_value())
+            prompts->remove(prompt_id);
+
+        result.visit(
+            [&](Empty) { on_complete({}); },
+            [&](AuthenticationStore::Credentials& credentials) {
+                on_complete(session->authentication_store.set_credentials(top_level_site, url, realm, move(credentials)));
+            },
+            [&](ViewImplementation::CredentialsOfAnotherRequest) {
+                // The credentials may be for another realm.
+                if (auto entry = session->authentication_store.entry_for_realm(top_level_site, url, realm); entry.has_value())
+                    on_complete(entry);
+                else if (auto* view = weak_view.ptr())
+                    application.prompt_for_credentials(client_id, prompt_id, *view, session, move(top_level_site), move(url), move(realm), move(on_complete));
+                else
+                    on_complete({});
+            });
+    });
+
+    if (auto prompts = m_prompts_for_credentials.get(client_id); prompts.has_value()) {
+        if (auto prompt = prompts->get(prompt_id); prompt.has_value())
+            prompt->authentication_request = authentication_request;
+    }
+}
+
+void Application::close_prompt_for_credentials(int client_id, u64 prompt_id)
+{
+    auto prompts = m_prompts_for_credentials.get(client_id);
+    if (!prompts.has_value())
+        return;
+    auto prompt = prompts->take(prompt_id);
+    if (!prompt.has_value())
+        return;
+    if (auto* view = prompt->view.ptr(); view && prompt->authentication_request.has_value())
+        view->cancel_authentication_request(*prompt->authentication_request);
 }
 
 bool Application::request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const& context) const
@@ -2225,18 +2349,19 @@ bool Application::connect_video_presentation_to_compositor(WebContentClient& web
     return true;
 }
 
-ErrorOr<IPC::TransportHandle> Application::connect_new_compositor_canvas_client()
+void Application::connect_worker_to_compositor(WebWorkerClient& worker)
 {
-    if (!m_compositor_client)
-        return Error::from_string_literal("Compositor process is not available");
+    if (can_send_compositor_process_ipc(m_compositor_client)) {
+        auto response = m_compositor_client->try_connect_web_content();
+        if (!response.is_error()) {
+            worker.async_compositor_connection_ready(response.release_value().take_handle(), m_compositor_generation);
+            return;
+        }
+    }
 
-    // The Compositor treats every renderer-side connection uniformly; canvas-only
-    // clients (workers) simply never register navigable contexts, so the
-    // returned connection id is not needed.
-    auto response_or_error = m_compositor_client->try_connect_web_content();
-    if (response_or_error.is_error())
-        return Error::from_string_literal("Compositor process disconnected while connecting a canvas client");
-    return response_or_error.release_value().take_handle();
+    m_workers_awaiting_compositor.remove_all_matching([](auto const& pending) { return !pending || !pending->is_open(); });
+    if (!any_of(m_workers_awaiting_compositor, [&](auto const& pending) { return pending.ptr() == &worker; }))
+        m_workers_awaiting_compositor.append(worker.make_weak_ptr<WebWorkerClient>());
 }
 
 void Application::register_compositor_context(WebContentClient& web_content_client, Web::CompositorContextId context_id, Optional<Web::PageId> page_id)
@@ -3014,8 +3139,14 @@ Application::CompositorLaunch Application::prepare_platform_features()
     if (m_system_probe->has_finished())
         return CompositorLaunch::Now;
 
-    // The Compositor starts from the facts the last probe reported, unless it would not use them. Without them, it
-    // waits for this probe, which reports soon enough not to be worth starting the Compositor twice.
+    m_platform_features_startup_timer = Core::Timer::create_single_shot(SystemProbeClient::startup_deadline, [this] {
+        if (m_system_probe->read_available_output() == SystemProbeClient::ReadResult::Pending)
+            run_platform_feature_callbacks();
+    });
+    m_platform_features_startup_timer->start();
+
+    // The Compositor starts from cached facts. If it needs facts and has none, it waits for the probe to report
+    // or for the startup deadline, whichever comes first.
     auto launch = CompositorLaunch::Now;
     if (cached_facts.has_value())
         m_system_facts = cached_facts.release_value();
@@ -3028,6 +3159,9 @@ Application::CompositorLaunch Application::prepare_platform_features()
 
 void Application::system_facts_arrived(SystemFacts const& facts)
 {
+    if (m_platform_features_startup_timer)
+        m_platform_features_startup_timer->stop();
+
     if (facts.probe_failure.has_value()) {
         warnln("The system probe failed: {}", *facts.probe_failure);
         // The next launch waits for its probe rather than trusting facts that this one could not confirm.
@@ -3054,6 +3188,12 @@ void Application::system_facts_arrived(SystemFacts const& facts)
         m_compositor_client->shutdown();
     }
 
+    run_platform_feature_callbacks();
+}
+
+void Application::run_platform_feature_callbacks()
+{
+    m_platform_features_startup_timer = nullptr;
     auto callbacks = move(m_callbacks_awaiting_current_platform_features);
     for (auto& callback : callbacks)
         callback();
@@ -3130,7 +3270,7 @@ ByteString Application::describe_platform_features_for_report(Optional<FeaturePr
 
 void Application::when_platform_features_are_current(Function<void()> callback)
 {
-    if (m_system_probe && !m_system_probe->has_finished()) {
+    if (m_platform_features_startup_timer) {
         m_callbacks_awaiting_current_platform_features.append(move(callback));
         return;
     }
@@ -3145,6 +3285,7 @@ PlatformFeatures::ProcessFeatures Application::platform_features_for(FeatureProc
 ErrorOr<void> Application::launch_compositor_process()
 {
     VERIFY(!m_compositor_client);
+    m_compositor_launch_time = MonotonicTime::now();
     auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor);
     m_compositor_launched_features = features.to_byte_string();
     auto gpu_painting_enabled = features.is_enabled(PlatformFeatures::Feature::GpuPainting);
@@ -3291,9 +3432,14 @@ void Application::recover_compositor_process()
 
     bool counts_as_crash = !exchange(m_compositor_relaunch_is_planned, false);
 
-    // A Compositor started from cached facts may have died of what changed since they were cached, so it is held until
-    // the probe reports. It only counts as a crash if the probe leaves it with the same features.
-    if (counts_as_crash && m_system_probe && !m_system_probe->has_finished()) {
+    // A Compositor that ran for a while before it crashed starts the count over, so that only crashes in quick
+    // succession add up to the restart limit.
+    if (counts_as_crash && MonotonicTime::now() - m_compositor_launch_time >= m_compositor_stable_uptime)
+        m_compositor_restart_count = 0;
+
+    // A Compositor started from cached facts may have died because the system changed. Wait for the probe or the
+    // startup deadline, and only count a crash if the features are the same.
+    if (counts_as_crash && m_platform_features_startup_timer) {
         when_platform_features_are_current([this] {
             auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string();
             relaunch_compositor_process(features == m_compositor_launched_features);
@@ -3390,6 +3536,12 @@ void Application::bring_up_compositor_process()
         client->replay_compositor_view_state_after_reconnect({});
     for (auto& client : clients)
         client->notify_compositor_process_reconnected({});
+
+    auto workers = move(m_workers_awaiting_compositor);
+    for (auto& weak_worker : workers) {
+        if (auto worker = weak_worker.strong_ref(); worker && worker->is_open())
+            connect_worker_to_compositor(*worker);
+    }
     WorkerAgentManager::the().notify_compositor_process_reconnected(m_compositor_generation);
 }
 
@@ -3465,6 +3617,12 @@ static void use_cookies_as_extension_with_host_permission(int client_id, URL::UR
     same_site_context.status = HTTP::Cookie::SameSiteStatus::CrossSite;
 }
 
+// Authentication entries are for a top-level site, like the cookies of a partition.
+static Optional<Utf16String> authentication_partition(Optional<HTTP::Cookie::PartitionContext> const& partition_context)
+{
+    return partition_context.map([](auto const& context) { return context.top_level_site; });
+}
+
 void Application::configure_request_server_control_client(Requests::RequestControlClient& control_client)
 {
     // NB: Each RequestServer counts the IDs of its webRequest decisions from its own start.
@@ -3513,6 +3671,67 @@ void Application::configure_request_server_control_client(Requests::RequestContr
                 url, elapsed_ms, cookie.bytes().size());
         }
         return cookie;
+    };
+
+    control_client.on_retrieve_authorization = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, Optional<u64> entry_id) -> Optional<Requests::RequestControlClient::Authorization> {
+        auto session = the().session_for_request_server_client(client_id);
+        auto top_level_site = authentication_partition(partition_context);
+        if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
+            return {};
+        auto authorization = entry_id.has_value()
+            ? session->authentication_store.authorization_for_entry(*top_level_site, url, *entry_id)
+            : session->authentication_store.authorization_for_url(*top_level_site, url);
+        return authorization.map([](auto& authorization) { return Requests::RequestControlClient::Authorization { move(authorization.value), authorization.entry }; });
+    };
+
+    control_client.on_reject_authentication_entry = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, u64 entry_id) {
+        auto session = the().session_for_request_server_client(client_id);
+        auto top_level_site = authentication_partition(partition_context);
+        if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
+            return;
+        session->authentication_store.remove_rejected_entry(*top_level_site, url, realm, entry_id);
+    };
+
+    control_client.on_look_up_authentication_entry = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) -> Optional<u64> {
+        auto session = the().session_for_request_server_client(client_id);
+        auto top_level_site = authentication_partition(partition_context);
+        if (!session || !top_level_site.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
+            return {};
+        return session->authentication_store.entry_for_realm(*top_level_site, url, realm);
+    };
+
+    control_client.on_prompt_for_credentials = [](int client_id, u64 prompt_id, u64 page_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_complete) {
+        auto session = the().session_for_request_server_client(client_id);
+        if (!session || !partition_context.has_value() || !the().request_server_client_may_use_cookies_in(client_id, partition_context)) {
+            on_complete({});
+            return;
+        }
+
+        ViewImplementation* view = nullptr;
+        WebContentClient::for_each_client([&](WebContentClient& client) {
+            if (!client.request_server_site_bindings().has_client(client_id))
+                return IterationDecision::Continue;
+            if (auto* page = client.page(Web::PageId { page_id }))
+                view = page->view_if_exists();
+            return IterationDecision::Break;
+        });
+        if (!view) {
+            on_complete({});
+            return;
+        }
+        the().prompt_for_credentials(client_id, prompt_id, *view, session.release_nonnull(), partition_context->top_level_site, url, realm, move(on_complete));
+    };
+
+    control_client.on_close_prompt_for_credentials = [](int client_id, u64 prompt_id) {
+        the().close_prompt_for_credentials(client_id, prompt_id);
+    };
+
+    control_client.on_store_url_credentials = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, ByteString const& realm) {
+        auto session = the().session_for_request_server_client(client_id);
+        auto top_level_site = authentication_partition(partition_context);
+        if (!session || !top_level_site.has_value() || !url.includes_credentials() || !the().request_server_client_may_use_cookies_in(client_id, partition_context))
+            return;
+        session->authentication_store.set_credentials(*top_level_site, url, realm, AuthenticationStore::credentials_of(url));
     };
 
     control_client.on_web_request_will_start = [request_server_id](int client_id, Optional<u64> page_id, u64 web_request_id, u64 web_request_chain_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Optional<Vector<ByteString>> request_body_form_data, Optional<ByteBuffer> request_body_bytes, u64 request_body_size, Optional<ByteString> request_body_error, Requests::RequestControlClient::DecideWebRequest decide) {
@@ -4007,6 +4226,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
         m_default_session->cookie_jar->expire_cookies_accessed_since(options.since);
         m_default_session->storage_jar->remove_items_accessed_since(options.since);
         m_default_session->hsts_store->remove_policies_observed_since(options.since);
+        m_default_session->authentication_store.remove_entries_created_since(options.since);
         if (auto& store = m_default_session->file_system_store)
             store->remove_storage_keys_modified_since(options.since);
         IndexedDBRegistry::the().clear_site_data_since(*m_default_session, options.since);
@@ -4016,6 +4236,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
             private_session->cookie_jar->expire_cookies_accessed_since(options.since);
             private_session->storage_jar->remove_items_accessed_since(options.since);
             private_session->hsts_store->remove_policies_observed_since(options.since);
+            private_session->authentication_store.remove_entries_created_since(options.since);
             if (auto& store = private_session->file_system_store)
                 store->remove_storage_keys_modified_since(options.since);
             IndexedDBRegistry::the().clear_site_data_since(*private_session, options.since);
@@ -4312,7 +4533,9 @@ void Application::update_ui_process_loader_config()
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/types/BrowserSetting/onChange
 void Application::extension_settings_may_have_changed()
 {
-    auto changed = m_extension_registry->take_changed_settings();
+    if (!m_extension_registry)
+        return;
+    auto changed = m_extension_registry->take_changed_settings(settings().new_tab_page_url());
     if (changed.is_empty())
         return;
     if (auto enabled = ExtensionRegistry::network_prediction_enabled(); enabled != m_network_prediction_enabled) {
@@ -5488,8 +5711,8 @@ void Application::listen_for_network_events(DevTools::TabDescription const& desc
         on_response_body(request_id, move(data));
     };
 
-    view->on_network_request_finished = [on_request_finished = move(on_request_finished)](u64 request_id, u64 body_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> const& network_error) {
-        on_request_finished({ request_id, body_size, timing_info, network_error });
+    view->on_network_request_finished = [on_request_finished = move(on_request_finished)](u64 request_id, u64 body_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> const&) {
+        on_request_finished({ request_id, body_size, timing_info });
     };
 }
 

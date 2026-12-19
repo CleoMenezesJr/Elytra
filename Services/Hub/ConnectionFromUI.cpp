@@ -22,6 +22,7 @@
 #include <LibWebView/ExtensionMenus.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/PageHost.h>
@@ -363,6 +364,13 @@ void ConnectionFromUI::set_extension_pinned(String extension_id, bool pinned)
 void ConnectionFromUI::extension_sidebar_opened(u64 view_id)
 {
     Application::the().extension_sidebar_opened(view_id);
+}
+
+void ConnectionFromUI::extension_command_activated(u64 view_id, String shortcut)
+{
+    auto* view = find_view(view_id);
+    if (view && view->is_tab())
+        WebView::ExtensionActions::dispatch_command(*view, shortcut);
 }
 
 void ConnectionFromUI::extension_action_clicked(u64 owner_view_id, String extension_id, bool sidebar)
@@ -1208,10 +1216,12 @@ View* ConnectionFromUI::find_view_accepting_input(u64 view_id)
     return view;
 }
 
-void ConnectionFromUI::view_load(u64 view_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_behavior)
+void ConnectionFromUI::view_load(u64 view_id, Optional<URL::URL> url, Web::Bindings::NavigationHistoryBehavior history_behavior)
 {
     if (auto* view = find_view(view_id)) {
-        view->load_from_browser_ui(url, history_behavior);
+        if (!url.has_value())
+            url = Application::extension_registry().new_tab_page_url(view->is_private(), Application::settings().new_tab_page_url());
+        view->load_from_browser_ui(*url, history_behavior);
         view->push_state_to_ui();
     }
 }
@@ -1651,10 +1661,10 @@ void ConnectionFromUI::view_request_accessibility_tree(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value)
+void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action, WebView::AccessibilityActionValue value)
 {
     if (auto* view = find_view_accepting_input(view_id)) {
-        view->perform_accessibility_action(node_id, action, value);
+        view->perform_accessibility_action(node_id, move(action), move(value));
         view->push_state_to_ui();
     }
 }
@@ -1721,6 +1731,18 @@ void ConnectionFromUI::view_prompt_closed(u64 view_id, Optional<Utf16String> res
         view->prompt_closed(response);
         view->push_state_to_ui();
     }
+}
+
+void ConnectionFromUI::view_authentication_closed(u64 view_id, u64 request_id, Optional<Utf16String> username, Utf16String password)
+{
+    auto* view = find_view(view_id);
+    if (!view)
+        return;
+    if (username.has_value())
+        view->authentication_closed(request_id, WebView::AuthenticationStore::Credentials { username->to_byte_string(), password.to_byte_string() });
+    else
+        view->authentication_closed(request_id, {});
+    view->push_state_to_ui();
 }
 
 void ConnectionFromUI::view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state)

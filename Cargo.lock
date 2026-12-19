@@ -1971,6 +1971,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "libfetch_rust"
+version = "0.1.0"
+dependencies = [
+ "adblock",
+ "ak",
+ "base64",
+ "cbindgen",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libcrypto_rust",
+ "libhttp_rust",
+ "liburl_rust",
+ "rustc-demangle",
+ "serde_json",
+]
+
+[[package]]
 name = "libgc_api"
 version = "0.1.0"
 dependencies = [
@@ -2346,6 +2363,7 @@ dependencies = [
  "libcompress_rust",
  "libcore_rust",
  "libcrypto_rust",
+ "libfetch_rust",
  "libgc_api",
  "libgfx_rust",
  "libhttp_rust",
@@ -2366,18 +2384,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libweb_content_blocker_rust"
-version = "0.1.0"
-dependencies = [
- "adblock",
- "ak",
- "ladybird_allocator",
- "ladybird_build_support",
- "rustc-demangle",
- "serde_json",
-]
-
-[[package]]
 name = "libweb_html_tokenizer"
 version = "0.1.0"
 dependencies = [
@@ -2393,6 +2399,7 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "foldhash 0.2.0",
+ "getrandom 0.4.2",
  "hashbrown 0.17.1",
  "indexmap",
  "ladybird_allocator",
@@ -2407,6 +2414,8 @@ dependencies = [
  "libjs_abi",
  "libmedia_rust",
  "libmediaclient_rust",
+ "libregex_compiler",
+ "libregex_rust",
  "libtextcodec_rust",
  "liburl_rust",
  "libweb_html_tokenizer",
@@ -4044,6 +4053,14 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "ua_stylesheet_compiler"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libweb_rust",
+]
 
 [[package]]
 name = "ucd-parse"

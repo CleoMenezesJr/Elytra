@@ -313,6 +313,8 @@
     const settingChangeEvents = new MapConstructor();
     // The functions that only throw that a permission is missing, which a permission change replaces.
     const missingPermissionFunctions = new WeakSetConstructor();
+    const onCommand = makeEvent();
+    const onCommandChanged = makeEvent();
     const onActionClicked = makeEvent();
     const onPanelOpened = makeEvent();
     const onPanelClosed = makeEvent();
@@ -923,6 +925,16 @@
         return length;
     }
 
+    function checkPortMessageLength(messageJSON) {
+        // NB: A message that the Hub would refuse is refused here, as nothing tells the sender otherwise.
+        // OPTIMIZATION: Only a message that may be too long is measured.
+        if (
+            messageJSON.length * 3 > maxPortMessageUTF8Length &&
+            utf8LengthOfJSON(messageJSON) > maxPortMessageUTF8Length
+        )
+            throw new ErrorConstructor("The message is too long");
+    }
+
     // Sends a request whose arguments are JSON already, and whose answer nothing waits for.
     function requestWithoutAnswer(functionName, argumentsJSON) {
         call(PromisePrototypeThen, requestWithJSON("runtime", functionName, argumentsJSON), undefined, () => {});
@@ -949,13 +961,7 @@
                 const messageJSON = state.isNative ? serialize(message) : serializeMessage(message);
                 // NB: Serializing the message runs code of the extension, which may have disconnected the port.
                 if (!state.isOpen) throw new ErrorConstructor("Attempt to postMessage on disconnected port");
-                // NB: A message that the Hub would refuse is refused here, as nothing tells the sender otherwise.
-                // OPTIMIZATION: Only a message that may be too long is measured.
-                if (
-                    messageJSON.length * 3 > maxPortMessageUTF8Length &&
-                    utf8LengthOfJSON(messageJSON) > maxPortMessageUTF8Length
-                )
-                    throw new ErrorConstructor("The message is too long");
+                checkPortMessageLength(messageJSON);
                 if (state.id === null) {
                     const count = call(MapPrototypeGetSize, state.queuedMessages);
                     if (count >= maxMessagesBeforePortOpens)
@@ -1011,8 +1017,8 @@
 
     // https://developer.chrome.com/docs/extensions/reference/api/runtime#method-connectNative
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/connectNative
-    // The Hub never finds the native application, so the port closes once it answers, with the error that each
-    // namespace gives.
+    // The Hub starts the native application and gives the port its ID. If it cannot, the port closes with the error
+    // that each namespace gives.
     // INTEROP: The browser namespace refuses a name that is not words between dots at once, and names the application in
     //          its error.
     function isWordsBetweenDots(name) {
@@ -1046,8 +1052,12 @@
             );
     }
 
-    function nativeApplicationError(name, error, isChrome) {
-        return isChrome ? errorMessage(error) : `No such native application ${name}`;
+    // https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging#native-messaging-debugging
+    const nativeApplicationExitError = "Native host has exited.";
+
+    // The error of an application that is not there, or that the extension may not start.
+    function noNativeApplicationError(name, isChrome) {
+        return isChrome ? "Specified native messaging host not found." : `No such native application ${name}`;
     }
 
     function connectNative(name, isChrome) {
@@ -1055,19 +1065,76 @@
         const state = makePort(name, undefined);
         state.setsLastError = isChrome;
         state.isNative = true;
-        call(PromisePrototypeThen, request("runtime", "connectNative", [name]), undefined, error =>
-            didClosePort(state, nativeApplicationError(name, error, isChrome))
+        // INTEROP: A port of the chrome namespace has an error once its native application exits, and one of the browser
+        //          namespace has none.
+        if (isChrome) state.exitError = nativeApplicationExitError;
+        call(
+            PromisePrototypeThen,
+            request("runtime", "connectNative", [name]),
+            id => {
+                if (id === null) didClosePort(state, noNativeApplicationError(name, isChrome));
+                else didOpenPort(state, id);
+            },
+            error => didClosePort(state, errorMessage(error))
         );
         return state.port;
     }
 
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/sendNativeMessage
+    // Starts the native application for the message alone, over a port that the extension never sees, and resolves
+    // with the first message that the application sends back.
     function sendNativeMessage(args, isChrome) {
         const name = args[0];
         checkNativeApplicationName(name, "sendNativeMessage", isChrome);
-        // NB: The message is serialized as for an application, which may throw, but no application gets it.
-        serialize(args[1]);
-        return call(PromisePrototypeThen, request("runtime", "sendNativeMessage", [name]), undefined, error => {
-            throw new ErrorConstructor(nativeApplicationError(name, error, isChrome));
+        const messageJSON = serialize(args[1]);
+        checkPortMessageLength(messageJSON);
+        const state = makePort(name, undefined);
+        state.isNative = true;
+        return new PromiseConstructor((resolve, reject) => {
+            // An application may send a message before it has the one of the call, which the Hub may yet refuse.
+            let isPosted = false;
+            let hasResponse = false;
+            let response;
+            const resolveOncePostedAndAnswered = () => {
+                if (!isPosted || !hasResponse) return;
+                resolve(response);
+                state.port.disconnect();
+            };
+            state.onMessage.event.addListener(message => {
+                if (hasResponse) return;
+                hasResponse = true;
+                response = message;
+                resolveOncePostedAndAnswered();
+            });
+            state.onDisconnect.event.addListener(port =>
+                reject(new ErrorConstructor(port.error === null ? nativeApplicationExitError : port.error.message))
+            );
+            call(
+                PromisePrototypeThen,
+                request("runtime", "connectNative", [name]),
+                id => {
+                    if (id === null) {
+                        reject(new ErrorConstructor(noNativeApplicationError(name, isChrome)));
+                        return;
+                    }
+                    didOpenPort(state, id);
+                    // The Hub refuses some JSON that a page makes, and an application answers no message that it does
+                    // not get.
+                    call(
+                        PromisePrototypeThen,
+                        requestWithJSON("runtime", "postPortMessage", `[${id},${messageJSON}]`),
+                        () => {
+                            isPosted = true;
+                            resolveOncePostedAndAnswered();
+                        },
+                        error => {
+                            reject(new ErrorConstructor(errorMessage(error)));
+                            state.port.disconnect();
+                        }
+                    );
+                },
+                error => reject(new ErrorConstructor(errorMessage(error)))
+            );
         });
     }
 
@@ -1463,7 +1530,8 @@
             const state = call(MapPrototypeGet, ports, portAndError[0]);
             if (state === undefined) return;
             call(MapPrototypeDelete, ports, portAndError[0]);
-            didClosePort(state, portAndError[1]);
+            const hasExitError = portAndError[1] === null && state.exitError !== undefined;
+            didClosePort(state, hasExitError ? state.exitError : portAndError[1]);
             return;
         }
         if (text === "runtime.onInstalled") {
@@ -1472,6 +1540,14 @@
         }
         if (text === "runtime.onStartup") {
             dispatchEvent(onStartup, []);
+            return;
+        }
+        if (text === "commands.onCommand") {
+            dispatchClick(id, onCommand, JSONParse(json));
+            return;
+        }
+        if (text === "commands.onChanged") {
+            dispatchEvent(onCommandChanged, JSONParse(json));
             return;
         }
         if (bootstrap.action !== null && text === `${bootstrap.action}.onClicked`) {
@@ -2427,27 +2503,14 @@
         }
 
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/commands
-        // NB: A stub. The commands of the manifest have no shortcuts, so none is ever run, and none can be given one.
         if (manifest.commands !== null && typeof manifest.commands === "object") {
-            const commands = ObjectEntries(manifest.commands);
+            const command = hubFunctions("commands");
             api.commands = {
-                getAll: stubFunction(takesCallbacks, () => {
-                    const result = [];
-                    for (let i = 0; i < commands.length; ++i) {
-                        const command = commands[i][1];
-                        const description = command !== null && typeof command === "object" ? command.description : "";
-                        result[i] = {
-                            name: commands[i][0],
-                            description: localizedManifestString(description),
-                            shortcut: "",
-                        };
-                    }
-                    return result;
-                }),
-                update: notSupported(isChrome, "commands.update"),
-                reset: stubFunction(isChrome, nothing),
-                onCommand: makeEvent().event,
-                onChanged: makeEvent().event,
+                getAll: command("getAll", () => []),
+                update: command("update", firstArgument, nothing, isChrome),
+                reset: command("reset", firstArgument, nothing, isChrome),
+                onCommand: onCommand.event,
+                onChanged: onCommandChanged.event,
             };
         }
 
@@ -2689,7 +2752,7 @@
             if (bootstrap.nativeMessaging === true) {
                 runtime.connectNative = name => connectNative(name, isChrome);
                 runtime.sendNativeMessage = promiseFunction(takesCallbacks, args => sendNativeMessage(args, isChrome));
-                // NB: This never fires, as no native application runs to connect.
+                // NB: This never fires, as only an extension starts a native application.
                 runtime.onConnectNative = makeEvent().event;
             }
         }
@@ -2870,11 +2933,12 @@
             // NB: The Hub checks the activation too, as it knows of the input that it delivered.
             request: promiseFunction(takesCallbacks, args => {
                 const permissions = permissionArguments("request", args);
-                if (userActivation === undefined || !call(userActivationIsActive, userActivation)) {
+                if (!handlingClick && (userActivation === undefined || !call(userActivationIsActive, userActivation))) {
                     return new PromiseConstructor(() => {
                         throw new ErrorConstructor("permissions.request may only be called from a user input handler");
                     });
                 }
+                handlingClick = false;
                 return request("permissions", "request", permissions);
             }),
             remove: permissionsFunction("remove", args => permissionArguments("remove", args)),

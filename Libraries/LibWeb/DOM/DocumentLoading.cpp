@@ -22,7 +22,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/ElementFactory.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Response.h>
@@ -61,7 +60,6 @@ void web_dom_load_text_document(DOM::Document&, HTML::NavigationParams const&, F
 void web_dom_document_finish_loading_xml_error_document(DOM::Document&);
 
 // Called by Bindings/Rust/src/dom/document_loading.rs.
-bool web_dom_document_navigation_parser_was_aborted(DOM::Document const&);
 void web_dom_document_set_deferred_parser_start(DOM::Document&, GC::Cell&, void (*steps)(GC::Cell*));
 void web_dom_document_set_parser_cannot_change_the_mode(DOM::Document&, bool);
 void web_dom_document_support_light_and_dark_color_schemes(DOM::Document&);
@@ -76,7 +74,7 @@ static void add_pdf_viewer_ready_listener(DOM::Document& document, GC::Ref<Fetch
         auto& settings_object = document.relevant_settings_object();
         document.dispatch_event(*DOM::create_custom_event(HighResolutionTime::current_high_resolution_time(settings_object), "ladybirdpdf"_utf16_fly_string, settings_object, *js_response));
     }));
-    document.add_event_listener("ladybirdviewerready"_utf16_fly_string, DOM::IDLEventListener::create(*callback), {});
+    document.add_event_listener("ladybirdviewerready"_utf16_fly_string, *callback, {});
 }
 
 StringView determine_xml_encoding(ReadonlyBytes data)
@@ -106,11 +104,6 @@ void web_dom_document_finish_loading_xml_error_document(DOM::Document& document)
         document.completely_finish_loading();
 
     document.set_ready_for_post_load_tasks(true);
-}
-
-bool web_dom_document_navigation_parser_was_aborted(DOM::Document const& document)
-{
-    return document.navigation_parser_was_aborted();
 }
 
 void web_dom_document_set_deferred_parser_start(DOM::Document& document, GC::Cell& cell, void (*steps)(GC::Cell*))

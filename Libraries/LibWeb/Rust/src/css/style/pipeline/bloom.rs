@@ -248,19 +248,30 @@ impl AncestorPath {
         }
         let mut chain: SmallVec<[StyleNodeID; 32]> = SmallVec::new();
         let mut ancestor = parent;
+        let mut held = self.ancestors.iter().rev();
+        let mut common = 0;
         while let Some(node) = ancestor {
+            // The breadth-first walk often moves between branches of the same depth.
+            // Stop as soon as both paths reach the same ancestor.
+            if held.next().is_some_and(|(previous, _)| *previous == node) {
+                common = held.len() + 1;
+                break;
+            }
             chain.push(node);
             ancestor = tree.parent(node);
         }
-        chain.reverse();
-        let common = self
-            .ancestors
-            .iter()
-            .zip(&chain)
-            .take_while(|((held, _), wanted)| held == *wanted)
-            .count();
+        // At different depths the paths meet only when compared from the root.
+        while let Some(&node) = chain.last()
+            && self
+                .ancestors
+                .get(common)
+                .is_some_and(|(previous, _)| *previous == node)
+        {
+            common += 1;
+            chain.pop();
+        }
         self.let_go_of_ancestors_after(common);
-        for &node in &chain[common..] {
+        for &node in chain.iter().rev() {
             self.hold_ancestor(node, keys_of(node));
         }
     }
@@ -299,14 +310,20 @@ impl AncestorPath {
     }
 }
 
+pub(super) type AncestorBits = [u64; SLOT_COUNT / 64];
+
 /// A counting Bloom filter of the keys of the current element's ancestors.
 pub(super) struct AncestorFilter {
     /// One bit per slot (512 bytes, 8 cache lines), kept in sync with `counters` so probes stay in L1.
-    bits: [u64; SLOT_COUNT / 64],
+    bits: AncestorBits,
     counters: Box<[u8; SLOT_COUNT]>,
 }
 
 impl AncestorFilter {
+    pub(super) fn bits(&self) -> &AncestorBits {
+        &self.bits
+    }
+
     /// The bytes the filter holds on the heap.
     pub(super) fn heap_size(&self) -> usize {
         size_of_val(&*self.counters)

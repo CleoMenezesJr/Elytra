@@ -19,7 +19,6 @@
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/HTML/BarProp.h>
 #include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/WindowEventHandlers.h>
@@ -50,15 +49,6 @@ WEB_API WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window&
 }
 
 namespace Web::HTML {
-
-// The kind of a named item of a Window or a Document that C++ hands the Rust bindings, see
-// Bindings/Rust/src/html/named_items.rs.
-enum class NamedItemKind : u8 {
-    None,
-    WindowProxy,
-    Wrappable,
-    HTMLCollection,
-};
 
 class WEB_API AK_COMPACT_EMPTY_BASES Window final
     : public DOM::EventTarget
@@ -134,26 +124,14 @@ public:
     GC::Ref<DOM::Document const> document() const;
     Utf16String name() const;
     void set_name(Utf16View);
-    Utf16String status() const;
     void close();
     bool closed() const;
-    void set_status(Utf16View);
-    [[nodiscard]] GC::Ref<Location> location();
     GC::Ref<History> history() const;
     GC::Ref<Navigation> navigation();
     bool origin_agent_cluster() const;
     void stop();
     void focus();
     void blur();
-
-    // For historical reasons, the Window interface had some properties that represented the visibility of certain web browser interface elements.
-    // For privacy and interoperability reasons, those properties now return values that represent whether the Window's browsing context's is popup property is true or false.
-    GC::Ref<BarProp> locationbar();
-    GC::Ref<BarProp> menubar();
-    GC::Ref<BarProp> personalbar();
-    GC::Ref<BarProp> scrollbars();
-    GC::Ref<BarProp> statusbar();
-    GC::Ref<BarProp> toolbar();
 
     GC::Ref<WindowProxy> frames() const;
     u32 length();
@@ -167,8 +145,6 @@ public:
     GC::Ptr<Navigator> navigator_if_created() const { return m_navigator; }
     // https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
     DOM::RustFFI::CloseWatcherManagerField& close_watcher_manager() { return m_close_watcher_manager; }
-    [[nodiscard]] GC::Ref<CookieStore::CookieStore> cookie_store();
-    [[nodiscard]] GC::Ref<Speech::SpeechSynthesis> speech_synthesis();
 
     void print();
 
@@ -179,7 +155,6 @@ public:
     [[nodiscard]] GC::Ref<CSS::CSSStyleProperties> get_computed_style(DOM::Element&, Optional<Utf16String> const& pseudo_element) const;
 
     WebIDL::ExceptionOr<GC::Ref<CSS::MediaQueryList>> match_media(Utf16View query);
-    [[nodiscard]] GC::Ref<CSS::Screen> screen();
     [[nodiscard]] GC::Ptr<CSS::VisualViewport> visual_viewport();
 
     void update_layout_that_sizes_viewport();
@@ -199,8 +174,6 @@ public:
     void add_animation_frame_steps(GC::Ref<GC::Function<void(double)>>);
 
     GC::Ptr<Selection::Selection> get_selection() const;
-
-    [[nodiscard]] GC::Ref<External> external();
 
     [[nodiscard]] GC::Ref<CustomElementRegistry> custom_elements();
 
@@ -231,7 +204,6 @@ public:
 
     [[nodiscard]] GC::OrderedRootHashMap<Utf16FlyString, GC::Ref<Navigable>> document_tree_child_navigable_target_name_property_set();
 
-    [[nodiscard]] Variant<Empty, GC::Ref<WindowProxy>, GC::Ref<DOM::Element>, GC::Ref<DOM::HTMLCollection>> named_item(Utf16FlyString const&) const;
     [[nodiscard]] Vector<Utf16FlyString> supported_property_names() const override;
     [[nodiscard]] virtual bool is_supported_property_name(Utf16FlyString const&) const override;
 
@@ -249,12 +221,6 @@ private:
     virtual void visit_edges(Cell::Visitor&) override;
     virtual void finalize() override;
 
-    struct [[nodiscard]] NamedObjects {
-        GC::RootVector<GC::Ref<Navigable>> navigables;
-        GC::RootVector<GC::Ref<DOM::Element>> elements;
-    };
-    NamedObjects named_objects(Utf16View name);
-
     // https://html.spec.whatwg.org/multipage/window-object.html#concept-document-window
     GC::Ptr<DOM::Document> m_associated_document;
     GC::Ptr<WindowEnvironmentSettingsObject> m_environment_settings_object;
@@ -264,12 +230,8 @@ private:
     //         listener of its own world runs. At least one other browser keeps the current event for each world too.
     HashMap<GC::Ref<Bindings::WrapperWorld>, GC::Ref<DOM::Event>> m_current_event_of_other_worlds;
 
-    GC::Ptr<CSS::Screen> m_screen;
     GC::Ptr<Navigator> m_navigator;
-    GC::Ptr<Location> m_location;
     DOM::RustFFI::CloseWatcherManagerField m_close_watcher_manager {};
-    GC::Ptr<CookieStore::CookieStore> m_cookie_store;
-    GC::Ptr<Speech::SpeechSynthesis> m_speech_synthesis;
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-navigation-api
     GC::Ptr<Navigation> m_navigation;
@@ -287,17 +249,6 @@ private:
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-status
     // When the Window object is created, the attribute must be set to the empty string. It does not do anything else.
-    Utf16String m_status;
-
-    GC::Ptr<BarProp> m_locationbar;
-    GC::Ptr<BarProp> m_menubar;
-    GC::Ptr<BarProp> m_personalbar;
-    GC::Ptr<BarProp> m_scrollbars;
-    GC::Ptr<BarProp> m_statusbar;
-    GC::Ptr<BarProp> m_toolbar;
-
-    // https://html.spec.whatwg.org/multipage/obsolete.html#dom-external
-    GC::Ptr<External> m_external;
 
     // https://w3c.github.io/largest-contentful-paint/#has-dispatched-scroll-event
     // Each Window has has dispatched scroll event, a boolean which is initially set to false.

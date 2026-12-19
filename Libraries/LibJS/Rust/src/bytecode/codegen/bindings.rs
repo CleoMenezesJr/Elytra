@@ -35,28 +35,27 @@ pub(super) fn emit_get_binding_at(
     // remain necessary for script and eval code, eval-poisoned scopes, and
     // `with`.
     match location {
-        Some(BindingLocation::Import(import_index)) => generator.put(op::GetImport {
-            dst,
-            identifier,
-            import_index,
-        }),
+        Some(BindingLocation::Import(import_index)) => {
+            generator.note_binding_name(identifier);
+            generator.put_with_destination(op::GetImport { dst, import_index });
+        }
         Some(binding @ (BindingLocation::Mutable(cache) | BindingLocation::Immutable(cache))) => {
             let value_feedback = generator.next_value_feedback();
             generator.note_binding_name(identifier);
             if !known_initialized {
-                generator.put(op::GetBinding {
+                generator.put_with_destination(op::GetBinding {
                     value_feedback,
                     dst,
                     cache,
                 });
             } else if matches!(binding, BindingLocation::Immutable(_)) {
-                generator.put(op::GetImmutableBinding {
+                generator.put_with_destination(op::GetImmutableBinding {
                     value_feedback,
                     dst,
                     cache,
                 });
             } else {
-                generator.put(op::GetInitializedBinding {
+                generator.put_with_destination(op::GetInitializedBinding {
                     value_feedback,
                     dst,
                     cache,
@@ -66,7 +65,7 @@ pub(super) fn emit_get_binding_at(
         None => {
             let cache = generator.next_environment_coordinate_cache();
             let value_feedback = generator.next_value_feedback();
-            generator.put(op::DynamicGetBinding {
+            generator.put_with_destination(op::DynamicGetBinding {
                 value_feedback,
                 dst,
                 identifier,
@@ -129,21 +128,6 @@ pub(super) fn emit_set_lexical_binding(
     }
 }
 
-pub(super) fn emit_set_variable_binding(generator: &mut Generator<'_>, identifier: IdentifierTableIndex, src: Operand) {
-    // Var bindings are resolved from vm.variable_environment(), not from the
-    // current lexical environment. Use the generator's variable-environment
-    // anchor so nested lexical scopes do not affect the coordinate hops.
-    // These stores run after parameter initialization and the creation of
-    // var bindings with their initial value of undefined.
-    if let Some(BindingLocation::Mutable(cache)) = generator.variable_binding_location_for_identifier(identifier) {
-        generator.note_binding_name(identifier);
-        generator.put(op::SetVariableBinding { cache, src });
-    } else {
-        let cache = generator.next_environment_coordinate_cache();
-        generator.put(op::DynamicSetVariableBinding { identifier, src, cache });
-    }
-}
-
 pub(super) fn emit_typeof_binding(
     generator: &mut Generator<'_>,
     dst: Operand,
@@ -153,11 +137,11 @@ pub(super) fn emit_typeof_binding(
     let location = generator.binding_location_for_identifier(identifier);
     if location.is_none() {
         let cache = generator.next_environment_coordinate_cache();
-        generator.put(op::DynamicTypeofBinding { dst, identifier, cache });
+        generator.put_with_destination(op::DynamicTypeofBinding { dst, identifier, cache });
         return;
     }
     emit_get_binding_at(generator, dst, identifier, location, known_initialized);
-    generator.put(op::Typeof { dst, src: dst });
+    generator.put_with_destination(op::Typeof { dst, src: dst });
 }
 
 /// Store through the result of ResolveGlobalBinding, which records whether the name was resolvable before the RHS.

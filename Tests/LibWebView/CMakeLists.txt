@@ -84,6 +84,7 @@ add_dependencies(TestLibWebView Compositor ImageDecoder RequestServer SystemProb
 set(TEST_SOURCES
     TestAccessibilityTreeManager.cpp
     TestAudioServerActivity.cpp
+    TestAuthenticationStore.cpp
     TestAutocompleteMuxer.cpp
     TestAutocompleteRanker.cpp
     TestBackgroundNetworking.cpp
@@ -94,6 +95,7 @@ set(TEST_SOURCES
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
     TestExtension.cpp
+    TestExtensionNewTab.cpp
     TestExternalURLHandler.cpp
     TestFaviconStore.cpp
     TestForceDarkSettings.cpp
@@ -191,6 +193,7 @@ if (NOT WIN32)
         TestCompositorStartup.cpp
         TestCrashOverlay.cpp
         TestCrashReportSubmission.cpp
+        TestExtensionCommands.cpp
         TestExtensionIdentity.cpp
         TestFavicon.cpp
         TestFileDownloader.cpp
@@ -200,6 +203,7 @@ if (NOT WIN32)
         TestFreshTabNavigatesRemoteFrame.cpp
         TestFullPageScreenshot.cpp
         TestGamepadExposure.cpp
+        TestHTTPAuthentication.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
         TestInspectDOMTree.cpp

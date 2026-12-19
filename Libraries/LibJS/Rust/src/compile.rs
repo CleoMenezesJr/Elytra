@@ -780,6 +780,7 @@ fn collect_module_declarations(
             name,
             Some(module_environment_scope.clone()),
             &enclosing_code,
+            None,
         );
         declarations.functions_to_initialize.push((slot, description));
     }
@@ -921,6 +922,8 @@ pub struct FunctionPayload {
     /// The environment the function closes over, as laid out by the generators of its enclosing functions.
     pub enclosing_environment_scope: Option<Arc<bytecode::codegen::EnclosingEnvironmentScope>>,
     pub enclosing_code: Arc<EnclosingCode>,
+    /// What the function adds to `this` before its body runs, if it is the constructor of a class with such elements.
+    pub instance_elements: Option<Box<bytecode::executable_data::InstanceElements>>,
     /// The function's code, if it compiled ahead of its first call, or if it compiled and its script retains compiled
     /// functions. Dropped when the code of a function compiled from this payload is flushed (see `bytecode::flushing`).
     pub compiled: Mutex<Option<Box<bytecode::executable_data::PrecompiledFunction>>>,
@@ -992,6 +995,7 @@ impl SharedFunctionDescription {
         name: ak::Utf16FlyString,
         enclosing_environment_scope: Option<Arc<bytecode::codegen::EnclosingEnvironmentScope>>,
         enclosing_code: &Arc<EnclosingCode>,
+        instance_elements: Option<Box<bytecode::executable_data::InstanceElements>>,
     ) -> Self {
         Self {
             name,
@@ -1000,6 +1004,7 @@ impl SharedFunctionDescription {
                 row,
                 enclosing_environment_scope,
                 enclosing_code: enclosing_code.clone(),
+                instance_elements,
                 compiled: Mutex::new(None),
             }),
         }
@@ -1016,7 +1021,14 @@ fn describe_shared_function(
         .function(function)
         .name
         .map_or_else(ak::Utf16FlyString::default, |name| name.text().to_utf16_fly_string());
-    SharedFunctionDescription::new(&tree.script, tree.function_row(function), name, None, enclosing_code)
+    SharedFunctionDescription::new(
+        &tree.script,
+        tree.function_row(function),
+        name,
+        None,
+        enclosing_code,
+        None,
+    )
 }
 
 impl PendingSharedFunctionData {
@@ -1028,6 +1040,12 @@ impl PendingSharedFunctionData {
                 .class_field_initializer_name
                 .as_ref()
                 .map_or(0, |field| size_of_val(&**field) + utf16_string_memory_size(&field.0))
+            + self
+                .description
+                .payload
+                .instance_elements
+                .as_ref()
+                .map_or(0, |instance_elements| instance_elements.memory_size())
     }
 
     /// The environment that the function closes over.
@@ -1054,15 +1072,7 @@ pub fn compile_function(
 
     let stack_limit = stack_limit.saturating_add(STACK_FOR_SMALL_WALKS);
     let compiled = with_work_zone(|zone| {
-        bytecode::codegen::compile_function(
-            zone,
-            &payload.script,
-            payload.row,
-            payload.enclosing_environment_scope.clone(),
-            &payload.enclosing_code,
-            builtin_abstract_operations_enabled,
-            stack_limit,
-        )
+        bytecode::codegen::compile_function(zone, payload, builtin_abstract_operations_enabled, stack_limit)
     })?;
 
     // NB: Code with builtin abstract operations is only for the builtins of the engine, whatever asked for it.
@@ -1147,6 +1157,7 @@ fn collect_script_declarations(tree: &SyntaxTree<'_>) -> ScriptDeclarations {
                 name.text().to_utf16_fly_string(),
                 None,
                 &enclosing_code,
+                None,
             ));
         }
     }
@@ -1212,6 +1223,65 @@ mod tests {
 
     fn compile(source: &str) -> CompiledProgram {
         compile_parsed_program_off_thread(parse(&Utf16String::from_utf8(source), ProgramType::Script, 1))
+    }
+
+    #[test]
+    fn discarded_comma_operands_reuse_their_registers() {
+        let compile_body = |body: &str| {
+            let program = compile(&format!("function f(x) {{ {body} }}"));
+            compile_with_enough_stack(&first_payload(&program), false)
+        };
+        let statements = compile_body(&format!("{}return x;", "x = 1; g(); ".repeat(150)));
+        let operands = "x = 1, g(), ".repeat(150);
+        for body in [format!("return {operands}x;"), format!("return ({operands}x);")] {
+            let sequence = compile_body(&body);
+            assert_eq!(
+                sequence.executable.number_of_registers,
+                statements.executable.number_of_registers
+            );
+            assert_eq!(sequence.executable.bytecode.len(), statements.executable.bytecode.len());
+        }
+    }
+
+    #[test]
+    fn registers_of_an_expression_are_free_again_once_it_got_consumed() {
+        let registers = |function: &str, body: &str| {
+            let program = compile(&format!("{function}(x, y, k) {{ {body}; }}"));
+            compile_with_enough_stack(&first_payload(&program), false)
+                .executable
+                .number_of_registers
+        };
+        for expression in [
+            "x ??= 1",
+            "x.a ||= y",
+            "x[k] &&= y",
+            "x?.a",
+            "x?.a.b?.(y, y++)",
+            "delete x?.[k]",
+            "x + x++",
+            "x[k] = k + (k = y)",
+            "g(x, x = y, x.a ??= y)",
+            "x ? y || (x = y) : x.a",
+            "[x.a = 1, y] = [y, y++]",
+            "({ a: x.a = y++, [k]: y } = x)",
+        ] {
+            let statement = registers("function f", expression);
+            for count in [2, 150] {
+                let sequence = vec![expression; count].join(", ");
+                assert_eq!(registers("function f", &sequence), statement, "{expression}");
+            }
+        }
+        for (function, expression) in [
+            ("function* f", "x + (yield y) + (x = y)"),
+            ("async function f", "x + (await y) + (x = y)"),
+        ] {
+            let sequence = vec![expression; 150].join(", ");
+            assert_eq!(
+                registers(function, &sequence),
+                registers(function, expression),
+                "{expression}"
+            );
+        }
     }
 
     #[test]

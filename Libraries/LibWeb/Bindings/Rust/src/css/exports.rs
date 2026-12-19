@@ -46,14 +46,12 @@ use super::font_face_set::FontFaceSet;
 use super::highlight_registry::HighlightRegistry;
 use super::media_list::MediaList;
 use super::media_query_list::MediaQueryList;
-use super::screen::Screen;
 use super::style_property_map::StylePropertyMap;
-use super::style_property_map_read_only::StylePropertyMapReadOnly;
-use super::style_sheet_list::StyleSheetList;
 use super::visual_viewport::VisualViewport;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class, vm_of_cell};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_from_abi, cell_into_abi};
+use crate::dom::abstract_range::AnyAbstractRange;
 
 /// A new MediaList that shares the media queries of `media`.
 #[unsafe(no_mangle)]
@@ -97,7 +95,7 @@ pub extern "C" fn web_media_query_list_create(
     // NB: The relevant realm of the document.
     let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
     let document = CppCell::from_lent(document);
-    cell_into_abi(MediaQueryList::create(vm, realm, document, media.share()))
+    cell_into_abi(MediaQueryList::create(vm, realm, document, media.queries()))
 }
 
 #[unsafe(no_mangle)]
@@ -265,7 +263,7 @@ pub unsafe extern "C" fn web_highlight_registry_for_each_highlight_in_stacking_o
     let registry = registry.object::<HighlightRegistry>();
     for entry in registry.highlights_in_stacking_order(vm).values().iter() {
         let ranges = entry.highlight.ranges(vm);
-        let range_cells: Vec<*mut c_void> = ranges.values().iter().map(CppCell::as_ptr).collect();
+        let range_cells: Vec<*mut c_void> = ranges.values().iter().map(AnyAbstractRange::as_ptr).collect();
         // SAFETY: The caller passes a callback that takes the context, and the marked list keeps the ranges alive.
         unsafe {
             callback(
@@ -284,27 +282,6 @@ pub unsafe extern "C" fn web_style_property_map_create(declaration: *mut c_void)
     // SAFETY: LibWeb passes the live cell of the object that owns a CSSStyleProperties.
     let (vm, declaration) = unsafe { (vm_of_cell(declaration), cell_from_abi(declaration)) };
     cell_into_abi(StylePropertyMap::create(vm, declaration))
-}
-
-/// A new StylePropertyMapReadOnly of the computed style of the element.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_style_property_map_read_only_create(element: &LentCppCell<cpp_class::Element>) -> *mut c_void {
-    let vm = element.vm();
-    let element = CppCell::from_lent(element);
-    cell_into_abi(StylePropertyMapReadOnly::create_computed_style(vm, element))
-}
-
-/// A new Screen of the window.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_screen_create(
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    window: &LentCppCell<cpp_class::Window>,
-) -> *mut c_void {
-    let vm = settings.vm();
-    // NB: The relevant realm of the window.
-    let realm = CppEnvironmentSettingsObject::from_lent(settings).realm();
-    let window = CppCell::from_lent(window);
-    cell_into_abi(Screen::create(vm, realm, window))
 }
 
 /// The object of the rule whose cell C++ holds, which C++ names by any of the interfaces it is an object of.
@@ -531,14 +508,6 @@ pub unsafe extern "C" fn web_css_style_sheet_create(
 pub extern "C" fn web_css_style_sheet_state(sheet: &InterfaceCell) -> *mut c_void {
     let sheet: Ref<CSSStyleSheet> = sheet.object();
     sheet.state_cell().as_ptr()
-}
-
-/// A new StyleSheetList of the sheets of `node`, a Document or ShadowRoot.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_sheet_list_create(node: &LentCppCell<cpp_class::Node>) -> *mut c_void {
-    let vm = node.vm();
-    let node = CppCell::from_lent(node);
-    cell_into_abi(allocate(vm, |_| StyleSheetList::new(node)))
 }
 
 /// A new VisualViewport of the document.

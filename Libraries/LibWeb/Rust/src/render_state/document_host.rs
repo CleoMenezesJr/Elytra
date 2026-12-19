@@ -547,7 +547,6 @@ impl DocumentHost {
         Owed {
             work,
             deferred_inputs,
-            released_animation_overlay_records,
             released_style_nodes,
             facts,
             selector_value_text_names,
@@ -555,8 +554,6 @@ impl DocumentHost {
             relational_arrival_keys,
         }: Owed,
     ) {
-        self.engine_memo
-            .forget_released_animation_overlay_records(&released_animation_overlay_records);
         self.engine_memo.take_back_released_style_nodes(&released_style_nodes);
         self.facts.set(Some(facts));
         *self.selector_value_text_names.borrow_mut() = selector_value_text_names;
@@ -663,6 +660,25 @@ impl DocumentHost {
             .get()
             .filter(|hover_move| input_event_id != 0 && hover_move.input_event_id == input_event_id)
             .and_then(|hover_move| hover_move.target)
+    }
+
+    /// Lets go of what the document keeps to present and read its frames: the lanes of its last frame, with the fork of
+    /// the render state they tick on, the rows the host read, and the changes to its visual contexts that its next
+    /// frame would have shown. For a destroyed document, which presents no frame again: until its document is
+    /// collected, they would keep the whole layout and paint state its last frame had, and a note for every box its
+    /// tear-down removed.
+    pub(crate) fn release_frames_of_destroyed_document(&self) {
+        super::clock::retire_lanes(self.document);
+        self.let_go_of_rows();
+        self.ask(ForcedRead::of_teardown(), |state| {
+            let dirty_boxes = &mut state
+                .arena_handle_mut()
+                .arena_mut()
+                .paint_state_mut()
+                .visual_context
+                .dirty_boxes;
+            *dirty_boxes = Default::default();
+        });
     }
 
     /// Whether the lanes may hover or run transitions beside the tasks: the last plan the host sealed was one.
@@ -1573,12 +1589,6 @@ impl DocumentHost {
             .unwrap_or_default()
     }
 
-    /// The style of `record`, one the rows of the style update the host took last name, and the custom-property
-    /// environment it was computed in.
-    pub(crate) fn transaction_record(&self, record: u64) -> Option<*const crate::css::style::pipeline::Record> {
-        self.style_update.borrow().as_ref()?.record(record)
-    }
-
     /// Takes what the main thread does to take the style installation of the style update the host took last.
     pub(crate) fn take_transaction_installation(
         &self,
@@ -1806,6 +1816,12 @@ pub extern "C" fn document_host_read_scope_view(host: &DocumentHost) -> FfiReadS
         waits_for_frame: host.waits_for_frame.as_ptr(),
         read: std::ptr::from_ref(&host.begun_read),
     }
+}
+
+/// The last pointer input the host took in, excluding moves only the render clock has heard of.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_last_handled_pointer_input_event(host: &DocumentHost) -> u64 {
+    host.newest_pointer_input_event.get()
 }
 
 /// Whether the frame of `host`'s document flies, where the host has not taken it in yet, whether or not it landed.

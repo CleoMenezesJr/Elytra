@@ -451,8 +451,6 @@ mod unicode_test_stubs {
 }
 
 /// A run of the code units of a text that is shaped as one.
-// OPTIMIZATION: A memo keeps the chunks of every text node, so a chunk counts code units in 32 bits, which is as many
-//               as a text has.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextChunk {
     pub start: u32,
@@ -474,9 +472,15 @@ pub(crate) enum GraphemeContinuation {
     EntireChunk,
 }
 
-pub(crate) struct TextChunkInputs<'text> {
-    pub text: &'text [u16],
-    pub frozen_font_list: &'text FrozenFontList,
+/// Everything about the style that affects segmentation and whether adjacent chunks can be shaped independently.
+#[derive(Clone, PartialEq)]
+pub(super) struct TextChunkStyle {
+    pub frozen_font_list: libgfx_rust::font::FrozenFontListRef,
+    /// Loading a face can change the choice of font without replacing the cascade.
+    pub frozen_font_list_fill_generation: u32,
+    pub shaping_language: libgfx_rust::text_layout::ShapingLanguage,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
     pub white_space_collapse: u8,
     pub word_break: u8,
     pub line_break: u8,
@@ -488,7 +492,6 @@ pub(crate) struct TextChunkInputs<'text> {
     pub font_variant_emoji: u8,
     pub should_wrap_lines: bool,
     pub should_respect_linebreaks: bool,
-    pub bidi_levels: Option<&'text [u8]>,
     /// Whether the text is vertical text in mixed orientation, where some characters are typeset upright and others
     /// sideways.
     pub splits_at_orientation_changes: bool,
@@ -519,17 +522,20 @@ impl TextChunk {
     }
 }
 
-/// The chunks of a text, and the fonts they are set in, each once.
+/// Scratch space for one text node at a time. Only the prepared items survive paragraph preparation.
 #[derive(Default)]
-pub(crate) struct ChunkedText {
-    pub(crate) chunks: Box<[TextChunk]>,
-    pub(crate) fonts: Box<[FontHandle]>,
-    /// The frozen cascade the chunks were made against, which a memo of the chunks looks up by its address.
-    #[expect(dead_code, reason = "held so that no other cascade takes the address")]
-    pub(crate) frozen_font_list_held_for_memo_key: Option<std::sync::Arc<FrozenFontList>>,
+pub(super) struct ChunkedText {
+    chunks: smallvec::SmallVec<[TextChunk; 8]>,
+    fonts: smallvec::SmallVec<[FontHandle; 1]>,
 }
 
 impl ChunkedText {
+    pub(super) fn collect(&mut self, text: &[u16], style: &TextChunkStyle, bidi_levels: Option<&[u8]>) {
+        self.chunks.clear();
+        self.fonts.clear();
+        TextChunker::new(text, style, bidi_levels, &mut self.fonts).collect_chunks(&mut self.chunks);
+    }
+
     pub(crate) fn font_of(&self, chunk: &TextChunk) -> &FontHandle {
         &self.fonts[usize::from(chunk.font_index)]
     }
@@ -540,17 +546,6 @@ impl std::ops::Deref for ChunkedText {
 
     fn deref(&self) -> &Self::Target {
         &self.chunks
-    }
-}
-
-pub(crate) fn chunk_text(inputs: TextChunkInputs<'_>) -> ChunkedText {
-    let mut chunker = TextChunker::new(inputs);
-    let chunks = chunker.collect_chunks();
-    ChunkedText {
-        // OPTIMIZATION: A memo keeps the chunks of every text node, so they keep no room to grow.
-        chunks: chunks.into_boxed_slice(),
-        fonts: chunker.fonts.into_boxed_slice(),
-        frozen_font_list_held_for_memo_key: None,
     }
 }
 
@@ -1247,7 +1242,7 @@ struct TextChunker<'text> {
     current_index: usize,
     grapheme_end: usize,
     /// The fonts of the chunks, each once, which the chunks name by index.
-    fonts: Vec<FontHandle>,
+    fonts: &'text mut smallvec::SmallVec<[FontHandle; 1]>,
     first_font_and_ascii_code_points_it_resolves: Option<(&'text FontHandle, u128)>,
     first_font_covers_text: std::cell::OnceCell<bool>,
     /// ASCII letters and digits we can take together in the first font.
@@ -1255,22 +1250,30 @@ struct TextChunker<'text> {
 }
 
 impl<'text> TextChunker<'text> {
-    fn new(inputs: TextChunkInputs<'text>) -> Self {
-        let first_font_and_ascii_code_points_it_resolves = inputs
+    fn new(
+        text: &'text [u16],
+        inputs: &'text TextChunkStyle,
+        bidi_levels: Option<&'text [u8]>,
+        fonts: &'text mut smallvec::SmallVec<[FontHandle; 1]>,
+    ) -> Self {
+        let frozen_font_list = inputs
             .frozen_font_list
+            .list()
+            .expect("layout requires a frozen font list");
+        let first_font_and_ascii_code_points_it_resolves = frozen_font_list
             .first_font_and_ascii_code_points_it_resolves_in_text_presentation()
             .filter(|_| inputs.font_variant_emoji != font_variant_emoji::EMOJI);
-        let word_characters = if inputs.bidi_levels.is_some() || inputs.splits_at_orientation_changes {
+        let word_characters = if bidi_levels.is_some() || inputs.splits_at_orientation_changes {
             0
         } else {
             first_font_and_ascii_code_points_it_resolves.map_or(0, |(_, covered)| covered & ASCII_ALPHANUMERIC)
         };
         Self {
-            text: inputs.text,
-            frozen_font_list: inputs.frozen_font_list,
-            grapheme_segmenter: GraphemeSegmenter::new(inputs.text),
+            text,
+            frozen_font_list,
+            grapheme_segmenter: GraphemeSegmenter::new(text),
             line_breaker: LineBreaker::new(
-                inputs.text,
+                text,
                 inputs.word_break,
                 inputs.line_break,
                 inputs.line_break_language,
@@ -1286,12 +1289,12 @@ impl<'text> TextChunker<'text> {
                 && inputs.should_wrap_lines,
             should_wrap_lines: inputs.should_wrap_lines,
             should_respect_linebreaks: inputs.should_respect_linebreaks,
-            next_forced_break: next_forced_line_break(inputs.text, inputs.should_respect_linebreaks),
-            bidi_levels: inputs.bidi_levels,
+            next_forced_break: next_forced_line_break(text, inputs.should_respect_linebreaks),
+            bidi_levels,
             splits_at_orientation_changes: inputs.splits_at_orientation_changes,
             current_index: 0,
             grapheme_end: 0,
-            fonts: Vec::new(),
+            fonts,
             first_font_and_ascii_code_points_it_resolves,
             first_font_covers_text: std::cell::OnceCell::new(),
             word_characters,
@@ -1534,8 +1537,7 @@ impl<'text> TextChunker<'text> {
         })
     }
 
-    fn collect_chunks(&mut self) -> Vec<TextChunk> {
-        let mut chunks = Vec::new();
+    fn collect_chunks(&mut self, chunks: &mut smallvec::SmallVec<[TextChunk; 8]>) {
         'restart: while self.current_index < self.text.len() {
             let first_code_point = self.current_code_point();
             let expected_font = self.expected_font_for(first_code_point);
@@ -1741,7 +1743,6 @@ impl<'text> TextChunker<'text> {
                 chunks.push(chunk);
             }
         }
-        chunks
     }
 
     // Commits everything accumulated since `pending.start` up to the cursor, if that range is non-empty.
@@ -1781,63 +1782,38 @@ pub(crate) fn shaping_language(
     pass.arena().shaping_language(node)
 }
 
-pub(crate) fn text_chunks(
-    pass: &LayoutPass<'_>,
-    node: Node,
-    should_wrap_lines: bool,
-    should_respect_linebreaks: bool,
-    bidi_levels: Option<&[u8]>,
-    shaping_language: libgfx_rust::text_layout::ShapingLanguage,
-) -> std::sync::Arc<super::rendered_text::CachedTextChunks> {
-    let parent_style = StyleValues::for_node(pass, pass.parent(node));
-    let frozen_font_list = parent_style.frozen_font_list();
-    let counted_frozen_font_list = &parent_style.font().frozen_font_list;
-    let key = super::rendered_text::TextChunkCacheKey {
-        should_wrap_lines,
-        should_respect_linebreaks,
-        white_space_collapse: parent_style.white_space_collapse(),
-        word_break: parent_style.word_break(),
-        line_break: parent_style.line_break(),
-        line_break_language: if parent_style.line_break() == line_break::LOOSE {
-            pass.arena().text_line_break_language(node)
-        } else {
-            LineBreakLanguage::Other
-        },
-        case_language: if frozen_font_list.asks_for_small_capitals() {
-            pass.arena().text_case_language(node)
-        } else {
-            libgfx_rust::font::CaseLanguage::Default
-        },
-        breaks_after_soft_hyphen: parent_style.hyphens() != hyphens::NONE,
-        font_variant_emoji: parent_style.font_variant_emoji(),
-        frozen_font_list: crate::css::style::pointer_key::PointerLookup::new(counted_frozen_font_list, ()),
-        frozen_font_list_fill_generation: frozen_font_list.fill_generation(),
-        splits_at_orientation_changes: matches!(
-            parent_style.writing_mode(),
-            writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR
-        ) && parent_style.text_orientation() == text_orientation::MIXED,
-        shaping_language,
-    };
-    let text = &pass.text_content(node).text;
-    let make_chunks = || ChunkedText {
-        frozen_font_list_held_for_memo_key: Some(parent_style.frozen_font_list_ref()),
-        ..chunk_text(TextChunkInputs {
-            text,
-            frozen_font_list,
-            white_space_collapse: key.white_space_collapse,
-            word_break: key.word_break,
-            line_break: key.line_break,
-            line_break_language: key.line_break_language,
-            case_language: key.case_language,
-            breaks_after_soft_hyphen: key.breaks_after_soft_hyphen,
-            font_variant_emoji: key.font_variant_emoji,
-            should_wrap_lines,
-            should_respect_linebreaks,
-            bidi_levels,
-            splits_at_orientation_changes: key.splits_at_orientation_changes,
-        })
-    };
-    pass.text_chunks(node, &key, bidi_levels, make_chunks)
+impl TextChunkStyle {
+    pub(super) fn for_node(pass: &LayoutPass<'_>, node: Node, parent_style: &StyleValues<'_>) -> Self {
+        let frozen_font_list = parent_style.frozen_font_list();
+        Self {
+            letter_spacing: parent_style.letter_spacing().to_double() as f32,
+            word_spacing: parent_style.word_spacing().to_double() as f32,
+            should_wrap_lines: parent_style.text_wrap_mode() == text_wrap_mode::WRAP,
+            should_respect_linebreaks: bidi::preserves_newlines(parent_style.white_space_collapse()),
+            white_space_collapse: parent_style.white_space_collapse(),
+            word_break: parent_style.word_break(),
+            line_break: parent_style.line_break(),
+            line_break_language: if parent_style.line_break() == line_break::LOOSE {
+                pass.arena().text_line_break_language(node)
+            } else {
+                LineBreakLanguage::Other
+            },
+            case_language: if frozen_font_list.asks_for_small_capitals() {
+                pass.arena().text_case_language(node)
+            } else {
+                libgfx_rust::font::CaseLanguage::Default
+            },
+            breaks_after_soft_hyphen: parent_style.hyphens() != hyphens::NONE,
+            font_variant_emoji: parent_style.font_variant_emoji(),
+            frozen_font_list: parent_style.font().frozen_font_list.clone(),
+            frozen_font_list_fill_generation: frozen_font_list.fill_generation(),
+            splits_at_orientation_changes: matches!(
+                parent_style.writing_mode(),
+                writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR
+            ) && parent_style.text_orientation() == text_orientation::MIXED,
+            shaping_language: shaping_language(pass, node, parent_style),
+        }
+    }
 }
 
 // Tabs occupy one UTF-16 code unit each. Other preserved whitespace is split below by collect_chunks().

@@ -1152,24 +1152,18 @@ fn compare_jump_instruction(
             JumpStrictlyEqualsRhsInt32,
             JumpStrictlyEqualsLoopRhsInt32
         ),
-        Comparison::StrictlyInequals => pick!(
-            JumpStrictlyInequals,
-            JumpStrictlyInequalsLoop,
-            JumpStrictlyInequalsRhsInt32,
-            JumpStrictlyInequalsLoopRhsInt32
-        ),
+        Comparison::StrictlyInequals => {
+            compare_jump_instruction(Comparison::StrictlyEquals, lhs, rhs, is_loop, false_target, true_target)
+        }
         Comparison::LooselyEquals => pick!(
             JumpLooselyEquals,
             JumpLooselyEqualsLoop,
             JumpLooselyEqualsRhsInt32,
             JumpLooselyEqualsLoopRhsInt32
         ),
-        Comparison::LooselyInequals => pick!(
-            JumpLooselyInequals,
-            JumpLooselyInequalsLoop,
-            JumpLooselyInequalsRhsInt32,
-            JumpLooselyInequalsLoopRhsInt32
-        ),
+        Comparison::LooselyInequals => {
+            compare_jump_instruction(Comparison::LooselyEquals, lhs, rhs, is_loop, false_target, true_target)
+        }
         Comparison::Below | Comparison::BelowOrEqual | Comparison::Above | Comparison::AboveOrEqual => {
             unreachable!("JavaScript has no unsigned comparisons")
         }
@@ -1276,14 +1270,10 @@ fn conditional_jumps() {
                             }
                             None => {
                                 assert_eq!(slow_jumps, 1, "{context}");
-                                let found_equal = calls_strict_equality(comparison, *lhs, rhs_bits);
+                                // NB: The fake jumps to true_target, the false branch of != and !==.
                                 let is_inequality =
                                     matches!(comparison, Comparison::StrictlyInequals | Comparison::LooselyInequals);
-                                let value = if found_equal && is_inequality {
-                                    false_value
-                                } else {
-                                    true_value
-                                };
+                                let value = if is_inequality { false_value } else { true_value };
                                 assert_eq!(result, returned(value), "{context}");
                             }
                         }
@@ -1364,6 +1354,8 @@ fn fake_object_layout() -> RuntimeLayout {
         primitive_string_inline_storage: 32,
         utf16_short_string_flag: 1,
         utf16_short_string_byte_count_shift: 2,
+        utf16_static_string_tag: 0x81,
+        utf16_static_string_data: 0,
         utf16_string_data_flags: 16,
         utf16_string_data_has_utf16_storage: 1,
         utf16_string_data_storage: 24,
@@ -2143,16 +2135,10 @@ fn bindings() {
     assert_eq!(get(2, 1, true, &[]), returned(value::UNDEFINED));
 
     // A direct store needs only the slot value, even with no binding flags.
-    let set = |environment_kind: crate::ir::FrameField, hops, index| {
-        let set = match environment_kind {
-            crate::ir::FrameField::LexicalEnvironment => Instruction::SetLexicalBinding {
-                src: argument(0),
-                cache: coordinate(hops, index),
-            },
-            _ => Instruction::SetVariableBinding {
-                src: argument(0),
-                cache: coordinate(hops, index),
-            },
+    let set = |hops, index| {
+        let set = Instruction::SetLexicalBinding {
+            src: argument(0),
+            cache: coordinate(hops, index),
         };
         run_with_environments(
             vec![Instruction::Enter, set, Instruction::Return { value: c(0) }],
@@ -2162,14 +2148,13 @@ fn bindings() {
             &[],
         )
     };
-    use crate::ir::FrameField::{LexicalEnvironment, VariableEnvironment};
-    assert_eq!(set(LexicalEnvironment, 0, 0), returned(value::int32(0)));
+    assert_eq!(set(0, 0), returned(value::int32(0)));
     assert_eq!(inner.values[0], value::int32(77));
-    assert_eq!(set(VariableEnvironment, 0, 3), returned(value::int32(0)));
+    assert_eq!(set(2, 3), returned(value::int32(0)));
     assert_eq!(outer.values[3], value::int32(77));
-    assert_eq!(set(LexicalEnvironment, 2, 0), returned(value::int32(0)));
+    assert_eq!(set(2, 0), returned(value::int32(0)));
     assert_eq!(outer.values[0], value::int32(77));
-    assert_eq!(set(LexicalEnvironment, 2, 1).status, EXIT_INTERPRETER);
+    assert_eq!(set(2, 1).status, EXIT_INTERPRETER);
     assert_eq!(outer.values[1], value::EMPTY);
 
     // Initialization stores unconditionally.
@@ -3104,12 +3089,17 @@ extern "C" fn fake_native_getter(_vm: u64) -> FakeNativeResult {
 
 #[test]
 fn get_by_id_reads_direct_getter_wrappers_inline() {
-    get_by_id_reads_direct_getter_wrappers_inline_from(false);
+    get_by_id_reads_direct_getter_wrappers_inline_from(false, false);
 }
 
 #[test]
 fn get_by_id_reads_direct_getter_wrappers_of_compressed_fields_inline() {
-    get_by_id_reads_direct_getter_wrappers_inline_from(true);
+    get_by_id_reads_direct_getter_wrappers_inline_from(true, false);
+}
+
+#[test]
+fn get_by_id_reads_direct_getter_wrappers_with_a_receiver_wrapper_inline() {
+    get_by_id_reads_direct_getter_wrappers_inline_from(true, true);
 }
 
 fn read_direct_getter(
@@ -3203,6 +3193,7 @@ fn direct_getters_check_the_receiver_even_when_the_lookup_is_megamorphic() {
         },
         field: DirectGetterField::immutable(2, FieldKind::Uint16),
         wrappers: Default::default(),
+        receiver_wrapper: None,
     };
     let get = |fake: &FakeCachedObject, kind| read_direct_getter(fake, &[(function, fields)], kind, None);
     // The cache has one recent entry, two tables of 16 entries each and a word of counters.
@@ -3312,6 +3303,7 @@ fn property_cache_uses_the_field_of_the_matching_getter() {
         },
         field: DirectGetterField::new(offset, FieldKind::Uint16),
         wrappers: Default::default(),
+        receiver_wrapper: None,
     };
     let read = || {
         read_direct_getter(
@@ -3479,6 +3471,7 @@ fn cached_direct_getters_need_a_current_value_or_a_fixed_field() {
             },
             field: DirectGetterField::new(8, FieldKind::IndexedLength),
             wrappers: Default::default(),
+            receiver_wrapper: None,
         };
         instruction_result(run_direct_getter(
             &fake,
@@ -3525,6 +3518,7 @@ fn floating_point_getters_box_numbers_just_like_arithmetic() {
             },
             field: DirectGetterField::new(0, value),
             wrappers: Default::default(),
+            receiver_wrapper: None,
         };
         fake.object[10] = core::ptr::from_ref(&bits) as u64;
         // Exercise both an unboxed load and the tagged result of the accessor call's inline path.
@@ -3562,6 +3556,7 @@ fn direct_getters_check_the_host_class_and_unsigned_range() {
             },
             field,
             wrappers: Default::default(),
+            receiver_wrapper: None,
         };
         read_direct_getter(&fake, &[(function, fields)], PropertyCacheKind::Monomorphic, exit)
     };
@@ -3618,14 +3613,15 @@ fn direct_getters_check_the_host_class_and_unsigned_range() {
     std::hint::black_box((&accessor, &implementation, &parent_class, &host_class));
 }
 
-fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
+fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool, receiver_wrapper: bool) {
     use crate::snapshot::{DirectGetter, DirectGetterField, FieldKind, PropertyCacheKind, WrapperOffsets};
 
     // A wrapper whose implementation is in its word 10, with an accessor
     // property 1 whose getter reads the implementation's word 2 (or, as a
     // compressed pointer, the high half of it), and the main world wrapper
     // of that through the implementation's word 1 and the weak reference's
-    // word 1.
+    // word 1. With `receiver_wrapper`, the wrapper's own implementation holds
+    // it in word 1 directly.
     let function = low_cell(&[0; 4]);
     let mut accessor = vec![0u64; 3];
     accessor[1] = compressed(function);
@@ -3640,7 +3636,12 @@ fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
         result_implementation.as_ptr() as u64
     };
     let mut weak = vec![0, fake.object.as_ptr() as u64];
-    let mut implementation = vec![0, weak.as_ptr() as u64, result_implementation_field];
+    let wrapper_field = if receiver_wrapper {
+        fake.object.as_ptr() as u64
+    } else {
+        weak.as_ptr() as u64
+    };
+    let mut implementation = vec![0, wrapper_field, result_implementation_field];
     fake.object[1] = u64::from(FLAG_IS_PLATFORM_OBJECT);
     fake.object[9] = 0x1234;
     fake.object[10] = implementation.as_ptr() as u64;
@@ -3659,6 +3660,7 @@ fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
             main_world_wrapper: 8,
             weak_impl_value: 8,
         },
+        receiver_wrapper: receiver_wrapper.then_some(8),
     };
     let get = |fake: &FakeCachedObject, exit| {
         read_direct_getter(fake, &[(function, fields)], PropertyCacheKind::Monomorphic, exit)
@@ -3690,8 +3692,13 @@ fn get_by_id_reads_direct_getter_wrappers_inline_from(compressed_field: bool) {
     result_weak[1] = 0;
     check(&fake, EXITED);
     result_weak[1] = result.as_ptr() as u64;
-    weak[1] = 0x8000;
+    if receiver_wrapper {
+        implementation[1] = 0x8000;
+    } else {
+        weak[1] = 0x8000;
+    }
     check(&fake, EXITED);
+    implementation[1] = wrapper_field;
     weak[1] = fake.object.as_ptr() as u64;
     fake.object[1] = 0;
     check(&fake, EXITED);
@@ -3988,6 +3995,41 @@ fn get_by_value_of_string_characters() {
     assert_eq!(get(wide, value::int32(2)), character(b'y'));
     // Characters beyond ASCII take the slow path.
     assert_eq!(get(wide, value::int32(1)), MARKER);
+    // Static strings have their data in the table of static strings, at the offset above their tag byte. Without the
+    // table, they take the slow path.
+    let units: Vec<u16> = "blockquote".encode_utf16().collect();
+    let table = fake_string_data(&units, false) - 3 * 8;
+    let static_string = with_length(fake_string_with_storage(3 << 8 | 0x81, false), units.len() as u32);
+    let get_static = |index: u64, table: u64| {
+        let program = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                Instruction::GetByValue {
+                    keyed_feedback: 0,
+                    dst: r(5),
+                    base: argument(0),
+                    property: argument(1),
+                    cache: 0,
+                },
+                Instruction::Return { value: r(5) },
+            ]
+        });
+        let (result, _) = run_program_with_snapshot(
+            &program,
+            &[static_string, index],
+            |snapshot| {
+                snapshot.runtime.layout.single_ascii_character_strings = characters.as_ptr() as u64;
+                snapshot.runtime.layout.utf16_static_string_data = table;
+            },
+            |_| {},
+        );
+        assert_eq!(result.status, RETURNED);
+        result.value
+    };
+    assert_eq!(get_static(value::int32(0), table), character(b'b'));
+    assert_eq!(get_static(value::int32(9), table), character(b'e'));
+    assert_eq!(get_static(value::int32(10), table), MARKER);
+    assert_eq!(get_static(value::int32(0), 0), MARKER);
     // So do strings without storage, deferred ones, and other keys.
     assert_eq!(
         get(with_length(fake_string_with_storage(0, false), 1), value::int32(0)),

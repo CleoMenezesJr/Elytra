@@ -26,7 +26,6 @@ use crate::code::ExitKind;
 use crate::code::Repr;
 use crate::ir::BlockId;
 use crate::ir::BranchCondition;
-use crate::ir::FrameField;
 use crate::ir::FrameStateId;
 use crate::ir::NodeId;
 use crate::ir::Op;
@@ -44,12 +43,9 @@ impl<'a> GraphBuilder<'a, '_> {
             Instruction::GetBinding { dst, cache, .. } => {
                 self.build_get_binding(dst, cache, super::environments::BindingRead::Checked)
             }
-            Instruction::SetLexicalBinding { src, cache } => self.build_store_binding(
-                FrameField::LexicalEnvironment,
-                src,
-                cache,
-                InitializationCheck::Required,
-            ),
+            Instruction::SetLexicalBinding { src, cache } => {
+                self.build_store_binding(src, cache, InitializationCheck::Required)
+            }
             Instruction::ThrowIfTDZ { src } => {
                 let value = self.read(src)?;
                 let initialized = self.check_initialized(value)?;
@@ -109,6 +105,7 @@ impl<'a> GraphBuilder<'a, '_> {
             Instruction::ConcatString { dst, src } => self.build_concat_string(instruction, info, dst, src),
             Instruction::GetById { .. } => self.build_get_by_id(instruction),
             Instruction::PutById { .. } => self.build_put_by_id(instruction),
+            Instruction::DefineField { .. } => self.build_define_field(instruction),
             Instruction::IteratorClose { .. } => self.build_iterator_close(instruction),
             Instruction::GetGlobal { .. } => self.build_get_global(instruction),
             Instruction::SetGlobal { .. } => self.build_set_global(instruction),

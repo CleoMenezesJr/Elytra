@@ -14,7 +14,7 @@ use num_bigint::BigInt;
 
 use super::constant::AbstractOperationKind;
 use super::constant::WellKnownSymbolKind;
-use super::operand::IdentifierTableIndex;
+use super::operand::{IdentifierTableIndex, StringTableIndex};
 use super::source_map::{SourceMapEntries, SourceOffset};
 use crate::compile::SharedFunctionDescription;
 use crate::compile::utf16_string_memory_size;
@@ -135,11 +135,62 @@ impl PrecompiledFunction {
 }
 
 /// The value of a field whose initializer is a literal.
+#[derive(Clone)]
 pub enum PendingLiteralValue {
     Number(f64),
     Boolean(bool),
     Null,
     String(Utf16String),
+}
+
+impl PendingLiteralValue {
+    fn external_memory_size(&self) -> usize {
+        match self {
+            Self::String(string) => utf16_string_memory_size(string),
+            _ => 0,
+        }
+    }
+}
+
+/// The value that an instance field of a class starts with.
+pub enum InstanceFieldValue {
+    Undefined,
+    Literal(PendingLiteralValue),
+    /// The initializer, a function of its own, returns the value.
+    ResultOfInitializer,
+}
+
+/// An instance field of a class, in the order of [[Fields]] of the constructor.
+pub struct InstanceField {
+    /// Whether the field has the same name for every evaluation of the class, unlike computed and private names.
+    pub has_fixed_name: bool,
+    pub value: InstanceFieldValue,
+}
+
+/// What the code of a class constructor adds to `this`.
+#[derive(Default)]
+pub struct InstanceElements {
+    pub has_private_methods: bool,
+    pub fields: Vec<InstanceField>,
+}
+
+impl InstanceElements {
+    pub fn is_empty(&self) -> bool {
+        !self.has_private_methods && self.fields.is_empty()
+    }
+
+    pub fn memory_size(&self) -> usize {
+        size_of::<Self>()
+            + self.fields.capacity() * size_of::<InstanceField>()
+            + self
+                .fields
+                .iter()
+                .map(|field| match &field.value {
+                    InstanceFieldValue::Literal(value) => value.external_memory_size(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
 }
 
 pub struct PendingClassElement {
@@ -171,10 +222,10 @@ impl PendingClassBlueprint {
                 .elements
                 .iter()
                 .map(|element| {
-                    let literal_size = match &element.literal_value {
-                        Some(PendingLiteralValue::String(string)) => utf16_string_memory_size(string),
-                        _ => 0,
-                    };
+                    let literal_size = element
+                        .literal_value
+                        .as_ref()
+                        .map_or(0, PendingLiteralValue::external_memory_size);
                     string_size(&element.identifier) + literal_size
                 })
                 .sum::<usize>()
@@ -266,6 +317,14 @@ pub struct ExecutableData {
 // NB: Every compiled function has these bytes.
 const _: () = assert!(size_of::<ExecutableData>() == 136);
 
+/// One string of a tagged template. It has no cooked value if it has an invalid escape.
+pub struct TemplateString {
+    pub cooked: Option<StringTableIndex>,
+    pub raw: StringTableIndex,
+}
+
+pub type TemplateStrings = Box<[TemplateString]>;
+
 /// The parts of code that few codes have.
 #[derive(Default)]
 pub(super) struct RareExecutableData {
@@ -275,7 +334,7 @@ pub(super) struct RareExecutableData {
     pub(super) strict_ranges: Box<[StrictRange]>,
     pub(super) string_table: Box<[ak::Utf16FlyString]>,
     pub(super) binding_names: Box<[IdentifierTableIndex]>,
-    pub(super) template_object_cache_count: u32,
+    pub(super) template_strings: BlockSlice<TemplateStrings>,
     pub(super) object_property_iterator_cache_count: u32,
     pub(super) environment_layouts: BlockSlice<Option<Arc<EnvironmentLayout>>>,
 }
@@ -286,7 +345,7 @@ impl RareExecutableData {
             && self.strict_ranges.is_empty()
             && self.string_table.is_empty()
             && self.binding_names.is_empty()
-            && self.template_object_cache_count == 0
+            && self.template_strings.is_empty()
             && self.object_property_iterator_cache_count == 0
             && self.environment_layouts.is_empty();
         (!is_empty).then(|| Box::new(self))
@@ -311,10 +370,11 @@ unsafe impl crate::gc::lint_markers::HoldsNoCells for ExecutableData {}
 unsafe impl crate::gc::lint_markers::HoldsNoCells for RareExecutableData {}
 
 impl ExecutableData {
-    pub fn template_object_cache_count(&self) -> u32 {
+    /// The strings of each tagged template in the code.
+    pub fn template_strings(&self) -> &[TemplateStrings] {
         self.rare_data
             .as_deref()
-            .map_or(0, |rare_data| rare_data.template_object_cache_count)
+            .map_or(&[], |rare_data| &rare_data.template_strings)
     }
 
     pub fn object_property_iterator_cache_count(&self) -> u32 {
@@ -347,8 +407,7 @@ impl ExecutableData {
             .map_or(&[], |rare_data| &rare_data.string_table)
     }
 
-    /// The names of the bindings that instructions have the coordinates of, in the order of those instructions, if
-    /// bytecode gets dumped.
+    /// For bytecode dumps, the names of the bindings addressed by coordinate or import index, in instruction order.
     pub fn binding_names(&self) -> &[IdentifierTableIndex] {
         self.rare_data
             .as_deref()
@@ -387,6 +446,12 @@ impl ExecutableData {
                     + size_of_val(&*rare_data.strict_ranges)
                     + size_of_val(&*rare_data.string_table)
                     + size_of_val(&*rare_data.binding_names)
+                    + size_of_val(&*rare_data.template_strings)
+                    + rare_data
+                        .template_strings
+                        .iter()
+                        .map(|strings| size_of_val(&**strings))
+                        .sum::<usize>()
                     + size_of_val(&*rare_data.environment_layouts)
                     + rare_data
                         .environment_layouts

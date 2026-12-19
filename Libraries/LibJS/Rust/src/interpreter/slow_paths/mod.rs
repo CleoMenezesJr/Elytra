@@ -28,47 +28,47 @@ use crate::utf16::Utf16Display;
 pub(crate) use bindings::{
     create_lexical_environment, create_private_environment, create_variable_environment, delete_variable,
     dynamic_get_binding, dynamic_get_callee_and_this, dynamic_initialize_lexical_binding, dynamic_set_lexical_binding,
-    dynamic_set_variable_binding, dynamic_typeof_binding, enter_object_environment, get_binding, get_global,
-    get_import, get_import_meta, get_new_target, get_resolved_binding, import_call, resolve_binding,
-    resolve_global_binding, resolve_super_base, resolve_this_binding, set_global, set_lexical_binding,
-    set_resolved_binding, set_variable_binding_of_block_function, typeof_global,
+    dynamic_typeof_binding, enter_object_environment, get_binding, get_global, get_import, get_import_meta,
+    get_new_target, get_resolved_binding, import_call, resolve_binding, resolve_global_binding, resolve_super_base,
+    resolve_this_binding, set_global, set_lexical_binding, set_resolved_binding,
+    set_variable_binding_of_block_function, typeof_global,
 };
 pub(crate) use calls::{
     bind_this_from_super_call, call, call_construct, call_construct_with_argument_array, call_direct_eval,
-    call_direct_eval_with_argument_array, call_with_argument_array, call_with_rest_arguments, create_arguments,
-    create_rest_params, get_argument, get_class_field_initializer_name, get_class_proto_parent, get_super_constructor,
-    new_class, new_function, new_function_wide, set_function_name, stack_overflow, super_call,
+    call_direct_eval_with_argument_array, call_field_initializer, call_with_argument_array, call_with_rest_arguments,
+    create_arguments, create_rest_params, get_argument, get_class_field_initializer_name, get_class_proto_parent,
+    get_super_constructor, new_class, new_function, new_function_wide, set_function_name, stack_overflow, super_call,
     super_call_with_argument_array, super_call_with_forwarded_arguments, super_call_with_spread_arguments,
     try_inline_call,
 };
 pub(crate) use control::{
     add_disposable_resource, array_append, async_dispose_resources_step, r#await,
     create_async_from_sync_iterator_slow_path as create_async_from_sync_iterator, debugger, debugger_check_breakpoint,
-    dispose_resources, fallback_handler, get_argument_count, get_iterator, get_template_object,
-    iterator_close_slow_path as iterator_close, iterator_next_unpack, iterator_step_slow_path as iterator_step,
-    iterator_to_array, new_array, new_array_with_length, new_disposable_resource_stack, new_primitive_array,
-    new_reference_error, new_regexp, new_type_error, throw, throw_const_assignment, throw_if_not_object,
-    throw_if_nullish, throw_if_tdz, throw_not_a_function, r#yield, yield_iterator_result,
+    dispose_resources, fallback_handler, get_iterator, get_template_object, iterator_close_slow_path as iterator_close,
+    iterator_next_unpack, iterator_step_slow_path as iterator_step, iterator_to_array, new_array,
+    new_array_with_length, new_disposable_resource_stack, new_primitive_array, new_reference_error, new_regexp,
+    new_type_error, throw, throw_const_assignment, throw_if_not_object, throw_if_nullish, throw_if_tdz,
+    throw_not_a_function, r#yield, yield_iterator_result,
 };
 pub(crate) use operators::{
     add_values, bitwise_and_values, bitwise_not, bitwise_or_values, bitwise_xor_values, concat_string, decrement,
     div_values, exp_values, greater_than_equals_values, greater_than_values, helper_strictly_equals, helper_to_boolean,
     r#in, increment, instance_of, is_constructor, jump_greater_than_equals_values, jump_greater_than_values,
-    jump_less_than_equals_values, jump_less_than_values, jump_loosely_equals_values, jump_loosely_inequals_values,
-    left_shift_values, less_than_equals_values, less_than_values, loosely_equals_values, loosely_inequals_values,
-    mod_values, mul_values, postfix_decrement, postfix_increment, right_shift_values, sub_values, to_int32, to_length,
-    to_object, to_primitive_with_string_hint, to_string, r#typeof, unary_minus, unary_plus,
-    unsigned_right_shift_values,
+    jump_less_than_equals_values, jump_less_than_values, jump_loosely_equals_values, left_shift_values,
+    less_than_equals_values, less_than_values, loosely_equals_values, loosely_inequals_values, mod_values, mul_values,
+    postfix_decrement, postfix_increment, right_shift_values, sub_values, to_int32, to_length, to_object,
+    to_primitive_with_string_hint, to_string, r#typeof, unary_minus, unary_plus, unsigned_right_shift_values,
 };
 pub(crate) use property_access::{
-    add_private_name, copy_object_excluding_properties, create_data_property_or_throw, delete_by_id, delete_by_value,
-    get_by_id, get_by_id_cached_accessor, get_by_id_from_jit, get_by_id_with_this, get_by_value, get_by_value_from_jit,
-    get_by_value_uncached, get_by_value_with_this, get_length, get_method, get_object_property_iterator,
-    get_private_by_id, has_private_id, init_object_literal_property, new_object, new_object_with_no_prototype,
-    object_property_iterator_next, put_by_id, put_by_id_with_this, put_by_spread, put_by_value, put_by_value_from_jit,
-    put_by_value_uncached, put_by_value_with_this, put_private_by_id, try_get_by_id_cache_on_primitive,
-    try_get_by_value_cache, try_get_by_value_typed_array, try_put_by_id_cache, try_put_by_value_cache,
-    try_put_by_value_holey_array, try_put_by_value_typed_array,
+    add_private_methods, add_private_name, copy_object_excluding_properties, create_data_property_or_throw,
+    define_field, delete_by_id, delete_by_value, get_by_id, get_by_id_cached_accessor, get_by_id_from_jit,
+    get_by_id_with_this, get_by_value, get_by_value_from_jit, get_by_value_uncached, get_by_value_with_this,
+    get_length, get_method, get_object_property_iterator, get_private_by_id, has_private_id,
+    init_object_literal_property, new_object, new_object_with_no_prototype, object_property_iterator_next, put_by_id,
+    put_by_id_with_this, put_by_spread, put_by_value, put_by_value_from_jit, put_by_value_uncached,
+    put_by_value_with_this, put_private_by_id, try_get_by_id_cache_on_primitive, try_get_by_value_cache,
+    try_get_by_value_typed_array, try_put_by_id_cache, try_put_by_value_cache, try_put_by_value_holey_array,
+    try_put_by_value_typed_array,
 };
 
 /// Values lent by their storage.
@@ -184,7 +184,7 @@ pub(crate) fn try_add_own_property(encoded_base: u64, entry_address: u64) -> u64
     // SAFETY: The interpreter passes the first entry of the running instruction's cache.
     // Growing named storage cannot run script or collect garbage, so the entry stays live.
     let entry = unsafe { &*core::ptr::with_exposed_provenance::<PropertyLookupCacheEntry>(entry_address as usize) };
-    if !prepare_cached_property_addition(Vm::of_cell(&*object), object, entry, None) {
+    if !prepare_cached_property_addition(object, entry, None) {
         return 0;
     }
     // The interpreter writes the value before any further calls can move the storage.

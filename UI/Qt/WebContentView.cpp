@@ -34,6 +34,7 @@
 #include <LibWebCommon/UIEvents/PhysicalKey.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CrashReport.h>
+#include <LibWebView/ExtensionActions.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebCompatReport.h>
 #include <LibWebView/WebContentClient.h>
@@ -282,8 +283,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
             return;
         }
         m_accessibility_whole_tree_pending = false;
+#if defined(Q_OS_MACOS)
+        auto changes = text_control_changes(*m_accessibility_manager, nodes.value());
+#endif
         m_accessibility_manager->update_tree(nodes.release_value(), sequence);
         did_update_accessibility_tree({});
+#if defined(Q_OS_MACOS)
+        post_text_control_changes(this, changes);
+#endif
     };
 
     on_accessibility_tree_changed = [this](u64 base_sequence, u64 sequence, auto const& encoded_delta) {
@@ -291,6 +298,11 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         if (m_accessibility_whole_tree_pending)
             return;
         auto delta = encoded_delta.decode();
+#if defined(Q_OS_MACOS)
+        Vector<TextControlChange> changes;
+        if (!delta.is_error())
+            changes = text_control_changes(*m_accessibility_manager, delta.value().changed_nodes);
+#endif
         auto removed_ids = delta.is_error() ? Optional<Vector<i64>> {} : m_accessibility_manager->apply_delta(delta.value(), base_sequence, sequence);
         if (!removed_ids.has_value()) {
             // A change to a tree this view doesn't hold (one it dropped while it didn't display the tab, e.g.), or one
@@ -303,6 +315,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         announce_accessibility_objects_arriving();
 #endif
         did_update_accessibility_tree(removed_ids.release_value());
+#if defined(Q_OS_MACOS)
+        post_text_control_changes(this, changes);
+#endif
     };
 
     on_accessibility_focus_changed = [this](i64 node_id) {
@@ -703,6 +718,13 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_F10, Web::UIEvents::Key_F10 },
         { Qt::Key_F11, Web::UIEvents::Key_F11 },
         { Qt::Key_F12, Web::UIEvents::Key_F12 },
+        { Qt::Key_F13, Web::UIEvents::Key_F13 },
+        { Qt::Key_F14, Web::UIEvents::Key_F14 },
+        { Qt::Key_F15, Web::UIEvents::Key_F15 },
+        { Qt::Key_F16, Web::UIEvents::Key_F16 },
+        { Qt::Key_F17, Web::UIEvents::Key_F17 },
+        { Qt::Key_F18, Web::UIEvents::Key_F18 },
+        { Qt::Key_F19, Web::UIEvents::Key_F19 },
         { Qt::Key_F2, Web::UIEvents::Key_F2 },
         { Qt::Key_F3, Web::UIEvents::Key_F3 },
         { Qt::Key_F4, Web::UIEvents::Key_F4 },
@@ -846,7 +868,7 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     }
 
 #if defined(AK_OS_MACOS)
-    if (modifiers == Qt::ControlModifier && key == Qt::Key_H)
+    if (QKeyCombination(modifiers, static_cast<Qt::Key>(key)) == hide_application_shortcut)
         return true;
 
     if (modifiers == Qt::MetaModifier && key == Qt::Key_Tab)
@@ -2320,6 +2342,15 @@ void WebContentView::set_page_dim(qreal dim)
 #endif
 }
 
+void WebContentView::set_page_cover_color(Optional<QColor> cover_color)
+{
+    m_page_cover_color = cover_color;
+#ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
+    if (is_shown_by_page_host())
+        m_page_host->update_page_dim();
+#endif
+}
+
 #ifndef LADYBIRD_HAS_WAYLAND_GPU_QUERY
 bool WebContentView::show_image_over_page(QImage const&, QPoint)
 {
@@ -3271,7 +3302,7 @@ bool WebContentView::event(QEvent* event)
 
     if (event->type() == QEvent::ShortcutOverride) {
         auto* key_event = static_cast<QKeyEvent*>(event);
-        if (is_browser_reserved_shortcut(*key_event, *window())) {
+        if (!hasFocus() || is_browser_reserved_shortcut(*key_event, *window())) {
             event->ignore();
             return false;
         }
@@ -3466,6 +3497,21 @@ static Web::UIEvents::KeyCode get_unmodified_key_from_qt_key_event(QKeyEvent con
     (void)event;
 #endif
     return Web::UIEvents::Key_Invalid;
+}
+
+String extension_digit_shortcut(QKeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    auto key = get_keycode_from_qt_key_event(event);
+    auto physical_key = get_physical_key_from_qt_key_event(event);
+    if (!(physical_key >= Key_0 && physical_key <= Key_9) && !(key >= Key_0 && key <= Key_9))
+        return {};
+    return WebView::ExtensionActions::command_shortcut({
+        .type = Web::KeyEvent::Type::KeyDown,
+        .key = key,
+        .modifiers = get_modifiers_from_qt_key_event(event),
+        .physical_key = physical_key,
+    });
 }
 
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)

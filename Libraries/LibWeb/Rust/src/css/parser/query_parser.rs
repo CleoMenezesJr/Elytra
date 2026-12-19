@@ -400,16 +400,33 @@ impl QueryFeatureValue {
 
     /// What the value of a feature of `query` parses to as `kind`, as `parsed_as` says.
     fn parsed_in(&self, kind: FeatureValueParse, query: FeatureValueQuery) -> Option<&StyleValueData> {
-        self.parsed.get_or_init(Box::default).0[kind as usize]
-            .get_or_init(|| parse_feature_value_as(&self.components(), kind, query))
+        let parse = || parse_feature_value_as(&self.components(), kind, query);
+        let parsed = self.parsed.get_or_init(|| {
+            Box::new(ParsedFeatureValues {
+                first_kind: kind,
+                first: parse(),
+                others: std::sync::OnceLock::new(),
+            })
+        });
+        if parsed.first_kind as usize == kind as usize {
+            return parsed.first.as_ref();
+        }
+        parsed.others.get_or_init(Box::default)[kind as usize]
+            .get_or_init(parse)
             .as_ref()
     }
 }
 
 /// What a query feature's value parses to, by what it was parsed as. Parsing does not depend on the environment a query
 /// is evaluated in, so each evaluation only resolves what the first one parsed.
-#[derive(Clone, Default)]
-struct ParsedFeatureValues([std::sync::OnceLock<Option<StyleValueData>>; FeatureValueParse::COUNT]);
+/// NB: Evaluation mostly parses a value as one kind only, the one it is asked as first, so what it parses to as the
+///     other kinds is kept apart, which only a value that is asked as another kind too has.
+#[derive(Clone)]
+struct ParsedFeatureValues {
+    first_kind: FeatureValueParse,
+    first: Option<StyleValueData>,
+    others: std::sync::OnceLock<Box<[std::sync::OnceLock<Option<StyleValueData>>; FeatureValueParse::COUNT]>>,
+}
 
 impl std::fmt::Debug for ParsedFeatureValues {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1631,11 +1648,38 @@ enum QueryTree {
     Expression { expression: Expression, kind: QueryKind },
 }
 
+#[derive(Clone)]
 pub struct FfiQueryHandle {
     tree: QueryTree,
 }
 
 impl FfiQueryHandle {
+    /// Constructs a static boolean media feature query handle such as `(scripting)` or
+    /// `(inverted-colors)`.
+    pub const fn new_static_boolean_media_feature(feature_id: u8) -> Self {
+        Self {
+            tree: QueryTree::MediaQuery(MediaQuery {
+                negated: false,
+                media_type: None,
+                condition: Some(Expression::QueryFeature(QueryFeature::Boolean { id: feature_id })),
+                valid: true,
+            }),
+        }
+    }
+
+    /// If this query is a simple non-negated boolean media feature `(feature)`, returns its feature ID.
+    pub(crate) fn boolean_media_feature_id(&self) -> Option<u8> {
+        match &self.tree {
+            QueryTree::MediaQuery(MediaQuery {
+                negated: false,
+                media_type: None,
+                condition: Some(Expression::QueryFeature(QueryFeature::Boolean { id })),
+                valid: true,
+            }) => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Which first available fonts a container query's size features hold lengths relative to a
     /// metric of: the container's, through an `ex`, `cap`, `ch` or `lh`, and the document element's,
     /// through their root-relative forms.
@@ -1857,11 +1901,11 @@ impl StyleFeature {
 }
 
 // NB: A query outlives the parse of its sheet, so its handle detaches it from the sheet's text.
-pub(crate) fn media_query_handle(mut query: MediaQuery) -> Arc<FfiQueryHandle> {
+pub(crate) fn media_query_handle_owned(mut query: MediaQuery) -> FfiQueryHandle {
     TextDetacher::detach(|detacher| query.detach(detacher));
-    Arc::new(FfiQueryHandle {
+    FfiQueryHandle {
         tree: QueryTree::MediaQuery(query),
-    })
+    }
 }
 
 pub(crate) fn expression_query_handle(mut expression: Expression, kind: QueryKind) -> Arc<FfiQueryHandle> {

@@ -151,13 +151,6 @@ ComputedStyleRecordView StyleComputer::computed_style_record_view(InstalledStyle
     return ComputedStyleRecordView { style };
 }
 
-InstalledStyle StyleComputer::install_style(Layout::BegunRead const& read, StyleRecordID style_record) const
-{
-    if (!style_record)
-        return {};
-    return InstalledStyle { m_style_engine.host_record(read, style_record) };
-}
-
 void StyleComputer::begin_style_installation()
 {
     if (m_style_installation_depth++ == 0)
@@ -328,19 +321,20 @@ static constexpr Utf16View utf16_view(char16_t const (&string)[length])
 
 Optional<Utf16String> StyleComputer::user_agent_style_sheet_source(Utf16View name)
 {
-    extern String const& default_stylesheet_source;
-    extern String const& quirks_mode_stylesheet_source;
-    extern String const& mathml_stylesheet_source;
-    extern String const& svg_stylesheet_source;
+    using Parser::ValueParserFFI::UserAgentStyleSheetKind;
+
+    auto source_text = [](UserAgentStyleSheetKind kind) {
+        return Utf16String::adopt_raw(Parser::ValueParserFFI::rust_preparsed_user_agent_stylesheet_source_text(kind));
+    };
 
     if (name == utf16_view(u"CSS/Default.css"))
-        return Utf16String::from_utf8(default_stylesheet_source);
+        return source_text(UserAgentStyleSheetKind::Default);
     if (name == utf16_view(u"CSS/QuirksMode.css"))
-        return Utf16String::from_utf8(quirks_mode_stylesheet_source);
+        return source_text(UserAgentStyleSheetKind::QuirksMode);
     if (name == utf16_view(u"MathML/Default.css"))
-        return Utf16String::from_utf8(mathml_stylesheet_source);
+        return source_text(UserAgentStyleSheetKind::MathML);
     if (name == utf16_view(u"SVG/Default.css"))
-        return Utf16String::from_utf8(svg_stylesheet_source);
+        return source_text(UserAgentStyleSheetKind::SVG);
     return {};
 }
 
@@ -831,7 +825,7 @@ RequiredInvalidationAfterStyleChange StyleComputer::install_transition_sample(La
     auto pseudo_element = target.pseudo_element();
     element.refresh_computed_style(read, pseudo_element, InstalledStyle::adopt(publication.record));
     if (auto* layout_node = pseudo_element.has_value() ? element.pseudo_element_unsafe_layout_node(read, *pseudo_element) : element.unsafe_layout_node(read))
-        layout_node->apply_animated_style(element.style_record_identity(pseudo_element), publication.invalidation);
+        layout_node->apply_animated_style(element.installed_style(pseudo_element), publication.invalidation);
     if (auto* svg_element = as_if<SVG::SVGElement>(element); svg_element && !pseudo_element.has_value())
         svg_element->note_svg_paint_resource_description_may_have_changed();
     return decode_style_invalidation(publication.invalidation.invalidation);
