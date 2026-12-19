@@ -122,6 +122,16 @@ private:
     void show_prompt(Utf16String const& message, Utf16String const& default_value);
     void show_before_unload(Function<void(bool)> on_complete);
 
+    // A site's request for credentials, which waits for a dialog of the page to close before the tab asks for them.
+    struct AuthenticationRequest {
+        u64 id { 0 };
+        URL::URL url;
+        bool navigates_top_level_traversable { false };
+    };
+    void show_the_waiting_authentication_request();
+    void update_page_cover();
+    void answer_the_shown_authentication_request(Optional<Utf16String> username, Utf16String password);
+
     // A site's permission requests, which the tab asks the user about one at a time, in the order they came.
     struct PendingPermissionPrompt {
         WebView::PermissionPromptRequest request;
@@ -166,6 +176,13 @@ private:
     // The page's dialog on display, which the page may also close itself.
     AdwAlertDialog* m_dialog { nullptr };
     GtkEntry* m_prompt_entry { nullptr };
+
+    Optional<AuthenticationRequest> m_waiting_authentication_request;
+    Optional<u64> m_shown_authentication_request;
+    // While a navigation asks for credentials, the page it leaves hides under a cover, so that the user does not take
+    // that page for the site that asks.
+    bool m_navigation_covers_page { false };
+    GtkWidget* m_page_cover { nullptr };
 
     Utf16String m_title;
     Optional<FindResult> m_find_result;

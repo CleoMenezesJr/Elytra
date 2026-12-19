@@ -7,6 +7,7 @@
 
 #include <LibCore/BrowserVersion.h>
 #include <LibGfx/Bitmap.h>
+#include <LibWebCommon/SecureContexts/AbstractOperations.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <UI/Gtk/Application.h>
 #include <UI/Gtk/BrowserWindow.h>
@@ -71,6 +72,12 @@ Tab::Tab(BrowserWindow& window, DeferredTab deferred_tab, WebView::IsPrivate is_
         gtk_overlay_add_overlay(GTK_OVERLAY(m_overlay), indicator);
         (back ? m_swipe_back_indicator : m_swipe_forward_indicator) = indicator;
     }
+
+    // NB: The cover takes the input that is meant for the page it hides.
+    m_page_cover = adw_bin_new();
+    gtk_widget_add_css_class(m_page_cover, "view");
+    gtk_widget_set_visible(m_page_cover, FALSE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(m_overlay), m_page_cover);
 }
 
 void Tab::create_view(Optional<u64> hub_view_id)
@@ -106,6 +113,10 @@ void Tab::release_view_ui()
         m_dialog = nullptr;
         m_prompt_entry = nullptr;
     }
+    m_waiting_authentication_request.clear();
+    m_shown_authentication_request.clear();
+    m_navigation_covers_page = false;
+    update_page_cover();
 }
 
 Tab::~Tab()
@@ -709,6 +720,24 @@ void Tab::set_up_view_callbacks()
     view.on_request_before_unload = [this](String const&, Function<void(bool)> on_complete) {
         show_before_unload(move(on_complete));
     };
+    view.on_request_authentication = [this](u64 request_id, URL::URL const& url, bool navigates_top_level_traversable) {
+        m_waiting_authentication_request = AuthenticationRequest { request_id, url, navigates_top_level_traversable };
+        show_the_waiting_authentication_request();
+    };
+    view.on_page_cover_change = [this](bool is_covered) {
+        m_navigation_covers_page = is_covered;
+        update_page_cover();
+    };
+    view.on_cancel_authentication_request = [this](u64 request_id) {
+        if (m_waiting_authentication_request.has_value() && m_waiting_authentication_request->id == request_id)
+            m_waiting_authentication_request.clear();
+        if (m_shown_authentication_request != request_id)
+            return;
+        // NB: The request is gone, so the dialog closes without an answer.
+        m_shown_authentication_request.clear();
+        if (m_dialog)
+            adw_dialog_force_close(ADW_DIALOG(m_dialog));
+    };
     view.on_request_accept_dialog = [this] {
         if (m_dialog)
             g_signal_emit_by_name(m_dialog, "response", "ok");
@@ -721,8 +750,11 @@ void Tab::set_up_view_callbacks()
 
 void Tab::present_dialog(AdwAlertDialog* dialog)
 {
-    if (m_dialog)
+    if (m_dialog) {
+        // NB: A dialog for credentials that another dialog takes the place of signs in with none.
+        answer_the_shown_authentication_request({}, {});
         adw_dialog_force_close(ADW_DIALOG(m_dialog));
+    }
     m_dialog = dialog;
     set_hovered_link({});
 
@@ -731,6 +763,7 @@ void Tab::present_dialog(AdwAlertDialog* dialog)
             self->m_dialog = nullptr;
             self->m_prompt_entry = nullptr;
         }
+        self->show_the_waiting_authentication_request();
     }),
         this);
 
@@ -805,6 +838,78 @@ void Tab::show_prompt(Utf16String const& message, Utf16String const& default_val
         this);
     present_dialog(dialog);
     m_prompt_entry = GTK_ENTRY(entry);
+}
+
+void Tab::show_the_waiting_authentication_request()
+{
+    if (!m_waiting_authentication_request.has_value() || m_dialog)
+        return;
+    auto request = m_waiting_authentication_request.release_value();
+
+    auto is_the_site_of_the_tab = request.navigates_top_level_traversable || request.url.origin().is_same_site(m_view->url().origin());
+    StringBuilder body;
+    body.append(is_the_site_of_the_tab ? "This site is asking you to sign in."sv : "Another site than the one in this tab is asking you to sign in."sv);
+    if (Web::SecureContexts::is_url_potentially_trustworthy(request.url) != Web::SecureContexts::Trustworthiness::PotentiallyTrustworthy)
+        body.append(" Your connection to it is not private."sv);
+    auto heading = request.url.origin().serialize().to_byte_string();
+    auto body_text = body.to_byte_string();
+
+    auto* dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(heading.characters(), body_text.characters()));
+    adw_alert_dialog_add_responses(dialog, "cancel", "_Cancel", "sign-in", "_Sign In", nullptr);
+    adw_alert_dialog_set_response_appearance(dialog, "sign-in", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(dialog, "sign-in");
+    adw_alert_dialog_set_close_response(dialog, "cancel");
+
+    auto* list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_widget_add_css_class(list, "boxed-list");
+    auto* username_row = adw_entry_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(username_row), "Username");
+    adw_entry_row_set_activates_default(ADW_ENTRY_ROW(username_row), TRUE);
+    auto* password_row = adw_password_entry_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(password_row), "Password");
+    adw_entry_row_set_activates_default(ADW_ENTRY_ROW(password_row), TRUE);
+    gtk_list_box_append(GTK_LIST_BOX(list), username_row);
+    gtk_list_box_append(GTK_LIST_BOX(list), password_row);
+    adw_alert_dialog_set_extra_child(dialog, list);
+    g_object_set_data(G_OBJECT(dialog), "username-row", username_row);
+    g_object_set_data(G_OBJECT(dialog), "password-row", password_row);
+
+    g_signal_connect(dialog, "response", G_CALLBACK(+[](AdwAlertDialog* dialog, char const* response, Tab* self) {
+        if (StringView { response, strlen(response) } != "sign-in"sv) {
+            self->answer_the_shown_authentication_request({}, {});
+            return;
+        }
+        auto const* username = gtk_editable_get_text(GTK_EDITABLE(g_object_get_data(G_OBJECT(dialog), "username-row")));
+        auto const* password = gtk_editable_get_text(GTK_EDITABLE(g_object_get_data(G_OBJECT(dialog), "password-row")));
+        self->answer_the_shown_authentication_request(
+            Utf16String::from_utf8(StringView { username, strlen(username) }),
+            Utf16String::from_utf8(StringView { password, strlen(password) }));
+    }),
+        this);
+
+    present_dialog(dialog);
+    m_shown_authentication_request = request.id;
+    update_page_cover();
+    gtk_widget_grab_focus(username_row);
+}
+
+void Tab::answer_the_shown_authentication_request(Optional<Utf16String> username, Utf16String password)
+{
+    auto request_id = m_shown_authentication_request;
+    if (!request_id.has_value())
+        return;
+    m_shown_authentication_request.clear();
+    m_view->authentication_closed(*request_id, username, password);
+}
+
+void Tab::update_page_cover()
+{
+    // The cover comes with the dialog of the first request, and stays while the navigation asks.
+    if (!m_navigation_covers_page)
+        gtk_widget_set_visible(m_page_cover, FALSE);
+    else if (m_shown_authentication_request.has_value())
+        gtk_widget_set_visible(m_page_cover, TRUE);
 }
 
 void Tab::show_before_unload(Function<void(bool)> on_complete)
