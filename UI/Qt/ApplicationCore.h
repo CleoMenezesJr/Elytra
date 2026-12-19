@@ -232,6 +232,8 @@ protected:
 
     // The extensions' toolbar actions, popups and prompts.
     virtual void extension_actions_changed(Vector<Hub::ExtensionAction>, bool has_loaded_extensions) = 0;
+    // The windows take the shortcuts that extensions were given, from HubConnection::extension_shortcuts().
+    virtual void extension_shortcuts_changed() { }
     // Returns false when the popup's owner is no longer the tab its window shows, so the Hub dismisses it.
     virtual bool show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize) = 0;
     virtual void resize_extension_popup(u64 view_id, Gfx::IntSize) = 0;

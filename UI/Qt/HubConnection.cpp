@@ -555,10 +555,7 @@ void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector
         return;
     m_extension_shortcuts = move(shortcuts);
     m_private_extension_shortcuts = move(private_shortcuts);
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget))
-            window->update_extension_shortcuts();
-    }
+    ApplicationCore::the_core().extension_shortcuts_changed();
 }
 
 void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)

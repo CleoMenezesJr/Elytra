@@ -308,6 +308,7 @@ private:
     virtual void view_state_did_change(RemoteView&) const override;
     virtual WebUIPages& web_ui_pages_for_hub() override { return web_ui_pages(); }
     virtual void extension_actions_changed(Vector<Hub::ExtensionAction>, bool has_loaded_extensions) override;
+    virtual void extension_shortcuts_changed() override;
     virtual bool show_extension_popup(u64 view_id, u64 owner_view_id, String const& extension_id, Gfx::IntSize) override;
     virtual void resize_extension_popup(u64 view_id, Gfx::IntSize) override;
     virtual void close_extension_popup(u64 view_id) override;

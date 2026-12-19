@@ -3009,6 +3009,14 @@ void Application::view_state_did_change(RemoteView& view) const
         update_actions_for_active_view();
 }
 
+void Application::extension_shortcuts_changed()
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->update_extension_shortcuts();
+    }
+}
+
 void Application::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
 {
     set_extension_actions(move(actions), has_loaded_extensions);
