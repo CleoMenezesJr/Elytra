@@ -138,17 +138,19 @@ static GtkWidget* row_for_item(RemoteView::SessionHistoryTraversalMenuItem const
     gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
     gtk_box_append(GTK_BOX(box), icon);
 
-    auto title = item.title.to_byte_string();
+    // NB: A page without a title shows its address, as GNOME Web's do.
+    auto url = item.url.to_byte_string();
+    auto title = item.title.is_empty() ? url : item.title.to_byte_string();
     auto* label = gtk_label_new(title.characters());
+    gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
     gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars(GTK_LABEL(label), 40);
+    gtk_label_set_max_width_chars(GTK_LABEL(label), 48);
     gtk_label_set_xalign(GTK_LABEL(label), 0);
     gtk_widget_set_hexpand(label, TRUE);
     gtk_box_append(GTK_BOX(box), label);
 
     auto* row = gtk_list_box_row_new();
     gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
-    auto url = item.url.to_byte_string();
     gtk_widget_set_tooltip_text(row, url.characters());
     g_object_set_data(G_OBJECT(row), "history-step", GINT_TO_POINTER(item.step));
     g_object_set_data_full(G_OBJECT(row), "history-url", g_strdup(url.characters()), g_free);
@@ -174,6 +176,8 @@ static void show_history_menu(GtkWidget* button, HistoryButton& history_button)
 
     auto* scrolled = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    // NB: Without the natural width, the popover is as narrow as an ellipsized title can be.
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(scrolled), TRUE);
     gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scrolled), TRUE);
     gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrolled), 420);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scrolled), list);
